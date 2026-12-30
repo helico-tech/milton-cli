@@ -267,6 +267,23 @@ def otool(path, launch=subprocess.Popen):
     return bytes(output)
 
 
+def dylib_version(row, label):
+    if row == label + ' n/a':
+        return True
+    match = re.fullmatch(label + r' ([0-9]{1,5})\.([0-9]{1,3})\.([0-9]{1,3})', row)
+    return match and int(match[1]) <= 65535 and int(match[2]) <= 255 and int(match[3]) <= 255
+
+
+def dylib_metadata(offset, row):
+    if offset == 28:
+        return re.fullmatch(r'options(?: weak)?(?: re-export)?(?: upward)?(?: delay-init)?', row)
+    stamp = re.fullmatch(
+        r'time stamp ([0-9]{1,10}) (?:Sun|Mon|Tue|Wed|Thu|Fri|Sat) '
+        r'(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) (?: [1-9]|[12][0-9]|3[01]) '
+        r'(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9] [0-9]{4}', row)
+    return stamp and int(stamp[1]) <= 0xffffffff
+
+
 def load_edges(path, output, names):
     require(len(output) <= MIB and output.endswith(b'\n') and not re.search(rb'[\x00-\x08\x0b-\x1f\x7f]', output),
             'invalid output')
@@ -284,11 +301,12 @@ def load_edges(path, output, names):
         if rows[1] not in ('cmd LC_LOAD_DYLIB', 'cmd LC_LOAD_WEAK_DYLIB', 'cmd LC_REEXPORT_DYLIB',
                            'cmd LC_LOAD_UPWARD_DYLIB', 'cmd LC_LAZY_LOAD_DYLIB', 'cmd LC_ID_DYLIB'):
             continue
-        match = re.fullmatch(r'name (\S(?:.*\S)?) \(offset 24\)', rows[3]) if len(rows) == 7 else None
-        require(match and size >= 24 + len(match[1].encode()) + 1 and
-                re.fullmatch(r'time stamp [0-9]+ .+', rows[4]) and
-                re.fullmatch(r'current version [0-9]+\.[0-9]+\.[0-9]+', rows[5]) and
-                re.fullmatch(r'compatibility version [0-9]+\.[0-9]+\.[0-9]+', rows[6]), 'invalid dylib command')
+        match = re.fullmatch(r'name (\S(?:.*\S)?) \(offset (24|28)\)', rows[3]) if len(rows) == 7 else None
+        require(match, 'invalid dylib name')
+        offset = int(match[2])
+        require(size >= offset + len(match[1].encode()) + 1 and dylib_metadata(offset, rows[4]) and
+                dylib_version(rows[5], 'current version') and dylib_version(rows[6], 'compatibility version'),
+                'invalid dylib command')
         if rows[1] == 'cmd LC_ID_DYLIB':
             continue
         target = match[1]
@@ -539,10 +557,12 @@ def check_dyld(root, engine):
               'usr-lib:libz.1.dylib packaged=libz.1.dylib')
     calls = []
 
-    def dylib(cmd, name, number=0):
-        size = (24 + len(name.encode()) + 1 + 7) & ~7
+    def dylib(cmd, name, number=0, options=None):
+        offset = 24 if options is None else 28
+        field = 'time stamp 2 Thu Jan  1 00:00:02 1970' if options is None else f'options {options}'
+        size = (offset + len(name.encode()) + 1 + 7) & ~7
         return (f'Load command {number}\n          cmd {cmd}\n      cmdsize {size}\n'
-                f'         name {name} (offset 24)\n   time stamp 2 Thu Jan  1 00:00:02 1970\n'
+                f'         name {name} (offset {offset})\n   {field}\n'
                 '      current version 1.0.0\ncompatibility version 1.0.0\n').encode()
 
     def synthetic(path):
@@ -574,11 +594,39 @@ def check_dyld(root, engine):
         rejects(lambda: parse(collisions, tool=lambda p: imported + invalid if p == paths[1] else synthetic(p)),
                 reason + partial_edges)
     sample = synthetic(main)
+
+    def check_main(output, valid):
+        evidence = edges + partial if valid else (
+            '; declared=libleptonica.6.dylib->rpath:liblzma.5.dylib; incomplete declarations')
+        rejects(lambda: parse(collisions, tool=lambda p: output if p == main else synthetic(p)), reason + evidence)
+
+    stamp = b'time stamp 2 Thu Jan  1 00:00:02 1970'
+    check_main(sample.replace(stamp, b'time stamp 4294967295 Sun Feb  7 06:28:15 2106'), True)
+    for invalid in (b'time stamp 2 Thu', b'time stamp 4294967296 Sun Feb  7 06:28:16 2106',
+                    b'time stamp 2 Thu Jan  1 25:00:02 1970', b'options weak'):
+        check_main(sample.replace(stamp, invalid), False)
+
+    def with_options(flags):
+        return f'{main}:\n'.encode() + dylib('LC_LOAD_DYLIB', '/usr/lib/libz.1.dylib', options=flags)
+
+    for flags in ('', 'weak', 're-export delay-init', 'weak re-export upward delay-init'):
+        check_main(with_options(flags), True)
+    for flags in ('weak weak', 'upward weak', 'private'):
+        check_main(with_options(flags), False)
+    check_main(with_options('weak').replace(b'options weak', stamp), False)
+    check_main(with_options('weak').replace(b'cmdsize 56', b'cmdsize 48'), False)
+    modern_id = f'{root / z}:\n'.encode() + dylib('LC_ID_DYLIB', '@rpath/libz.1.dylib', options='')
+    rejects(lambda: parse(collisions, tool=lambda p: modern_id if p == root / z else synthetic(p)),
+            reason + edges + partial)
+    for version in (b'n/a', b'65535.255.254'):
+        check_main(sample.replace(b'1.0.0', version), True)
+    for version in (b'65536.0.0', b'1.256.0', b'1.0.256'):
+        check_main(sample.replace(b'1.0.0', version), False)
     for bad in (sample.replace(b'current version 1.0.0', b'current version private'),
                 sample.replace(b'compatibility version 1.0.0', b'compatibility version 1..0'),
                 *(sample.replace(b'cmdsize 48', f'cmdsize {size}'.encode()) for size in (0, 40, 49))):
-        rejects(lambda: parse(collisions, tool=lambda p: bad if p == main else synthetic(p)),
-                reason + '; declared=libleptonica.6.dylib->rpath:liblzma.5.dylib; incomplete declarations')
+        check_main(bad, False)
+
     from unittest.mock import MagicMock, patch
     for stdout, stderr, status in ((sample, b'', 0), (sample, b'private', 0), (sample, b'', 1),
                                    (sample + b' ' * MIB, b'', 0)):
