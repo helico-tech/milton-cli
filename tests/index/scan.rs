@@ -85,7 +85,7 @@ fn extraction_cli_uses_only_embedded_pins_and_requires_explicit_retry() {
         }
         assert!(cargo.status().unwrap().success());
     };
-    let invoke = |generation: &Generation| {
+    let invoke = |generation: &Generation, input: &str| {
         let mut cmd = Command::new(target.path().join("debug/milton"));
         cmd.env("MILTON_OCR_DESCRIPTOR", "ignored")
             .args(f.cli("extract").get_args())
@@ -95,11 +95,11 @@ fn extraction_cli_uses_only_embedded_pins_and_requires_explicit_retry() {
                 "--occurrence",
                 &id.0,
                 "--input-sha256",
-                &digest(&f),
+                input,
             ]);
         cmd
     };
-    let extract = || invoke(&generation);
+    let extract = || invoke(&generation, &digest(&f));
     let positional = json!([
         root,
         descriptor["engine_sha256"],
@@ -107,7 +107,15 @@ fn extraction_cli_uses_only_embedded_pins_and_requires_explicit_retry() {
     ]);
     build(Some(&positional));
     super::error(extract().output().unwrap(), "extraction_unavailable");
+    let invalid_input = || invoke(&generation, "invalid").output().unwrap();
+    for key in ["engine_sha256", "model_sha256"] {
+        let mut malformed = descriptor.clone();
+        malformed[key] = json!("invalid");
+        build(Some(&malformed));
+        super::error(invalid_input(), "extraction_unavailable");
+    }
     build(Some(&descriptor));
+    super::error(invalid_input(), "invalid_index_source");
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
     super::error(extract().output().unwrap(), "extraction_unavailable");
@@ -162,7 +170,7 @@ fn extraction_cli_uses_only_embedded_pins_and_requires_explicit_retry() {
         .unwrap()
         .generation;
     super::error(
-        super::closed_output::run(invoke(&current), false),
+        super::closed_output::run(invoke(&current, &digest(&f)), false),
         "output_failed",
     );
     let recorded = f.success("attempts", &[]);
@@ -170,7 +178,10 @@ fn extraction_cli_uses_only_embedded_pins_and_requires_explicit_retry() {
     assert_eq!(recorded[2]["status"], "succeeded");
     assert_eq!(snapshot(&f.workspace), original);
     build(None);
-    super::error(invoke(&current).output().unwrap(), "extraction_unavailable");
+    super::error(
+        invoke(&current, &digest(&f)).output().unwrap(),
+        "extraction_unavailable",
+    );
     assert_eq!(f.success("attempts", &[]), recorded);
 }
 

@@ -46,6 +46,8 @@ pub fn extract_configured_scan(
         .ok_or(ExtractionUnavailable)?;
     let installation: Installation =
         serde_json::from_str(descriptor).map_err(|_| ExtractionUnavailable)?;
+    let engine_sha256 = pin(&installation.engine_sha256).ok_or(ExtractionUnavailable)?;
+    let model_sha256 = pin(&installation.model_sha256).ok_or(ExtractionUnavailable)?;
     let root = installation.root;
     if !root.is_absolute() {
         return Err(ExtractionUnavailable);
@@ -63,8 +65,8 @@ pub fn extract_configured_scan(
         executable: &root.join("bin/tesseract"),
         adapter_sha256: pin("edebcd091c3ace3a402eea5aa6a6c80cc6b6dd80bc3d3f9ea4785346f343b7c5")
             .unwrap(),
-        engine_sha256: pin(&installation.engine_sha256).ok_or(ExtractionUnavailable)?,
-        model_sha256: pin(&installation.model_sha256).ok_or(ExtractionUnavailable)?,
+        engine_sha256,
+        model_sha256,
         prior_id,
     };
     extract_scan_tesseract(workspace, binding, state, &request, &root.join("model"))
