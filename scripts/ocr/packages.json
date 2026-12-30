@@ -1,0 +1,115 @@
+{
+  "Tesseract": {
+    "version": "5.5.5+0",
+    "size": {
+      "aarch64-apple-darwin": 1576935,
+      "aarch64-linux-gnu-cxx11": 74262851,
+      "x86_64-linux-gnu-cxx11": 75608672
+    },
+    "commit": "c9e3d6326d9c4d196c86a8f3f07b1298112a5c4e",
+    "sha256": {
+      "aarch64-apple-darwin": "5490543bd9376fbd9567677750edcf5d2912da416c0a9570e347a29d90c29180",
+      "aarch64-linux-gnu-cxx11": "c8c0abd8814f38eef6cdbdb8f59fdeb27f357554a41d048708862d7fc5af62a8",
+      "x86_64-linux-gnu-cxx11": "df5c43c4ea31450784fd25e759680a88432956de7c4369aee8a56a867b4a6f71"
+    }
+  },
+  "Leptonica": {
+    "version": "1.87.0+0",
+    "commit": "5ea640cdf33abe1186642da3e25a584bdaa9434e",
+    "sha256": {
+      "aarch64-apple-darwin": "3e5ffa3160784e2a3429b4ebd8226b7d85721421e409e064a22f5d5170d7078c",
+      "aarch64-linux-gnu": "bd9bb5e5e344a7c1bb956f0b9bc6e3a0af8ac614cc0a10f928b2539e9eb53eea",
+      "x86_64-linux-gnu": "a42fd900af15e97cf95b2a37b35b628aefab97a4ce6e0e214b21f5dd4e0f6ea7"
+    }
+  },
+  "Giflib": {
+    "version": "5.2.3+0",
+    "commit": "61c0f659d2e3e1d0f9c04655a7531d7f15746126",
+    "sha256": {
+      "aarch64-apple-darwin": "d5d1ce822c5502c44079eb8d85b525d0a42fb7c6d7a71abb92ed5f495423fc25",
+      "aarch64-linux-gnu": "8d9fbb0930fc04010140863346371a98dd3fa3b03e9ada61ada7cde13008e392",
+      "x86_64-linux-gnu": "3b8acb3977f3b93415454ca3c090e033b2837780094aeba4eadfffc07f58160c"
+    }
+  },
+  "JpegTurbo": {
+    "version": "3.2.2",
+    "commit": "643f5bd4bcdf06b12ffd81f71c0c975e63914d11",
+    "sha256": {
+      "aarch64-apple-darwin20": "8d6f9403419d84212f3093c3e5426a58803216a3c46560c6f252084204c0079f",
+      "aarch64-linux-gnu": "9e872355e199a83ff45948a220f8c45992ba92e3cfc0db50eccf34cf5f617b39",
+      "x86_64-linux-gnu": "ea8b135bd5319c2e8456af94fee2639c1734e115bef247060f8024fd439f1f39"
+    }
+  },
+  "libpng": {
+    "version": "1.6.59+1",
+    "commit": "b1b9e3da525301eac49e0df7bfa0f8f93487d819",
+    "sha256": {
+      "aarch64-apple-darwin": "bc28eb34ab8f56f59bf8bd5e64417acfb3be80f5157e7693fa057b8ef44f5cca",
+      "aarch64-linux-gnu": "047db47af0de661c8928a9ec52250909a2dc55cd9e81f23d2f3a4b90836910cd",
+      "x86_64-linux-gnu": "08739dc17f7eda0e18d8a3bc8824d83dadd901a012318537c87f6d9b26a35bac"
+    }
+  },
+  "Libtiff": {
+    "version": "4.7.3+0",
+    "commit": "5c9a891cf531fb1c112d56ea82deedfa40885361",
+    "sha256": {
+      "aarch64-apple-darwin": "26fa511b4ef52d053e61044005a58232a68fe71f7af2899ca5d23f326658080e",
+      "aarch64-linux-gnu": "22072cce4a397e3b67d3a3720b1a2db169ebcf37358e47b0ccffd9db2a0bee6d",
+      "x86_64-linux-gnu": "e48a5d936253287aafea82d4bf9d26a2f534258cd76b13d6956375a1a640fc85"
+    }
+  },
+  "libwebp": {
+    "version": "1.6.1+0",
+    "commit": "e79122e7f7f40641b5ad7acfec7ec70142362c52",
+    "sha256": {
+      "aarch64-apple-darwin": "222bf6c3c3ccce9a4ed131925b1e8b6a60bc586497dfe9273d650a5719767e49",
+      "aarch64-linux-gnu": "91a0c5a3bc30de8da6ca33c91f5259422e182bc21f10d6d7300d462449eddb34",
+      "x86_64-linux-gnu": "92d53ccfe1de52618746036fd7a6957651e0171cc8cc2a02b48afec95f6fb3f0"
+    }
+  },
+  "OpenJpeg": {
+    "version": "2.5.5+0",
+    "commit": "1d29a6355e2b344daa218a54a47d1414df84ee63",
+    "sha256": {
+      "aarch64-apple-darwin": "af6884729c163e75ab6d2e34c7daeaec72ad8fbe52c13bacbd80ad8c2052479f",
+      "aarch64-linux-gnu": "66a87ea817edb2154d8f1be28dc20e01a8ae70aadba11ab2db667a70b6478601",
+      "x86_64-linux-gnu": "1bf058be6174da171f22aa29f74ba0d823c68dfce340b41ef09638af1a83cfab"
+    }
+  },
+  "Zlib": {
+    "version": "1.4.3",
+    "commit": "9562abc9315ab97b227efdc96216877944136ca7",
+    "sha256": {
+      "aarch64-apple-darwin20": "e9a876a973ac57c587ead68282a843adebc1728b594b740e1a6e7cddd5397251",
+      "aarch64-linux-gnu": "47c68869e4ea66405a8151c11ff53943b9affa7d8e4028e0f50a6033435ef8d9",
+      "x86_64-linux-gnu": "de153337e773cade87ab993e2ffc0af13ce06da8975f0553636e7bffde2432b2"
+    }
+  },
+  "LERC": {
+    "version": "4.3.1",
+    "commit": "882f0939bd17f6ca60af941b3d30a7878d9b7b65",
+    "sha256": {
+      "aarch64-apple-darwin20": "13f986617362ca68388a9eb648dd339f0c3efec3cd2ae1ef484832011be8939a",
+      "aarch64-linux-gnu-cxx11": "de768b76e850de34f696f3ccc5e50e6c3d58531c7366b6e88db5b6fddb9c48a4",
+      "x86_64-linux-gnu-cxx11": "6d118dbcb1d77d00a55af8c6f3d809a451b398dfd59808e7ae0c4aaf747efb4f"
+    }
+  },
+  "XZ": {
+    "version": "5.8.5+0",
+    "commit": "00173de5082182588c84754e184bdd04c9ae6e16",
+    "sha256": {
+      "aarch64-apple-darwin": "d1ef3399e536ece03dfa44c5ed42b526cd8324aa86f4ac26e48c5c9e9a0854e8",
+      "aarch64-linux-gnu": "e1cc6ccab9fdd476ae39c4f6a79283d0cc322f948bae4dcaf10a5f62a54aada1",
+      "x86_64-linux-gnu": "95ce180ca0a7977a4779fc57a0eedfaa725654fe98afb9b34d6398535b383bb7"
+    }
+  },
+  "Zstd": {
+    "version": "1.5.7+2",
+    "commit": "7d256e50d3a0609481a3eafcdb8b2788b4ecc7c5",
+    "sha256": {
+      "aarch64-apple-darwin": "7c01926219416a1e722fb9fd004d50636434a306b837d9d74fc67214970722d8",
+      "aarch64-linux-gnu": "b5eff418785e9c0b4f2d18aabf87b48781bd526e46936bf11d2c3a0589bec99c",
+      "x86_64-linux-gnu": "b01bec98171e4072ff2783cc9800998f827310b6c6dde9114710983f678dfa26"
+    }
+  }
+}
