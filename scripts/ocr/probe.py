@@ -8,10 +8,12 @@ import os
 from pathlib import Path
 import platform
 import re
+import select
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 
 MIB = 1024 * 1024
 DOWNLOAD_CAP = 64 * MIB
@@ -187,7 +189,7 @@ def listing_failure(line):
 
 
 def scan_images(root, expected, trace, mac, listing, seen, overlaps):
-    main_seen = False
+    engine = Path('bin/tesseract')
     for raw in trace.splitlines():
         line = raw.decode()
         if listing:
@@ -208,11 +210,10 @@ def scan_images(root, expected, trace, mac, listing, seen, overlaps):
             require(match, 'malformed dyld trace')
             path = Path(match[1])
             # Compare the raw spelling before Path normalizes dot components or separators.
-            engine = Path('bin/tesseract')
             if match[1] == str(root / engine):
-                require(not main_seen and path.resolve() == path and path.is_file() and
+                require(path not in seen and path.resolve() == path and path.is_file() and
                         digest(path.read_bytes()) == expected.get(engine), 'unapproved dyld main')
-                main_seen = True
+                seen.add(path)
                 continue
         else:
             if 'calling init: ' not in line:
@@ -235,12 +236,92 @@ def scan_images(root, expected, trace, mac, listing, seen, overlaps):
         rel = path.relative_to(root)
         require(original == path and rel.parent == Path('lib') and rel in expected, 'unapproved library')
         seen.add(path)
-    require(not mac or main_seen, 'missing dyld main')
+    require(not mac or root / engine in seen, 'missing dyld main')
     for prefix in ('libtesseract.', 'libleptonica.'):
         require(any(path.name.startswith(prefix) for path in seen), 'missing runtime trace')
 
 
-def check_libraries(root, expected, trace, mac, *, listing=False):
+def otool(path, launch=subprocess.Popen):
+    deadline = time.monotonic() + 2
+    output = bytearray()
+    with launch(['/usr/bin/otool', '-arch', 'arm64', '-l', path], env={'LC_ALL': 'C'},
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            streams = [child.stdout, child.stderr]
+            while streams:
+                remaining = deadline - time.monotonic()
+                require(remaining > 0, 'tool timeout')
+                ready, _, _ = select.select(streams, [], [], remaining)
+                require(ready, 'tool timeout')
+                for stream in ready:
+                    chunk = os.read(stream.fileno(), min(65536, MIB + 1 - len(output)))
+                    if not chunk:
+                        streams.remove(stream)
+                    else:
+                        require(stream is child.stdout and len(output) + len(chunk) <= MIB, 'tool output')
+                        output.extend(chunk)
+            require(child.wait(timeout=deadline - time.monotonic()) == 0, 'tool failure')
+        finally:
+            child.kill()
+    return bytes(output)
+
+
+def load_edges(path, output, names):
+    require(len(output) <= MIB and output.endswith(b'\n') and not re.search(rb'[\x00-\x08\x0b-\x1f\x7f]', output),
+            'invalid output')
+    header, *commands = output.decode().split('\nLoad command ')
+    require(header in (f'{path}:', f'{path} (architecture arm64):') and commands, 'invalid header')
+    edges = set()
+    for number, block in enumerate(commands):
+        rows = [line.strip() for line in block.splitlines()]
+        require(len(rows) >= 3 and rows[0] == str(number) and
+                re.fullmatch(r'cmd LC_[A-Z0-9_]+', rows[1]) and
+                re.fullmatch(r'cmdsize [0-9]+', rows[2]) and
+                not any(row.startswith(('cmd ', 'Load command ')) for row in rows[3:]), 'invalid command')
+        if rows[1] not in ('cmd LC_LOAD_DYLIB', 'cmd LC_LOAD_WEAK_DYLIB', 'cmd LC_REEXPORT_DYLIB',
+                           'cmd LC_LOAD_UPWARD_DYLIB', 'cmd LC_LAZY_LOAD_DYLIB'):
+            continue
+        match = re.fullmatch(r'name (\S+) \(offset 24\)', rows[3]) if len(rows) == 7 else None
+        require(match and rows[4].startswith('time stamp ') and rows[5].startswith('current version ') and
+                re.fullmatch(r'compatibility version [0-9.]+', rows[6]), 'invalid import')
+        target = match[1]
+        name = target.rsplit('/', 1)[-1]
+        if name in names:
+            kind = next((label for prefix, label in (
+                ('/usr/lib/', 'usr-lib'), ('/System/Library/', 'system-library'), ('@rpath/', 'rpath'),
+                ('@loader_path/', 'loader-path'), ('@executable_path/', 'executable-path'),
+            ) if target.startswith(prefix)), 'unknown')
+            if kind in ('usr-lib', 'system-library') and '..' in target.split('/'):
+                kind = 'unknown'
+            edges.add((kind, name))
+    return sorted(edges)
+
+
+def declared_edges(root, expected, seen, names, tool, incomplete):
+    main = root / 'bin/tesseract'
+    images = ([main] if main in seen else []) + sorted(seen - {main})
+    edges = []
+    missing = names.copy()
+    incomplete |= main not in seen or len(images) > 32
+    for path in images[:32]:
+        try:
+            source = 'main' if path == main else path.name
+            require(re.fullmatch(r'[A-Za-z0-9.+_-]{1,79}', source) and path.resolve() == path and
+                    path.is_file() and digest(path.read_bytes()) == expected[path.relative_to(root)],
+                    'unverified image')
+            for kind, name in load_edges(path, tool(path), names):
+                missing.discard(name)
+                incomplete |= kind == 'unknown'
+                edges.append(f'{source}->{kind}:{name}')
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
+            incomplete = True
+    if not edges:
+        return '; declared=unavailable'
+    status = '; incomplete declarations' if incomplete or missing or len(edges) > 8 else ''
+    return '; declared=' + ','.join(edges[:8]) + status
+
+
+def check_libraries(root, expected, trace, mac, *, listing=False, tool=None):
     seen = set()
     overlaps = set()
     suffix = ''
@@ -254,18 +335,37 @@ def check_libraries(root, expected, trace, mac, *, listing=False):
         if not overlaps:
             raise
         # Keep the collision, never the failing path or raw trace.
-        suffix = '; incomplete trace'
+        if isinstance(error, UnicodeDecodeError):
+            category = 'invalid-utf8'
+        elif isinstance(error, (OSError, RuntimeError)):
+            category = 'path-resolution'
+        else:
+            category = {
+                'malformed dyld trace': 'malformed-record',
+                'unapproved dyld main': 'unapproved-main',
+                'missing dyld main': 'missing-main',
+                'system fallback': 'invalid-system-image',
+                'unapproved library': 'unapproved-library',
+                'missing runtime trace': 'missing-runtime',
+            }.get(str(error), 'unknown')
+        suffix = f'; incomplete trace: {category}'
     if overlaps:
         # The packaged alias may appear after the OS image.
         details = []
-        for origin, name in sorted(overlaps)[:4]:
+        shown = sorted(overlaps)[:4]
+        for origin, name in shown:
             pin = expected.get(Path('lib') / name)
-            aliases = sorted(p.name for p in seen if pin and expected[p.relative_to(root)] == pin)
+            aliases = sorted(p.name for p in seen if p.parent == root / 'lib' and pin and
+                             expected[p.relative_to(root)] == pin)
             loaded = name if name in aliases else next(iter(aliases), 'none')
             if not re.fullmatch(r'[A-Za-z0-9.+_-]{1,79}', loaded):
                 loaded = 'redacted'
             details.append(f'{origin}:{name} packaged={loaded}')
-        raise ValueError(f'system fallback ({len(overlaps)}): ' + '; '.join(details) + suffix)
+        evidence = declared_edges(root, expected, seen, {name for _, name in shown}, tool,
+                                  bool(suffix) or len(overlaps) > 4) if tool else '; declared=unavailable'
+        raise ValueError(f'system fallback ({len(overlaps)}): ' + '; '.join(details) + suffix + evidence)
+    if mac:
+        seen.remove(root / 'bin/tesseract')
     return sorted(seen)
 
 
@@ -311,7 +411,7 @@ def preflight(root, expected, scratch, machine, run=run_native):
 
 def invoke(root, expected, scratch, args, data):
     out, err = run_native(root, scratch, [root / 'bin/tesseract', *args], data)
-    libraries = check_libraries(root, expected, err, sys.platform == 'darwin')
+    libraries = check_libraries(root, expected, err, sys.platform == 'darwin', tool=otool)
     return out.decode().replace('\r\n', '\n').strip(' \t\n\f'), libraries
 
 
@@ -377,9 +477,9 @@ def check_dyld(root, engine):
     pins[engine] = digest(b'inert')
     prefix = 'dyld[231]: <B9B2ADB6-E42B-3C2E-A20D-A06998AB74D6> '
 
-    def parse(entries, expected=pins):
+    def parse(entries, expected=pins, tool=None):
         trace = ''.join(f'{prefix}{entry}\n' for entry in entries).encode()
-        return check_libraries(root, expected, trace, True)
+        return check_libraries(root, expected, trace, True, tool=tool)
 
     main = root / engine
     paths = [root / lib for lib in libs]
@@ -392,24 +492,108 @@ def check_dyld(root, engine):
     rejects(lambda: parse(rest))
     rejects(lambda: parse(entries, {**pins, engine: digest(b'other')}))
     rejects(lambda: parse(entries[:-1]))
+    unavailable = '; declared=unavailable'
     rejects(lambda: parse([*entries, '/usr/lib/libtesseract.5.5.dylib']),
-            'system fallback (1): usr-lib:libtesseract.5.5.dylib packaged=libtesseract.5.5.dylib')
+            'system fallback (1): usr-lib:libtesseract.5.5.dylib packaged=libtesseract.5.5.dylib' + unavailable)
     overlap = '/System/Library/private/libpng16.16.dylib'
     rejects(lambda: parse([overlap, *entries]),
-            'system fallback (1): system-library:libpng16.16.dylib packaged=none')
+            'system fallback (1): system-library:libpng16.16.dylib packaged=none' + unavailable)
     rejects(lambda: parse([*entries, overlap, '/tmp/private/unknown.dylib']),
-            'system fallback (1): system-library:libpng16.16.dylib packaged=none; incomplete trace')
+            'system fallback (1): system-library:libpng16.16.dylib packaged=none; incomplete trace: unapproved-library' + unavailable)
     other = Path('lib/libpng16.dylib')
     rejects(lambda: parse([overlap, *entries, root / other], {**pins, other: pins[extra]}),
-            'system fallback (1): system-library:libpng16.16.dylib packaged=libpng16.dylib')
+            'system fallback (1): system-library:libpng16.16.dylib packaged=libpng16.dylib' + unavailable)
     partial = f'{prefix}{overlap}\n{prefix}{root / extra}\n'.encode() + b'\xff'
     rejects(lambda: check_libraries(root, pins, partial, True),
-            'system fallback (1): system-library:libpng16.16.dylib packaged=libpng16.16.dylib; incomplete trace')
+            'system fallback (1): system-library:libpng16.16.dylib packaged=libpng16.16.dylib; incomplete trace: invalid-utf8' + unavailable)
     rejects(lambda: parse([*entries, '/usr/lib/libtesseract.::warning::']), 'system fallback')
     rejects(lambda: parse([*entries, '/usr/lib/libtesseract.' + 'x' * 100]), 'system fallback')
     many = [f'/usr/lib/libtesseract.{i}' for i in range(6)]
     details = '; '.join(f'usr-lib:libtesseract.{i} packaged=none' for i in range(4))
-    rejects(lambda: parse([*entries, *many]), f'system fallback (6): {details}')
+    rejects(lambda: parse([*entries, *many]), f'system fallback (6): {details}' + unavailable)
+
+    (root / 'lib').mkdir()
+    z, xz = Path('lib/libz.1.dylib'), Path('lib/liblzma.5.dylib')
+    for lib in [*libs, z, xz]:
+        (root / lib).write_bytes(lib.name.encode())
+        pins[lib] = digest(lib.name.encode())
+    collisions = [*entries, '/usr/lib/libz.1.dylib', root / z, root / xz, '/usr/lib/liblzma.5.dylib']
+    reason = ('system fallback (2): usr-lib:liblzma.5.dylib packaged=liblzma.5.dylib; '
+              'usr-lib:libz.1.dylib packaged=libz.1.dylib')
+    calls = []
+
+    def synthetic(path):
+        calls.append(path)
+        cmd, name = {
+            main: ('LC_LOAD_DYLIB', '/usr/lib/libz.1.dylib'),
+            paths[1]: ('LC_LOAD_WEAK_DYLIB', '@rpath/liblzma.5.dylib'),
+        }.get(path, ('LC_ID_DYLIB', '@rpath/libz.1.dylib'))
+        return (f'{path}:\nLoad command 0\n          cmd {cmd}\n      cmdsize 56\n'
+                f'         name {name} (offset 24)\n   time stamp 2 private\n'
+                '      current version 1.0.0\ncompatibility version 1.0.0\n').encode()
+
+    edges = '; declared=main->usr-lib:libz.1.dylib,libleptonica.6.dylib->rpath:liblzma.5.dylib'
+    rejects(lambda: parse(collisions, tool=synthetic), reason + edges)
+    require(calls == [main, *sorted([*paths, root / z, root / xz])], 'unexpected inspection targets')
+    partial_edges = edges.split(',')[0] + '; incomplete declarations'
+    rejects(lambda: parse([*collisions, 'private'], tool=synthetic),
+            reason + '; incomplete trace: malformed-record' + edges + '; incomplete declarations')
+    sample = synthetic(main)
+    from unittest.mock import MagicMock
+    for stdout, stderr, status in ((sample, b'', 0), (sample, b'private', 0), (sample, b'', 1),
+                                   (sample + b' ' * MIB, b'', 0)):
+        child = MagicMock()
+        child.wait.return_value = status
+        with tempfile.TemporaryFile() as child.stdout, tempfile.TemporaryFile() as child.stderr:
+            for stream, data in ((child.stdout, stdout), (child.stderr, stderr)):
+                stream.write(data)
+                stream.seek(0)
+            launch = MagicMock()
+            launch.return_value.__enter__.return_value = child
+            if stderr or status or len(stdout) > MIB:
+                rejects(lambda: otool(main, launch))
+            else:
+                require(otool(main, launch) == sample, 'lost tool output')
+            launch.assert_called_once_with(['/usr/bin/otool', '-arch', 'arm64', '-l', main],
+                                           env={'LC_ALL': 'C'}, stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    for bad in (b'', b'private\xff', sample[:-12], sample + sample, sample.replace(b'offset 24', b'offset 42'),
+                sample.replace(b'LC_LOAD_DYLIB', b'LC_ID_DYLIB'), sample + b' ' * MIB):
+        rejects(lambda: parse(collisions, tool=lambda p: bad if p == main else b''), reason + unavailable)
+
+    def failed(path):
+        if path == main:
+            return sample
+        raise subprocess.TimeoutExpired('private', 1, output=b'private')
+
+    rejects(lambda: parse(collisions, tool=failed), reason + partial_edges)
+    for directory in (b'/usr/lib/../hidden/', b'/private/hidden/'):
+        unknown = sample.replace(b'/usr/lib/', directory)
+        rejects(lambda: parse(collisions, tool=lambda p: unknown if p == main else synthetic(p)),
+                reason + edges.replace('usr-lib:', 'unknown:') + '; incomplete declarations')
+    calls.clear()
+    require(parse(entries, tool=synthetic) == baseline and not calls, 'inspected without overlap')
+    rejects(lambda: parse(collisions[1:], tool=synthetic),
+            reason + '; incomplete trace: missing-main; declared=libleptonica.6.dylib->rpath:liblzma.5.dylib'
+            '; incomplete declarations')
+    require(main not in calls, 'inspected absent main')
+    extras = [root / 'lib' / f'libfixture{i:02}.dylib' for i in range(32)]
+    for path in extras:
+        path.write_bytes(b'inert')
+        pins[path.relative_to(root)] = digest(b'inert')
+    calls.clear()
+
+    def repeated(path):
+        return synthetic(path).replace(b'LC_ID_DYLIB', b'LC_LOAD_DYLIB')
+
+    limited = ','.join(f'libfixture{i:02}.dylib->rpath:libz.1.dylib' for i in range(7))
+    rejects(lambda: parse([*collisions, *extras], tool=repeated),
+            reason + edges.split(',')[0] + ',' + limited + '; incomplete declarations')
+    require(len(calls) == 32, 'unbounded inspection')
+    calls.clear()
+    (root / libs[1]).write_bytes(b'drift')
+    rejects(lambda: parse(collisions, tool=synthetic), reason + partial_edges)
+    require(paths[1] not in calls, 'inspected changed image')
     alias = root / 'bin/alias'
     alias.symlink_to(main)
     rejects(lambda: parse([main, *entries]))
