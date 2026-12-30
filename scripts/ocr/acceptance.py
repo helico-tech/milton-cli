@@ -1,0 +1,295 @@
+"""Isolated CLI rehearsal. Only generated doubles; no hosted entry point yet."""
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+from contextlib import closing, contextmanager
+
+# Also work under python -I; import only from the reviewed checkout.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from probe import HERE, IMAGES, TARGETS, admit, digest, fixtures, rejects, require, runner, runtime
+
+ENGINE = Path('bin/tesseract')
+MODEL = Path('model/eng.traineddata')
+ADAPTER = 'edebcd091c3ace3a402eea5aa6a6c80cc6b6dd80bc3d3f9ea4785346f343b7c5'
+PROFILE = 'p5-stdin-utf8-v1'
+SCAN = 'archive/scan.pgm'
+
+
+def private_root(root):
+    require(root.is_absolute() and root.resolve() == root and root.is_dir()
+            and root.stat().st_uid == os.geteuid() and root.stat().st_mode & 0o7777 == 0o700,
+            'invalid private root')
+
+
+def descriptor(root, pins):
+    private_root(root)
+    for member in (ENGINE, MODEL):
+        path = root / member
+        require(path.resolve() == path and path.is_file() and path.stat().st_nlink == 1
+                and 0 < path.stat().st_size <= 64 * 1024 * 1024
+                and digest(path.read_bytes()) == pins[member], 'invalid adapter member')
+    require(os.access(root / ENGINE, os.X_OK), 'not executable')
+    return dict(root=str(root), engine_sha256=pins[ENGINE], model_sha256=pins[MODEL])
+
+
+def build(target, config):
+    target.mkdir()
+    subprocess.run(['cargo', 'build', '--locked', '--offline', '--bin', 'milton',
+                    '--target-dir', target], check=True,
+                   env=dict(os.environ, MILTON_OCR_DESCRIPTOR=json.dumps(config)))
+    return target / 'debug/milton'
+
+
+def launcher(root, platform):
+    private_root(root)
+    binary = root / 'cli-target/debug/milton'
+    wrapper = root / 'offline-cli'
+    require(not os.path.lexists(wrapper), 'existing launcher')
+    compile_args = ['/usr/bin/cc', '-Wall', '-Werror', '-DMILTON_CLI=' + json.dumps(str(binary)),
+                    HERE / 'offline.c', '-o', wrapper]
+    require(platform in ('linux', 'darwin'), 'unsupported platform')
+    command = [wrapper]
+    if platform == 'darwin':
+        command = ['/usr/bin/sandbox-exec', '-p', '(version 1)(allow default)(deny network*)', wrapper]
+    return compile_args, (command, {'GITHUB_ACTIONS': 'true'})
+
+
+def hosted():
+    # Deliberately not dispatched. Only connect after the direct probe qualifies.
+    root, triple, label = runner()
+    compile_args, invocation = launcher(root, sys.platform)
+    pins = runtime(root, triple)
+    admit(root, pins)
+    build(root / 'cli-target', descriptor(root, pins))
+    subprocess.run(compile_args, check=True)
+    completed = cases(invocation, root, pins)
+    admit(root, pins)
+    return receipt(label, completed)
+
+
+@contextmanager
+def absent(path):
+    saved = path.rename(path.with_suffix('.held'))
+    try:
+        yield
+    finally:
+        saved.replace(path)
+
+
+def setup(work, binding, image):
+    archive = work / 'archive'
+    archive.mkdir(parents=True)
+    (work / 'milton.toml').write_bytes(b"format_version = 1\n[archive]\nroot = 'archive'\n")
+    (work / SCAN).write_bytes(image)
+    (work / (SCAN + '.md')).write_bytes(b'witness')
+    (archive / 'other.bin').write_bytes(b'unrelated')
+    evidence = b'MILTON\0\1'
+    for directory, token in [(work, b'W' * 16), (archive, b'A' * 16)]:
+        (directory / '.milton-id').write_bytes(token)
+        info = directory.stat()
+        evidence += struct.pack('<QQ', info.st_dev, info.st_ino) + token
+    binding.write_bytes(evidence)
+
+
+def snapshot(work):
+    result = {}
+    for path in work.rglob('*'):
+        require(not path.is_symlink() and (path.is_dir() or path.is_file()), 'unexpected entry')
+        result[path.relative_to(work)] = None if path.is_dir() else path.read_bytes()
+    return result
+
+
+def retained(state, first, second, word):
+    uri = (state / 'index/store.sqlite3').as_uri() + '?mode=ro'
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        rows = db.execute('SELECT attempt_id, retained_text FROM extraction_attempts ORDER BY sequence').fetchall()
+    require(rows[:1] == [(first, None)], 'failed attempt retained text')
+    if second is None:
+        require(len(rows) == 1, 'unexpected attempt before retry')
+    else:
+        require(len(rows) == 2 and rows[1][0] == second and isinstance(rows[1][1], str)
+                and rows[1][1].replace('\r\n', '\n').strip(' \t\n\f') == word, 'retained text mismatch')
+
+
+def exercise(invocation, root, pins, base, word, image):
+    command, env = invocation
+    work, binding, state = base / 'work', base / 'binding', base / 'state'
+    state.mkdir(mode=0o700)
+    setup(work, binding, image)
+    before = snapshot(work)
+    for data in [binding.read_bytes(), *(os.fsencode(p) for p in before), *before.values()]:
+        require(not any(token.encode() in (data or b'').upper() for token in IMAGES), 'token leaked')
+
+    def cli(*args, failure=False):
+        run = subprocess.run([*command, *args, '--binding', binding, '--json'], cwd=base,
+                             env=env, input=b'', capture_output=True, timeout=20)
+        require(run.returncode == int(failure) and not (run.stdout if failure else run.stderr),
+                f'unexpected CLI result: {args[1] if args[0] == "index" else args[0]}')
+        result = json.loads((run.stderr if failure else run.stdout).decode())
+        if failure:
+            require(run.stderr == json.dumps(result, separators=(',', ':')).encode() + b'\n',
+                    'unexpected failure diagnostics')
+        return result
+
+    def index(action, *args, **kwargs):
+        return cli('index', action, work, '--state', state, *args, **kwargs)
+
+    baseline = cli('baseline', work)
+    saved = base / 'baseline.json'
+    saved.write_text(json.dumps(baseline))
+    index('init')
+    index('refresh')
+    view = index('inspect')
+    generation = view['generation']
+    occurrence, = [item['occurrence_id'] for item in view['occurrences'] if item['path'] == SCAN]
+    sha = IMAGES[word]
+    selection = ('--generation', generation, '--occurrence', occurrence, '--input-sha256', sha)
+    common = dict(generation=generation, occurrence_id=occurrence, input_sha256=sha, profile=PROFILE,
+                  expected_adapter=ADAPTER, observed_adapter=ADAPTER, expected_engine=pins[ENGINE],
+                  observed_engine=pins[ENGINE], expected_model=pins[MODEL])
+    hit = dict(path=SCAN, sidecar=SCAN + '.md', occurrence_id=occurrence, path_match=False)
+    history = []
+    second = None
+
+    def checkpoint(active=False):
+        if history:
+            retained(state, first, second, word)
+        require(index('attempts') == history, 'history changed')
+        require(index('search', 'witness') == {'hits': [dict(hit, sidecar_match=True)]}, 'witness')
+        for query in IMAGES:
+            hits = []
+            if active and query == word:
+                source = dict(attempt_id=second, generation=generation, profile=PROFILE,
+                              adapter_sha256=ADAPTER, engine_sha256=pins[ENGINE], model_sha256=pins[MODEL])
+                hits.append(dict(hit, sidecar_match=False, extraction_match=source))
+            require(index('search', query) == {'hits': hits}, 'search mismatch')
+        require(cli('baseline', work) == baseline and cli('doctor', work, '--baseline', saved)
+                == {'findings': []}, 'baseline drift')
+        require(snapshot(work) == before and os.path.samestat(os.fstat(held.fileno()), original.stat()),
+                'original replaced or workspace changed')
+
+    original = work / SCAN
+    with original.open('rb') as held:
+        checkpoint()
+        with absent(root / MODEL):
+            result = index('extract', *selection, failure=True)
+            first = result['attempt']['attempt_id']
+            failure = dict(common, attempt_id=first, prior_id=None, status='failed', failure='unavailable',
+                           observed_model=None, delivered_sha256=None)
+            require(re.fullmatch('[0-9a-f]{32}', first) and result == {
+                'error': {'code': 'extraction_failed', 'message': 'Extraction failed.'},
+                'attempt': failure}, 'failure not sanitized')
+            history.append(failure)
+            checkpoint()
+        descriptor(root, pins)
+        require(index('extract', *selection, failure=True) == {'error': {
+            'code': 'extraction_conflict', 'message': 'index operation failed: extraction_conflict'}},
+            'implicit retry')
+        result = index('extract', *selection, '--prior-id', first)
+        second = result['attempt_id']
+        success = dict(common, attempt_id=second, prior_id=first, status='succeeded',
+                       observed_model=pins[MODEL], delivered_sha256=sha)
+        require(second != first and re.fullmatch('[0-9a-f]{32}', second) and result == success,
+                'retry evidence mismatch')
+        history.append(success)
+        checkpoint(active=True)
+        with absent(root / ENGINE):
+            require(index('rebuild') == {'schema_version': 7}, 'rebuild failed')
+            checkpoint(active=True)
+            index('refresh')
+            require(index('inspect')['generation'] != generation, 'refresh failed')
+            checkpoint()
+        descriptor(root, pins)
+    return sha
+
+
+def cases(invocation, root, pins):
+    completed = []
+    for word, image in fixtures():
+        with tempfile.TemporaryDirectory() as directory:
+            completed.append(exercise(invocation, root, pins, Path(directory).resolve(), word, image))
+    return completed
+
+
+def receipt(label, completed):
+    require(label in ('intel', 'arm', 'apple'), 'unknown target')
+    require(completed == [IMAGES['PAPER'], IMAGES['WATER']], 'incomplete pixel cases')
+    return 'cli_' + label, str(len(completed))
+
+
+def require_matrix(outputs):
+    # Separate from (and never a replacement for) the three four-match direct receipts.
+    require(outputs == {'cli_intel': '2', 'cli_arm': '2', 'cli_apple': '2'}, 'incomplete CLI matrix')
+
+
+def check(base):
+    root = base / 'double'
+    root.mkdir(mode=0o700)
+    # Inspect construction only. No runner environment, launcher build or execution.
+    wrapper = root / 'offline-cli'
+    for platform, prefix in [('linux', []), ('darwin', ['/usr/bin/sandbox-exec', '-p',
+                                                       '(version 1)(allow default)(deny network*)'])]:
+        compile_args, invocation = launcher(root, platform)
+        require(compile_args == ['/usr/bin/cc', '-Wall', '-Werror', f'-DMILTON_CLI="{root}/cli-target/debug/milton"',
+                                 HERE / 'offline.c', '-o', wrapper], 'unexpected CLI build')
+        require(invocation == ([*prefix, wrapper], {'GITHUB_ACTIONS': 'true'}), 'unexpected invocation')
+    rejects(lambda: launcher(root, 'unknown'))
+    wrapper.symlink_to(root / 'missing')
+    rejects(lambda: launcher(root, 'linux'), 'existing launcher')
+    wrapper.unlink()
+    alias = base / 'alias'
+    alias.symlink_to(root)
+    for invalid in (alias, Path('double'), base / 'missing'):
+        rejects(lambda: launcher(invalid, 'linux'), 'invalid private root')
+    root.chmod(0o755)
+    rejects(lambda: launcher(root, 'linux'), 'invalid private root')
+    root.chmod(0o700)
+    (root / ENGINE).parent.mkdir()
+    (root / MODEL).parent.mkdir()
+    (root / MODEL).write_bytes(b'generated model')
+    # Match the entire input, not a path, argument or invocation count.
+    for i, (_, image) in enumerate(fixtures()):
+        (base / str(i)).write_bytes(image)
+    source = base / 'double.rs'
+    source.write_text('''use std::io::Read;
+fn main() {
+    let mut image = Vec::new();
+    std::io::stdin().read_to_end(&mut image).unwrap();
+    if image == include_bytes!("0") { println!("PAPER"); }
+    else if image == include_bytes!("1") { println!("WATER"); }
+    else { std::process::exit(1); }
+}''')
+    subprocess.run(['rustc', source, '-o', root / ENGINE], check=True)
+    pins = {path: digest((root / path).read_bytes()) for path in (ENGINE, MODEL)}
+    for path in pins:
+        with absent(root / path):
+            rejects(lambda: descriptor(root, pins), 'invalid adapter member')
+            (root / path).write_bytes(b'wrong')
+            rejects(lambda: descriptor(root, pins), 'invalid adapter member')
+            with (root / path).open('wb') as file:
+                file.truncate(64 * 1024 * 1024 + 1)
+            rejects(lambda: descriptor(root, pins), 'invalid adapter member')
+    binary = build(base / 'target', descriptor(root, pins))
+    completed = cases(([binary], {}), root, pins)
+    # Unit-test the output contract in memory. Never emit a hosted receipt for a double.
+    rejects(lambda: receipt('intel', []))
+    rejects(lambda: receipt('intel', completed[:1] * 2))
+    matrix = dict(receipt(target[-1], completed) for target in TARGETS.values())
+    require_matrix(matrix)
+    rejects(lambda: require_matrix(dict(matrix, cli_arm='0')))
+    del matrix['cli_apple']
+    rejects(lambda: require_matrix(matrix))
+    print('Generated double: both CLI cases passed; no hosted receipt or recognition claim.')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] != ['check']:
+        sys.exit('usage: python3 -IB scripts/ocr/acceptance.py check')
+    with tempfile.TemporaryDirectory() as temp:
+        check(Path(temp).resolve())

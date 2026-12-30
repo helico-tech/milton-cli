@@ -1,6 +1,7 @@
 // Runner-only network boundary for the trusted, fixed probe, not general isolation.
 #include <errno.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -34,8 +35,7 @@ static void offline(void) {
     struct sock_fprog filter = {sizeof rules / sizeof rules[0], rules};
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) ||
         prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) ||
-        socket(AF_INET, SOCK_STREAM, 0) != -1 || errno != EPERM ||
-        setenv("LD_DEBUG", "libs", 1))
+        socket(AF_INET, SOCK_STREAM, 0) != -1 || errno != EPERM)
         exit(125);
 }
 #else
@@ -46,18 +46,31 @@ static void offline(void) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     if ((fd >= 0 && bind(fd, (struct sockaddr *)&addr, sizeof addr) != -1) ||
-        errno != EPERM || setenv("DYLD_PRINT_LIBRARIES", "1", 1))
+        errno != EPERM)
         exit(125);
     if (fd >= 0) close(fd);
 }
 #endif
 
 int main(int argc, char **argv) {
-    if (argc < 2 || !getenv("GITHUB_ACTIONS")) return 125;
+    const char *actions = getenv("GITHUB_ACTIONS");
+    if (argc < 2 || !actions || strcmp(actions, "true")) return 125;
     struct rlimit cap = {1048576, 1048576};
     if (setrlimit(RLIMIT_FSIZE, &cap)) return 125;
     unsetenv("GITHUB_ACTIONS");
     offline();
+#ifdef MILTON_CLI
+    // Separate build: no program argument, tracing or environment forwarded.
+    argv[0] = MILTON_CLI;
+    char *empty[] = {NULL};
+    execve(MILTON_CLI, argv, empty);
+#else
+#ifdef __linux__
+    if (setenv("LD_DEBUG", "libs", 1)) return 125;
+#else
+    if (setenv("DYLD_PRINT_LIBRARIES", "1", 1)) return 125;
+#endif
     execv(argv[1], argv + 1);
+#endif
     return 126;
 }
