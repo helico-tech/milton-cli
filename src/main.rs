@@ -1,0 +1,353 @@
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use milton::Workspace;
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+    /// Print machine-readable results to stdout.
+    #[arg(long, global = true)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Capture a JSON integrity baseline for a quiescent synthetic archive.
+    Baseline {
+        workspace: PathBuf,
+        #[arg(long, value_name = "TRUSTED_EXTERNAL_FILE")]
+        binding: PathBuf,
+    },
+    /// Compare a protected baseline with a verified synthetic archive without writing.
+    Doctor {
+        workspace: PathBuf,
+        #[arg(long, value_name = "TRUSTED_EXTERNAL_FILE")]
+        binding: PathBuf,
+        #[arg(long, value_name = "TRUSTED_EXTERNAL_FILE")]
+        baseline: PathBuf,
+    },
+    /// Inspect documents without changing them.
+    #[command(subcommand)]
+    Docs(Docs),
+    /// Manage a local index for verified synthetic storage.
+    #[command(subcommand)]
+    Index(Index),
+    /// Check existing storage without changing it.
+    #[command(subcommand)]
+    Storage(Storage),
+    /// Create milton.toml in an existing directory without overwriting it.
+    Init { path: PathBuf },
+    /// Read and validate a workspace without changing it.
+    Status {
+        #[arg(default_value = ".")]
+        path: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum Index {
+    /// Create a new store in an empty private state directory.
+    Init(IndexPaths),
+    /// Check an existing store without changing it.
+    Status(IndexPaths),
+    /// Refresh paths and paired Markdown, upgrading the store if necessary.
+    Refresh(IndexPaths),
+    /// Inspect published locations and explicit document assertions.
+    Inspect(IndexPaths),
+    /// Assert one document with one or more explicitly selected forms.
+    AssertDocument {
+        #[command(flatten)]
+        paths: IndexPaths,
+        /// Published generation from index inspect.
+        #[arg(long)]
+        generation: String,
+        /// Comma-separated occurrence IDs. Repeat for each representation.
+        #[arg(long, value_name = "ID,...")]
+        representation: Vec<String>,
+    },
+    /// Rebuild search terms from the last refresh without rescanning the archive.
+    Rebuild(IndexPaths),
+    /// Search the last refresh for a literal token phrase without changing it.
+    Search {
+        #[command(flatten)]
+        paths: IndexPaths,
+        query: String,
+    },
+}
+
+#[derive(clap::Args)]
+struct IndexPaths {
+    workspace: PathBuf,
+    #[arg(long, value_name = "TRUSTED_EXTERNAL_FILE")]
+    binding: PathBuf,
+    #[arg(long, value_name = "PRIVATE_EXTERNAL_DIRECTORY")]
+    state: PathBuf,
+}
+
+#[derive(Subcommand)]
+enum Storage {
+    /// Verify a workspace and its archive against a trusted external binding.
+    Verify {
+        workspace: PathBuf,
+        #[arg(long, value_name = "TRUSTED_EXTERNAL_FILE")]
+        binding: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum Docs {
+    /// List originals, paired sidecars and possible orphans in the configured archive.
+    Inventory { workspace: PathBuf },
+}
+
+fn fail(message: impl std::fmt::Display, status: i32) -> ! {
+    // stderr may share the same broken pipe as stdout. Preserve the exit status.
+    let _ = writeln!(io::stderr(), "{message}");
+    std::process::exit(status);
+}
+
+fn json_error(code: &str, message: String, status: i32) -> ! {
+    fail(
+        serde_json::json!({"error": {"code": code, "message": message}}),
+        status,
+    );
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::try_parse().unwrap_or_else(|error| {
+        let args = || std::env::args_os().skip(1).take_while(|arg| arg != "--");
+        let command = args().find(|arg| arg != "--json");
+        if error.use_stderr()
+            && let Some(name @ ("index" | "baseline" | "doctor")) =
+                command.as_ref().and_then(|arg| arg.to_str())
+        {
+            let message = format!("Invalid {name} arguments. See 'milton {name} --help'.");
+            if args().any(|arg| arg == "--json") {
+                json_error("invalid_arguments", message, error.exit_code());
+            }
+            fail(message, error.exit_code());
+        }
+        if error.use_stderr()
+            && command.is_some_and(|arg| arg == "docs" || arg == "storage")
+            && args().any(|arg| arg == "--json")
+        {
+            json_error("invalid_arguments", error.to_string(), error.exit_code());
+        }
+        error.exit()
+    });
+    if let Err(error) = run(&cli) {
+        if cli.json && matches!(cli.command, Command::Docs(_)) {
+            json_error("inventory_failed", format!("{error:#}"), 1);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn index_result<T>(cli: &Cli, result: Result<T, milton::IndexError>) -> Result<T> {
+    match result {
+        Err(error) if cli.json => json_error(error.code(), error.to_string(), 1),
+        other => Ok(other?),
+    }
+}
+
+fn evidence(cli: &Cli, result: Result<impl serde::Serialize, milton::IndexError>) -> Result<()> {
+    print_evidence(cli, index_result(cli, result)?)
+}
+
+fn print_evidence(cli: &Cli, report: impl serde::Serialize) -> Result<()> {
+    let text = if cli.json {
+        serde_json::to_string(&report)?
+    } else {
+        serde_json::to_string_pretty(&report)?
+    };
+    write_report(cli, |out| writeln!(out, "{text}"));
+    Ok(())
+}
+
+fn write_report(cli: &Cli, emit: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) {
+    let mut out = io::stdout().lock();
+    if emit(&mut out).and_then(|()| out.flush()).is_err() {
+        let message = "Cannot write report to stdout.";
+        if cli.json {
+            json_error("output_failed", message.into(), 1);
+        }
+        fail(format_args!("Error: {message}"), 1);
+    }
+}
+
+fn run(cli: &Cli) -> Result<()> {
+    let (path, workspace, label) = match &cli.command {
+        Command::Baseline { workspace, binding } => {
+            let report = match milton::capture_baseline(workspace, binding) {
+                Err(error) if cli.json => json_error(error.code(), error.to_string(), 1),
+                result => result?,
+            };
+            return print_evidence(cli, report);
+        }
+        Command::Doctor {
+            workspace,
+            binding,
+            baseline,
+        } => {
+            let report = match milton::doctor(workspace, binding, baseline) {
+                Err(error) if cli.json => json_error(error.code(), error.to_string(), 1),
+                result => result?,
+            };
+            if cli.json {
+                print_evidence(cli, &report)?;
+            } else {
+                write_report(cli, |out| {
+                    writeln!(out, "Findings: {}", report.findings.len())?;
+                    for finding in &report.findings {
+                        writeln!(out, "  {finding}")?;
+                    }
+                    Ok(())
+                });
+            }
+            if !report.findings.is_empty() {
+                std::process::exit(3);
+            }
+            return Ok(());
+        }
+        Command::Index(command) => {
+            let result = match command {
+                Index::Init(p) => milton::init_index(&p.workspace, &p.binding, &p.state),
+                Index::Status(p) => milton::index_status(&p.workspace, &p.binding, &p.state),
+                Index::Refresh(p) => milton::refresh_index(&p.workspace, &p.binding, &p.state),
+                Index::Rebuild(p) => milton::rebuild_index(&p.workspace, &p.binding, &p.state),
+                Index::Inspect(p) => {
+                    return evidence(
+                        cli,
+                        milton::inspect_index(&p.workspace, &p.binding, &p.state),
+                    );
+                }
+                Index::AssertDocument {
+                    paths: p,
+                    generation,
+                    representation,
+                } => {
+                    let groups: Vec<_> = representation
+                        .iter()
+                        .map(|group| {
+                            group
+                                .split(',')
+                                .map(|s| milton::OccurrenceId(s.into()))
+                                .collect()
+                        })
+                        .collect();
+                    return evidence(
+                        cli,
+                        milton::assert_document(
+                            &p.workspace,
+                            &p.binding,
+                            &p.state,
+                            &milton::Generation(generation.clone()),
+                            &groups,
+                        ),
+                    );
+                }
+                Index::Search { paths: p, query } => {
+                    let hits = index_result(
+                        cli,
+                        milton::search_index_with_extractions(
+                            &p.workspace,
+                            &p.binding,
+                            &p.state,
+                            query,
+                        ),
+                    )?;
+                    if cli.json {
+                        println!("{}", serde_json::json!({"hits": hits}));
+                    } else {
+                        println!("Hits: {}", hits.len());
+                        for milton::EnrichedSearchHit {
+                            hit,
+                            extraction_match,
+                        } in hits
+                        {
+                            print!("  {} {}", hit.occurrence_id, hit.path.escape_debug());
+                            if hit.path_match {
+                                print!(" [path]");
+                            }
+                            if hit.sidecar_match
+                                && let Some(path) = hit.sidecar
+                            {
+                                print!(" [sidecar: {}]", path.escape_debug());
+                            }
+                            if let Some(source) = extraction_match {
+                                print!(" [extraction: {}]", source.attempt_id.0);
+                            }
+                            println!();
+                        }
+                    }
+                    return Ok(());
+                }
+            };
+            let report = index_result(cli, result)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!("Index ready (schema {}).", report.schema_version);
+            }
+            return Ok(());
+        }
+        Command::Storage(Storage::Verify { workspace, binding }) => {
+            if let Err(error) = milton::verify_storage(workspace, binding) {
+                if cli.json {
+                    json_error(error.code(), error.to_string(), 1);
+                }
+                return Err(error.into());
+            }
+            if cli.json {
+                println!("{}", serde_json::json!({"verified":true}));
+            } else {
+                println!("Workspace and archive verified.");
+            }
+            return Ok(());
+        }
+        Command::Docs(Docs::Inventory { workspace }) => {
+            let report = milton::inventory(workspace)?;
+            if cli.json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                println!("Documents: {}", report.documents.len());
+                for document in &report.documents {
+                    if let Some(sidecar) = &document.sidecar {
+                        println!(
+                            "  {} -> {}",
+                            document.path.escape_debug(),
+                            sidecar.escape_debug()
+                        );
+                    }
+                }
+                println!("Missing sidecars: {}", report.missing_sidecars.len());
+                for path in &report.missing_sidecars {
+                    println!("  {}", path.escape_debug());
+                }
+                println!("Orphan sidecars: {}", report.orphan_sidecars.len());
+                for path in &report.orphan_sidecars {
+                    println!("  {}", path.escape_debug());
+                }
+            }
+            return Ok(());
+        }
+        Command::Init { path } => (path, Workspace::init(path)?, "Initialized"),
+        Command::Status { path } => (path, Workspace::open(path)?, "Workspace"),
+    };
+    if cli.json {
+        println!("{}", serde_json::to_string(&workspace)?);
+    } else {
+        println!(
+            "{label}: {} (format {})",
+            path.display(),
+            workspace.format_version
+        );
+    }
+    Ok(())
+}

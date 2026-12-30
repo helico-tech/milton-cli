@@ -1,0 +1,20 @@
+[package]
+name = "milton"
+version = "0.4.0"
+edition = "2024"
+description = "Local-first personal and business administration"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/helico-tech/milton-cli"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+getrandom = "0.4"
+rusqlite = { version = "0.44", features = ["bundled"] }
+rustix = { version = "1", features = ["fs", "process"] }
+sha2 = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+toml = "1"

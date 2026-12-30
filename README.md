@@ -1,0 +1,177 @@
+# Milton
+
+*Paperwork. Sorted.*
+
+Milton is a local-first Rust CLI for personal and business administration. It creates and validates workspace configuration and reports originals and Markdown sidecars in a configured archive. In verified synthetic workspaces it can index paths and paired Markdown for local search. Only the `baseline` and `doctor` CLI commands read original file contents. Milton does not run OCR or import mail.
+
+**Development preview.** Use disposable, synthetic data only. See the [security model](docs/security.md), [roadmap](docs/roadmap.md) and [contribution guide](CONTRIBUTING.md). This repository distributes source under [Apache-2.0](LICENSE); see [third-party dependencies](THIRD_PARTY.md).
+
+## Quickstart
+
+With stable Rust, Cargo and a C compiler for bundled SQLite, run from the repository root:
+
+```sh
+workspace=$(mktemp -d "${TMPDIR:-/tmp}/milton.XXXXXXXX") &&
+cargo run --quiet --locked -- init "$workspace" &&
+cargo run --quiet --locked -- status "$workspace" --json &&
+mkdir -p "$workspace/Privé/Archief" &&
+printf 'synthetic document\n' > "$workspace/Privé/Archief/nota.txt" &&
+printf '\n[archive]\nroot = "Privé/Archief"\n' >> "$workspace/milton.toml" &&
+cargo run --quiet --locked -- docs inventory "$workspace" --json
+```
+
+Expect `Initialized: … (format 1)`, then `{"format_version":1}`, then an inventory listing `Privé/Archief/nota.txt`. `init` creates only `milton.toml` in an existing directory and never overwrites it. `status` checks the format version without changing the workspace. Keep private workspaces outside this repository.
+
+Inventory requires `format_version = 1` and an explicit `[archive]` table with a `root` string in `milton.toml`. The root must be an existing directory relative to the workspace, with slash-separated components and no empty, `.` or `..` components. Inventory rejects symlinks in the root path and does not create missing directories or change archive files. Inside the archive it skips symlinks and other entries that are neither regular files nor directories before validating names. A non-UTF-8 name on a regular file or directory causes an error.
+
+Inventory rechecks directories and fails if it detects that one was removed or replaced. It is not a snapshot: concurrent changes can go undetected, including changes after a directory was rechecked. Keep the archive unchanged during a run for a consistent listing.
+
+Inventory sorts each list by workspace-relative UTF-8 path, without locale sorting. Human output shows pairs as `original -> sidecar`, then originals missing sidecars and possible orphans. JSON lists originals in `documents` with `path` and `sidecar`. An original without a match has `sidecar: null` and its path also appears in `missing_sidecars`.
+
+Milton matches the exact filename plus lowercase `.md` in the same directory. A pair takes precedence even for Markdown originals (`notes.v2.md` and `notes.v2.md.md`). In a chain, the shortest available original pairs first. Each file has only one role.
+
+Unpaired Markdown such as `notes.md` is an original unless its filename ends in `<name>.<ext>.md` with a nonempty name and extension. Milton reports those paths in `orphan_sidecars`. This is a guess: `notes.v2.md` alone could be a standalone document or metadata for a missing `notes.v2`. Inventory never repairs or changes either file.
+
+See the [CLI reference](docs/reference/cli.md) for options and [architecture](docs/architecture.md) for plans.
+
+## Verify synthetic storage
+
+`milton storage verify <workspace> --binding <trusted-external-file> [--json]` checks an existing v1 workspace and its configured archive without enrolling, repairing, indexing or writing anything. Run `cargo test --locked --test storage` for a disposable example, including two independent CLI runs. Only synthetic test fixtures provision evidence (see [storage tests](tests/storage.rs)). Do not add markers to a live archive. Unbound commands still work as before: inventory lists the archive marker like any other file.
+
+The caller must independently trust the binding contents, its parent and path to it, including the working directory for relative paths. Keep it protected outside the workspace. Milton rejects a binding beneath the opened workspace and never discovers one from configuration or defaults. Use physical paths without `..` or symlink components (on macOS, `/private/tmp` rather than `/tmp`). The binding, `milton.toml` (at most 1 MiB for verification) and both markers must be single-link regular files. The archive follows the same relative root rules as inventory.
+
+The v1 binding is exactly 72 binary bytes: ASCII `MILTON`, byte zero, byte one, then two 32-byte records in **workspace, archive** order. Each record contains the directory's nonzero device and inode numbers (each unsigned 64-bit little-endian), then an independent 16-byte token matching the exact contents of `.milton-id` in that directory. Neither directory identities nor tokens may coincide. Any adjacent `.milton-id.md` is a conflict, not a sidecar to ignore.
+
+Success prints `Workspace and archive verified.` or `{"verified":true}`. With `--json`, failures leave stdout empty and return a nonzero exit with `error.code` and `error.message` on stderr. Codes are `invalid_arguments`, `invalid_binding`, `unverified_workspace`, `invalid_configuration` and `unverified_archive`. Failure does not establish that any files were lost.
+
+This is a [continuity check](docs/research/storage-identity.md) for quiescent local trees with stable descriptor identities, not authentication or permission to write. A remount may renumber devices; reused numbers and a copied token can make clones indistinguishable. It cannot detect trusted-state replacement or rollback by the same user, concurrent substitution or mount aliases. Network and virtual filesystems are unqualified.
+
+## Capture a synthetic archive baseline
+
+`milton baseline <workspace> --binding <trusted-external-file> [--json]` prints a JSON manifest (compact with `--json`, otherwise indented). Use only trusted, quiescent synthetic storage meeting the verification requirements above. Run `cargo test --locked --test baseline` for [disposable examples](tests/baseline.rs). No index is required or consulted. Neither verification nor refresh captures a baseline automatically.
+
+The manifest has `format_version: 1`, the configured `archive_root`, `binding_sha256` over the exact 72 verified bytes and `files` sorted by workspace-relative UTF-8 `path`. Each file records:
+
+- `role`: `original`, `sidecar` or `orphan_sidecar`, using inventory pairing after excluding only the verified archive-root `.milton-id`. Nested markers remain ordinary candidates.
+- `original_path`: the paired original’s workspace-relative path for a sidecar, otherwise `null`.
+- `size_bytes` and `sha256` over raw bytes, without parsing, text conversion or execution. Both digest fields use lowercase hexadecimal.
+
+Capture takes a shared nonblocking workspace lock. A conflicting writer (`workspace_busy`), failed verification, unreadable file, invalid UTF-8 name, symlink, hard-linked file, special file or detected change stops capture without a partial manifest. With `--json`, errors use the verification envelope above; incomplete scans report `invalid_baseline_source`. File reads stream in 64 KiB chunks with no index text limit. Memory also scales with the number and length of paths and the resulting JSON, and directory handles with traversal depth.
+
+**Check the saved manifest size before relying on it for comparison.** Capture can succeed with a manifest larger than the **8 MiB (8,388,608 bytes)** that `doctor` accepts, including whitespace. `--json` produces compact output but does not guarantee it fits. The limit applies to the manifest, not to the original files.
+
+**Keep the output private.** Paths and digests can identify sensitive material. Milton does not save it. Accept only complete output from a successful run and protect it independently outside both the workspace and the dedicated index state directory. Never redirect over existing evidence: the shell can truncate it before Milton runs. The manifest is neither a backup nor authenticated proof of identity, authorship or a point-in-time snapshot. See [security](docs/security.md#baseline-capture).
+
+## Compare a synthetic archive with a protected baseline
+
+`milton doctor <workspace> --binding <trusted-external-file> --baseline <protected-manifest> [--json]` compares a saved v1 baseline with a complete fresh capture. Use the same trusted, quiescent synthetic storage as above. See `cargo test --locked --test doctor` for [disposable CLI examples](tests/doctor.rs). No search index, generation or document assertion is consulted. Doctor does not update the baseline, repair files or create missing storage.
+
+Supply a single-link regular manifest outside the workspace and index state. The same physical path rules as for the binding apply. The limit is **8 MiB (8,388,608 bytes)** including whitespace, even if capture produced a larger manifest. Doctor requires exact v1 fields, lowercase digests, strictly sorted unique paths under the configured root, and roles and pairings consistent with those paths. The verified binding digest and configured root must both match. Protect the file, its path and the report independently; validation cannot authenticate evidence or detect rollback.
+
+- **Exit 0:** no differences (`{"findings":[]}`). Replacing a file with identical bytes at the same path and role is clean.
+- **Exit 3:** differences. Human output escapes paths. JSON `findings` are sorted by exact UTF-8 `path`. `before` and `after` each give `role` and `original_path` as in the manifest, or `null` for a location not observed on that side. `bytes_changed` compares size and SHA-256 (`null` for additions and absences). A change to a paired sidecar reports a metadata file edit, not who made it. Pairing can change even when bytes do not.
+- **Exit 1:** operational failure; **2:** argument error. Argument, validation and capture failures leave stdout empty. With `--json`, stderr uses the verification error envelope. `invalid_baseline` covers unreadable, unsafe, oversized or malformed evidence; `baseline_scope_mismatch` means a different binding digest or configured root. Capture errors, including `workspace_busy`, apply unchanged.
+
+If `doctor`, `baseline`, `index inspect` or `index assert-document` cannot write or flush its report, the command exits 1 (`output_failed` with `--json`). A reader may already have received a prefix. Discard incomplete output. A transport failure does not roll back a committed operation; check `index inspect` before retrying an assertion.
+
+An absence means only that a previously observed path was not found in the complete verified scan. A marker-only archive can produce absences; a disconnected or substituted root fails verification instead. Two paths are never combined into a move. Results do not establish deletion, intent or document continuity.
+
+## Rehearse a synthetic restore
+
+The [local synthetic restore rehearsal](docs/research/restore.md#run-locally) uses disposable fixtures to verify restored bytes and index records and confirm that Milton rejects the relocated workspace. It does not show that a backup survives loss of its source storage. Independent physical backup protection remains unverified.
+
+## Initialise a synthetic index store
+
+Run `cargo test --locked --test index` for a disposable example using the [synthetic fixture](tests/index/fixture.rs). With equivalent **synthetic** verified storage, supply the binding and the same dedicated state directory explicitly on each run:
+
+```sh
+milton index init "$workspace" --binding "$binding" --state "$state" --json
+milton index status "$workspace" --binding "$binding" --state "$state" --json
+milton index refresh "$workspace" --binding "$binding" --state "$state" --json
+milton index search "$workspace" 'nota' --binding "$binding" --state "$state" --json
+milton index rebuild "$workspace" --binding "$binding" --state "$state" --json
+```
+
+The first two commands return `{"schema_version":1}` for a new store. `index init` needs an existing, empty, caller-trusted private directory outside the workspace, separate from the binding. Use physical paths as for verification and local, quiescent storage. The directory must belong to the effective user with no group or other permission bits (normally `0700`). Protect its ancestors and check ACLs yourself. Do not select a new location to work around missing storage.
+
+Initialisation exclusively creates and syncs `witness`, then creates `index/store.sqlite3` in a fresh directory. Schema 1 stores only a SHA-256 digest of the verified binding and random witness, not plaintext identity tokens or document data. Keep both files together. `index status` is read-only. Unknown entries, SQLite side files, partial or mismatched state, and unsupported versions stop verification. Neither command recovers, upgrades or replaces existing state. Preserve all artifacts on failure for independent review. **If all evidence disappears**, or a different empty parent is supplied, Milton cannot distinguish that from first use; only explicit `index init` can create a store.
+
+With `--json`, errors use the storage verification envelope and codes above, plus `index_busy` (cooperating lock held), `index_not_initialized` (empty state directory outside init), `invalid_index_state` (including missing, non-private, unexpected or already occupied state) and `invalid_index_database` (SQLite, schema or ownership check failed). An empty directory is not evidence that no earlier store existed.
+
+### Refresh, search and rebuild
+
+Only `index refresh` upgrades schemas 1–4 and 6 to 7, skipping the isolated rehearsal schema 5. It returns `{"schema_version":7}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact; after interruption, a leftover journal blocks all access. Preserve it; Milton does not recover it.
+
+`index search` is read-only and requires a successful refresh (`index_not_refreshed` otherwise). It searches the last snapshot, not pending edits. Supply a nonblank UTF-8 query of at most 4096 bytes without NUL (`invalid_query`). The query is one literal FTS5 `unicode61` token phrase, not a substring or expression: case and many Latin accents fold, punctuation separates tokens, and `OR` is a word, not an operator.
+
+JSON returns `{"hits":[]}` for no matches. Each hit has `occurrence_id`, `path`, `sidecar` (path or null), `path_match` and `sidecar_match` (paired text). Results sort by UTF-8 path then ID. Each location keeps its opaque ID in this store, even after absence or replacement; moving to a new path gets a different ID. This is not a document identity or proof of unchanged bytes. Protect state: it retains paths and stores sidecar text without encryption.
+
+On schema 7, a matching successful extraction adds `extraction_match` to the same hit, with `attempt_id` (the result ID), `generation`, `profile`, `adapter_sha256`, `engine_sha256` and `model_sha256`. Otherwise the field is absent. Only the current generation and occurrence qualify. Every successful refresh retires these matches, even at unchanged paths: refresh does not hash originals. A failed refresh preserves them. Search never returns the extracted text.
+
+The Rust library’s `search_index` returns `SearchHit` for path and sidecar matches only. The CLI uses `search_index_with_extractions`, which returns `EnrichedSearchHit` with `hit` and optional `extraction_match`. An extraction-only match has both path and sidecar flags set to false.
+
+`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":7}` after a new refresh, or 2, 3, 4 or 6 for a legacy snapshot). Paths, paired text and IDs come from the last refresh, so pending archive edits stay invisible until you refresh again. Rebuild restores extraction terms from retained current successes on schema 7. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage. A leftover journal still blocks access.
+
+### Inspect and assert document relationships
+
+After refresh, use `index inspect` to choose occurrences from the published generation, not from the live tree. In this **synthetic** example, set `generation`, `a`, `b` and `c` from the first report. The caller asserts that A and B carry one representation and C carries another representation of the same document:
+
+```sh
+milton index inspect "$workspace" --binding "$binding" --state "$state" --json
+milton index assert-document "$workspace" --binding "$binding" --state "$state" \
+  --generation "$generation" --representation "$a,$b" --representation "$c" --json
+milton index inspect "$workspace" --binding "$binding" --state "$state" --json
+```
+
+Inspection is read-only. It returns `generation`, `occurrences` in path order (including `occurrence_id`, `path`, `sidecar` and `file_id`, null when unassociated), and all `assertions` in recording order. An assertion returns the saved `document_id`, `generation`, `origin: caller_assertion` and `representations` in first request order. Each `representation_id` groups `files` in path order with distinct `file_id` values and their occurrence and path evidence, including the sidecar path or null at that refresh. These are caller statements, not authentication, approval or proof of original contents. Keep the private store backed up: neither search nor the archive can reconstruct this history.
+
+Use the exact opaque IDs (32 lowercase hex digits). Empty groups, malformed IDs and repeated occurrences are `invalid_assertion`. Both commands need a schema 3, 4, 6 or 7 refresh (`index_not_refreshed` otherwise). An old generation is `stale_generation`, even for a retry. Unknown, foreign or absent occurrences are `occurrence_not_present`. Retrying the same groups in any order in the same generation returns the same record; any other overlap is `assertion_conflict`. Disjoint selections create separate documents. Nothing is reassigned. Refresh never transfers associations to new observations, even at unchanged paths. Rebuild leaves the generation and evidence alone.
+
+## Pending synthetic sidecar intent (library only)
+
+Milton 0.4.0 exposes preparation and read-only inspection of a pending append in the Rust library, not in the CLI. `index inspect` reports published locations and document assertions, not pending intent. Run `cargo test --locked --test index intent::` and `cargo test --locked --lib kill_after_durable_intent` for disposable examples. Use only trusted, quiescent synthetic fixtures, never a live archive.
+
+On schema 4, 6 or 7, `prepare_sidecar_append` checks the caller’s binding digest, configured root, exact pair and both SHA-256 revisions against a fresh strict archive observation. It records one literal UTF-8 suffix (1–4096 bytes, no NUL; result at most 1 MiB) and exact prior bytes **in private SQLite only**. An identical request against matching sources returns the same opaque changeset ID. A different pending request conflicts. Refresh and rebuild retain the record.
+
+`inspect_pending_append` returns no intent or the recorded caller provenance, pair and expected/proposed digests without the text. It checks storage, not current pair contents. This is neither approval nor completed history. There is no public publish, resume, compensation or cleanup operation.
+
+### Test-only recovery rehearsal
+
+`cargo test --locked --lib recovery::` rehearses staging, publication and compensation only inside the library test binary. It generates disposable pairs, kills the writer after intent, synced staging, publication before completion, and completion in each direction, and checks repeated inspection and retry. This requires local storage with user extended attributes and stable file identities. See [recovery limits](docs/architecture.md#recovery-rehearsal). This is not live-use authority, a power-loss guarantee or independent backup evidence.
+
+## Extraction history (library only)
+
+`inspect_extraction_attempts(workspace, binding, state)` reads schemas 6 and 7 in recorded order. Earlier shipped schemas return `index_not_refreshed` without migration. Schema 6 binaries cannot open schema 7; there is no downgrade. Schema 5 remains test-only. Use disposable synthetic stores only.
+
+The report distinguishes unfinished starts, sanitized failures and successes. It includes IDs and digest evidence, never paths, diagnostics or extracted text. **Protect the store, journals and backups:** successful history can retain up to 1 MiB of private UTF-8 text per attempt. Search terms are sensitive too. Refresh and rebuild preserve history. Only schema 7 accepts new attempts, committing success and derived terms together. There is no OCR command or automatic retry.
+
+`extract_scan(workspace, binding, state, &request)` runs one [trusted synthetic fixture](docs/architecture.md#extraction-history) under exclusive guards. Supply a current generation and occurrence, trusted input SHA-256 and independently approved adapter, embedded engine and model SHA-256 pins. Start with `prior_id: None`. Only an explicit retry naming the latest failed or interrupted attempt with the same evidence is allowed. Check the returned status: a recorded failure also returns an attempt. After an error inspect history before taking any action. `cargo test --locked --test index scan::extraction` exercises this path, including process death. This is not an OCR qualification.
+
+## Development
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+scripts/docs.sh
+```
+
+The docs check verifies the quickstart output in temporary storage and compares two renders of CLI help, including nested commands, with the committed reference. Regenerate it with `scripts/docs.sh --write`.
+
+CI uses the ordinary compiled CLI only to observe the test-only recovery in both directions. The test captures an external `baseline` before append intent and a second one before compensation on the same generated fixture. It runs `doctor` twice after each killed writer and after each retry. Intent alone yields no differences, the synced stage appears as an added file, and publication changes the sidecar relative to that direction's baseline. After compensation, `doctor` must also report a clean result against the original baseline. This is read-only byte and path evidence. Separately, the rehearsal checks publication provenance and holds the original open from the first baseline to verify that an identical-byte replacement cannot pass as preservation. It also verifies that ordinary `index status` and `index inspect` reject rehearsal schema 5.
+
+Reproduce the gate from a fresh target directory (in a subshell):
+
+```sh
+(
+  set -eu
+  export CARGO_TARGET_DIR="$(mktemp -d)"
+  cargo build --locked
+  export MILTON_RECOVERY_CLI="$CARGO_TARGET_DIR/debug/milton"
+  scripts/recovery-cli.sh
+)
+```
+
+The gate requires an absolute executable path and exactly one receipt for each of the eight direction/boundary pairs. Run each negative check inside the subshell above, before its closing parenthesis, so both exports are in scope. `scripts/recovery-cli.sh no_such_test` must fail even though Cargo reports zero matched tests. `MILTON_RECOVERY_CLI="$CARGO_TARGET_DIR/missing" scripts/recovery-cli.sh` must fail with a missing executable, and `MILTON_RECOVERY_CLI=/usr/bin/true scripts/recovery-cli.sh` must fail even though that executable exits successfully. Plain `cargo test --locked` does not require the separate gate or its environment variable.
+
+CI runs these checks on pull requests, pushes to `main`, all `v*` tags (including release candidates) and manual dispatch. It requires macOS ARM64, Linux GNU x86-64 and Linux GNU ARM64. If `ubuntu-24.04-arm` is unavailable, CI cannot pass.

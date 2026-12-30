@@ -1,0 +1,8 @@
+/target/
+.DS_Store
+.env
+.env.*
+.milton/
+milton.toml
+*.sqlite*
+*.eml

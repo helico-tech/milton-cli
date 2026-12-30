@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: rustup default stable
+      - run: cargo fmt --check
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+      - run: scripts/docs.sh
+      - name: Exercise synthetic storage identity checks
+        run: python3 -I -B docs/research/storage_identity.py
+      - name: Check Python SQLite for restore rehearsal
+        run: |
+          python3 -I -B -c "
+          import sqlite3
+          import sys
+
+          print(f'Python {sys.version.split()[0]}, SQLite {sqlite3.sqlite_version}', flush=True)
+          if sys.version_info < (3, 10) or sqlite3.sqlite_version_info < (3, 43):
+              raise SystemExit('Restore rehearsal requires Python 3.10+ and SQLite 3.43+')
+          db = sqlite3.connect(':memory:')
+          db.execute(\"CREATE VIRTUAL TABLE probe USING fts5(body, content='', contentless_delete=1)\")
+          db.close()
+          print('SQLite FTS5 contentless_delete supported.')
+          "
+      - run: cargo build --locked
+      - name: Check interrupted recovery with compiled CLI
+        env:
+          MILTON_RECOVERY_CLI: ${{ github.workspace }}/target/debug/milton
+        run: scripts/recovery-cli.sh
+      - name: Rehearse synthetic restore
+        # Tracebacks can include synthetic CLI arguments. Debug failures locally.
+        run: python3 -I -B docs/research/restore.py rehearse 2>/dev/null
