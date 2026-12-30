@@ -1,0 +1,458 @@
+"""Manual native runner probe. Only 'check' is for development hosts."""
+import gzip
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+
+MIB = 1024 * 1024
+DOWNLOAD_CAP = 64 * MIB
+HERE = Path(__file__).resolve().parent
+PACKAGES = json.loads((HERE / 'packages.json').read_text())
+MODEL = '65727574dfcd264acbb0c3e07860e4e9e9b22185'
+ENGLISH = '7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2'
+TARGETS = {
+    'ubuntu-24.04': ('Linux', 'x86_64', 'X64', 'x86_64-linux-gnu', 'intel'),
+    'ubuntu-24.04-arm': ('Linux', 'aarch64', 'ARM64', 'aarch64-linux-gnu', 'arm'),
+    'macos-15': ('Darwin', 'arm64', 'ARM64', 'aarch64-apple-darwin', 'apple'),
+}
+IMAGES = {
+    'PAPER': '20c7ed4456fb878edbe9b30d4bbe24b42613406ab7ba731a8d2202cdc3a2fa50',
+    'WATER': '676fc25a287c5e0d5b32bfdcb341957c7746f1d09184cf0205130d2209e54a5f',
+}
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def runner():
+    env = os.environ
+    require(all(env.get(k) == v for k, v in {
+        'GITHUB_ACTIONS': 'true', 'RUNNER_ENVIRONMENT': 'github-hosted',
+        'GITHUB_REPOSITORY': 'helico-tech/milton-cli', 'GITHUB_REF': 'refs/heads/main',
+        'GITHUB_EVENT_NAME': 'workflow_dispatch',
+    }.items()), 'manual hosted main workflow only')
+    system, machine, arch, triple, receipt = TARGETS[env['OCR_TARGET']]
+    require((platform.system(), platform.machine(), env['RUNNER_ARCH']) ==
+            (system, machine, arch), 'wrong native target')
+    return Path(env['RUNNER_TEMP']).resolve() / 'milton-ocr', triple, receipt
+
+
+def inputs(triple):
+    yield 'eng.traineddata', f'https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/{MODEL}/eng.traineddata', ENGLISH, None
+    for name, pin in PACKAGES.items():
+        version = pin['version']
+        (build,) = [b for b in pin['sha256'] if b.startswith(triple)]
+        filename = f"{name}.v{version.split('+')[0]}.{build}.tar.gz"
+        url = f'https://github.com/JuliaBinaryWrappers/{name}_jll.jl/releases/download/{name}-v{version}/{filename}'
+        yield name, url, pin['sha256'][build], pin['size'][build] if name == 'Tesseract' else None
+
+
+def verified_input(path, sha, exact):
+    limit = exact or DOWNLOAD_CAP
+    with path.open('rb') as source:
+        data = source.read(limit + 1)
+    require(len(data) <= limit and (exact is None or len(data) == exact), f'{path.name} size mismatch')
+    require(digest(data) == sha, f'{path.name} checksum mismatch')
+    return data
+
+
+def provision(root, triple):
+    root.mkdir(mode=0o700)
+    for name, url, sha, exact in inputs(triple):
+        dest = root / name
+        subprocess.run(['/usr/bin/curl', '-q', '-fsSL', '--proto', '=https', '--max-time', '90',
+                        '--max-filesize', str(exact or DOWNLOAD_CAP), '-o', dest, url], check=True, env={})
+        print(url, sha, len(verified_input(dest, sha, exact)))
+    admit(root, runtime(root, triple, write=True))
+    subprocess.run(['/usr/bin/cc', '-Wall', '-Werror', HERE / 'offline.c', '-o', root / 'offline'], check=True)
+
+
+def native(data, machine):
+    if machine == 'arm64':
+        return data[:8] == bytes.fromhex('cffaedfe0c000001')
+    return (data[:6] == b'\x7fELF\x02\x01' and
+            int.from_bytes(data[18:20], 'little') == {'aarch64': 183, 'x86_64': 62}[machine])
+
+
+def selected_members(data, name, *, expanded=512 * MIB, per_file=128 * MIB, selected=512 * MIB):
+    # Bound even ignored tar records and padding before parsing or resolving links.
+    with tempfile.TemporaryFile() as raw, gzip.GzipFile(fileobj=io.BytesIO(data), mode='rb') as source:
+        while chunk := source.read(MIB):
+            require(raw.tell() + len(chunk) <= expanded, 'expanded archive too large')
+            raw.write(chunk)
+        raw.seek(0)
+        with tarfile.open(fileobj=raw, mode='r:') as archive:
+            for count, member in enumerate(archive, 1):
+                require(count <= 16384 and 0 <= member.size <= expanded and not member.issparse(),
+                        'invalid archive layout')
+            # Charge aliases at their resolved size, not the link header's zero bytes.
+            for member in archive.getmembers():
+                path = Path(member.name)
+                engine = name == 'Tesseract' and path == Path('bin/tesseract')
+                if not engine and not (path.parent == Path('lib') and
+                        re.fullmatch(r'lib[\w.+-]+(?:\.dylib|\.so(?:\.\d+)*)', path.name)):
+                    continue
+                limit = min(per_file, selected)
+                with archive.extractfile(member) as stream:
+                    contents = stream.read(limit + 1)
+                require(len(contents) <= limit, 'runtime member too large')
+                selected -= len(contents)
+                yield path, contents
+
+
+def runtime(root, triple, *, write=False):
+    # Derive the reference directly from the reviewed package member, never installed files.
+    expected = {}
+    for name, _, sha, exact in inputs(triple):
+        data = verified_input(root / name, sha, exact)
+        if name == 'eng.traineddata':
+            expected[Path('model') / name] = sha
+            if write:
+                (root / 'model').mkdir()
+                (root / 'model' / name).write_bytes(data)
+            continue
+        for path, contents in selected_members(data, name):
+            require(path not in expected, 'duplicate runtime member')
+            require(native(contents, platform.machine()), 'wrong binary architecture')
+            expected[path] = digest(contents)
+            if not write:
+                continue
+            dest = root / path
+            dest.parent.mkdir(exist_ok=True)
+            mode = 0o700 if path == Path('bin/tesseract') else 0o600
+            with open(dest, 'xb', opener=lambda p, f: os.open(p, f, mode)) as out:
+                out.write(contents)
+    return expected
+
+
+def admit(root, expected):
+    require(Path('bin/tesseract') in expected and expected.get(Path('model/eng.traineddata')) == ENGLISH,
+            'missing approved input')
+    for path, sha in expected.items():
+        file = root / path
+        require(file.resolve() == file and file.is_file() and digest(file.read_bytes()) == sha,
+                f'unapproved {path}')
+    require(os.access(root / 'bin/tesseract', os.X_OK), 'missing executable')
+
+
+def rejects(operation, reason=None):
+    try:
+        operation()
+    except ValueError as error:
+        if reason and str(error) != reason:
+            raise
+        return
+    raise RuntimeError('negative control accepted')
+
+
+def controls(root, expected):
+    engine = root / 'bin/tesseract'
+    model = root / 'model/eng.traineddata'
+    for file in (engine, model):
+        saved = file.rename(root / 'held')
+        if file == model:
+            file.write_bytes(b'wrong')
+        rejects(lambda: admit(root, expected), f'unapproved {file.relative_to(root)}')
+        saved.replace(file)
+        admit(root, expected)
+
+
+def scan_images(root, expected, trace, mac, listing, seen, overlaps):
+    main_seen = False
+    for raw in trace.splitlines():
+        line = raw.decode()
+        if listing:
+            # glibc --list resolves the transitive closure without running initializers.
+            if re.fullmatch(r'\s*linux-vdso\.so\.1 \(0x[0-9a-f]+\)', line):
+                continue
+            match = re.fullmatch(r'\s*(?:(\S+) => )?(/.+) \(0x[0-9a-f]+\)', line)
+            require(match, 'unresolved loader entry')
+            path = Path(match[2])
+            require(not match[1] or match[1] == path.name or
+                    (match[1].startswith('/') and Path(match[1]).resolve() == path.resolve()),
+                    'unexpected library alias')
+        elif mac:
+            if not line.startswith('dyld['):
+                continue
+            match = re.fullmatch(r'dyld\[\d+\]:\s+(?:<[^>]+>\s+)?(/.+)', line)
+            require(match, 'malformed dyld trace')
+            path = Path(match[1])
+            # Compare the raw spelling before Path normalizes dot components or separators.
+            engine = Path('bin/tesseract')
+            if match[1] == str(root / engine):
+                require(not main_seen and path.resolve() == path and path.is_file() and
+                        digest(path.read_bytes()) == expected.get(engine), 'unapproved dyld main')
+                main_seen = True
+                continue
+        else:
+            if 'calling init: ' not in line:
+                continue
+            path = Path(line.split('calling init: ', 1)[1].strip())
+        require(path.is_absolute(), 'relative loader result')
+        # dyld shared-cache paths need not exist as individual files on disk.
+        if mac and str(path).startswith(('/usr/lib/', '/System/Library/')):
+            require('..' not in path.parts, 'system fallback')
+            if Path('lib') / path.name in expected or path.name.startswith(('libtesseract.', 'libleptonica.')):
+                require(re.fullmatch(r'lib[A-Za-z0-9.+_-]{1,76}', path.name), 'system fallback')
+                origin = 'usr-lib' if str(path).startswith('/usr/lib/') else 'system-library'
+                overlaps.add((origin, path.name))
+            continue
+        original = Path(os.path.normpath(path))
+        path = path.resolve()
+        if not mac and re.fullmatch(r'/usr/lib/(?:aarch64|x86_64)-linux-gnu/(?:ld-linux-[\w-]+|lib(?:c|m|pthread|dl|rt|gcc_s|stdc\+\+|gomp|atomic))\.so[.\d]*', str(path)):
+            continue
+        require(path.is_relative_to(root), 'unapproved library')
+        rel = path.relative_to(root)
+        require(original == path and rel.parent == Path('lib') and rel in expected, 'unapproved library')
+        seen.add(path)
+    require(not mac or main_seen, 'missing dyld main')
+    for prefix in ('libtesseract.', 'libleptonica.'):
+        require(any(path.name.startswith(prefix) for path in seen), 'missing runtime trace')
+
+
+def check_libraries(root, expected, trace, mac, *, listing=False):
+    seen = set()
+    overlaps = set()
+    suffix = ''
+    try:
+        scan_images(root, expected, trace, mac, listing, seen, overlaps)
+    except (ValueError, OSError, RuntimeError):
+        if not overlaps:
+            raise
+        # Keep the collision, never the failing path or raw trace.
+        suffix = '; incomplete trace'
+    if overlaps:
+        # The packaged alias may appear after the OS image.
+        details = []
+        for origin, name in sorted(overlaps)[:4]:
+            pin = expected.get(Path('lib') / name)
+            aliases = sorted(p.name for p in seen if pin and expected[p.relative_to(root)] == pin)
+            loaded = name if name in aliases else next(iter(aliases), 'none')
+            if not re.fullmatch(r'[A-Za-z0-9.+_-]{1,79}', loaded):
+                loaded = 'redacted'
+            details.append(f'{origin}:{name} packaged={loaded}')
+        raise ValueError(f'system fallback ({len(overlaps)}): ' + '; '.join(details) + suffix)
+    return sorted(seen)
+
+
+def invoke(root, expected, scratch, args, data, *, listing=False):
+    mac = sys.platform == 'darwin'
+    command = [root / 'offline', root / 'bin/tesseract', *args]
+    if listing:
+        loader = {'x86_64': '/lib64/ld-linux-x86-64.so.2', 'aarch64': '/lib/ld-linux-aarch64.so.1'}
+        command[1:1] = [loader[platform.machine()], '--list']
+    env = {'GITHUB_ACTIONS': 'true', 'LC_ALL': 'C', 'OMP_THREAD_LIMIT': '1'}
+    if mac:
+        command = ['/usr/bin/sandbox-exec', '-p', '(version 1)(allow default)(deny network*)', *command]
+    with tempfile.TemporaryFile(dir=scratch) as out, tempfile.TemporaryFile(dir=scratch) as err:
+        result = subprocess.run(command, env=env, cwd=scratch, input=data, stdout=out, stderr=err, timeout=20)
+        require(result.returncode == 0 and max(out.tell(), err.tell()) <= 1048576, 'native probe failed')
+        out.seek(0)
+        err.seek(0)
+        if listing:
+            return check_libraries(root, expected, out.read(), mac, listing=True)
+        libraries = check_libraries(root, expected, err.read(), mac)
+        return out.read().decode().replace('\r\n', '\n').strip(' \t\n\f'), libraries
+
+
+def recognize(root, triple, receipt):
+    expected = runtime(root, triple)
+    admit(root, expected)
+    controls(root, expected)
+    with tempfile.TemporaryDirectory(dir=root) as scratch:
+        if sys.platform == 'linux':
+            resolved = invoke(root, expected, scratch, [], b'', listing=True)
+        version, libraries = invoke(root, expected, scratch, ['--version'], b'')
+        if sys.platform == 'linux':
+            require(libraries == resolved, 'loader preflight mismatch')
+        require(version.splitlines()[:2] == ['tesseract 5.5.5', ' leptonica-1.87.0'], 'version mismatch')
+        print(os.environ['GITHUB_SHA'], triple, root / 'bin/tesseract', version.splitlines()[:2], MODEL)
+        for path, sha in sorted(expected.items()):
+            if path.parent != Path('lib') or root / path in libraries:
+                print(root / path, sha)
+        args = ['stdin', 'stdout', '--tessdata-dir', root / 'model', '-l', 'eng',
+                '--oem', '1', '--psm', '7', '--dpi', '300']
+        count = 0
+        for _ in range(2):
+            for word, data in fixtures():
+                text, linked = invoke(root, expected, scratch, args, data)
+                require(text == word and linked == libraries, 'recognition or linkage mismatch')
+                count += 1
+    admit(root, expected)
+    require(count == 4, 'incomplete probe')
+    print('Missing executable and wrong model rejected; four offline matches', list(IMAGES.values()))
+    with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+        print(f'{receipt}={count}', file=out)
+
+
+GLYPHS = {
+    'A': ('01110', '11011', '11011', '11111', '11011', '11011', '11011'),
+    'E': ('11111', '11000', '11000', '11110', '11000', '11000', '11111'),
+    'P': ('11110', '11011', '11011', '11110', '11000', '11000', '11000'),
+    'R': ('11110', '11011', '11011', '11110', '11010', '11011', '11011'),
+    'T': ('11111', '00100', '00100', '00100', '00100', '00100', '00100'),
+    'W': ('10001', '10001', '10001', '10101', '10101', '11011', '10001'),
+}
+
+
+def fixtures():
+    white = b'\xff' * 24
+    border = b'\xff' * (312 * 24)
+    for word, sha in IMAGES.items():
+        rows = []
+        for y in range(7):
+            pattern = '00'.join(GLYPHS[ch][y] for ch in word)
+            ink = b''.join((b'\x00' if bit == '1' else b'\xff') * 8 for bit in pattern)
+            rows.append((white + ink + white) * 8)
+        data = b'P5\n312 104\n255\n' + border + b''.join(rows) + border
+        require(len(data) == 32463 and digest(data) == sha and
+                not any(token.encode() in data.upper() for token in IMAGES), 'bad fixture')
+        yield word, data
+
+
+def check_dyld(root, engine):
+    libs = [Path('lib/libtesseract.5.5.dylib'), Path('lib/libleptonica.6.dylib')]
+    extra = Path('lib/libpng16.16.dylib')
+    pins = {path: path.name for path in [*libs, extra]}
+    pins[engine] = digest(b'inert')
+    prefix = 'dyld[231]: <B9B2ADB6-E42B-3C2E-A20D-A06998AB74D6> '
+
+    def parse(entries, expected=pins):
+        trace = ''.join(f'{prefix}{entry}\n' for entry in entries).encode()
+        return check_libraries(root, expected, trace, True)
+
+    main = root / engine
+    paths = [root / lib for lib in libs]
+    rest = ['/usr/lib/libSystem.B.dylib', *paths]
+    entries = [main, *rest]
+    baseline = parse(entries)
+    require(baseline == sorted(paths), 'dyld main mixed with libraries')
+    require(parse([*entries, root / extra]) != baseline, 'undetected library set drift')
+    rejects(lambda: parse([]))
+    rejects(lambda: parse(rest))
+    rejects(lambda: parse(entries, {**pins, engine: digest(b'other')}))
+    rejects(lambda: parse(entries[:-1]))
+    rejects(lambda: parse([*entries, '/usr/lib/libtesseract.5.5.dylib']),
+            'system fallback (1): usr-lib:libtesseract.5.5.dylib packaged=libtesseract.5.5.dylib')
+    overlap = '/System/Library/private/libpng16.16.dylib'
+    rejects(lambda: parse([overlap, *entries]),
+            'system fallback (1): system-library:libpng16.16.dylib packaged=none')
+    rejects(lambda: parse([*entries, overlap, '/tmp/private/unknown.dylib']),
+            'system fallback (1): system-library:libpng16.16.dylib packaged=none; incomplete trace')
+    other = Path('lib/libpng16.dylib')
+    rejects(lambda: parse([overlap, *entries, root / other], {**pins, other: pins[extra]}),
+            'system fallback (1): system-library:libpng16.16.dylib packaged=libpng16.dylib')
+    partial = f'{prefix}{overlap}\n{prefix}{root / extra}\n'.encode() + b'\xff'
+    rejects(lambda: check_libraries(root, pins, partial, True),
+            'system fallback (1): system-library:libpng16.16.dylib packaged=libpng16.16.dylib; incomplete trace')
+    rejects(lambda: parse([*entries, '/usr/lib/libtesseract.::warning::']), 'system fallback')
+    rejects(lambda: parse([*entries, '/usr/lib/libtesseract.' + 'x' * 100]), 'system fallback')
+    many = [f'/usr/lib/libtesseract.{i}' for i in range(6)]
+    details = '; '.join(f'usr-lib:libtesseract.{i} packaged=none' for i in range(4))
+    rejects(lambda: parse([*entries, *many]), f'system fallback (6): {details}')
+    alias = root / 'bin/alias'
+    alias.symlink_to(main)
+    rejects(lambda: parse([main, *entries]))
+    for wrong in (alias, root / 'bin/other', f'{root}/bin/../bin/tesseract',
+                  f'{root}/bin/./tesseract', f'{root}/bin//tesseract', '/tmp/unknown'):
+        rejects(lambda: parse([wrong, *rest]))
+        rejects(lambda: parse([wrong, *entries]))
+
+
+def check_sizes(root):
+    for triple, size in [('aarch64-linux-gnu', 74262851), ('x86_64-linux-gnu', 75608672),
+                         ('aarch64-apple-darwin', 1576935)]:
+        for name, _, _, exact in inputs(triple):
+            require(exact == (size if name == 'Tesseract' else None), 'wrong size pin')
+    require(DOWNLOAD_CAP == 67108864, 'changed download cap')
+    sample = root / 'sample'
+    sample.write_bytes(b'abc')
+    sha = digest(b'abc')
+    require(verified_input(sample, sha, 3) == b'abc', 'exact size rejected')
+    for size in (2, 4):
+        rejects(lambda: verified_input(sample, sha, size), 'sample size mismatch')
+    rejects(lambda: verified_input(sample, digest(b'bad'), 3), 'sample checksum mismatch')
+
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode='w') as archive:
+        member = tarfile.TarInfo('lib/libfixture.so.1')
+        member.size = 3
+        archive.addfile(member, io.BytesIO(b'abc'))
+        link = tarfile.TarInfo('lib/libfixture.so')
+        link.type = tarfile.SYMTYPE
+        link.linkname = 'libfixture.so.1'
+        archive.addfile(link)
+    data = gzip.compress(raw.getvalue())
+
+    def extract(**limits):
+        return list(selected_members(data, 'sample', **limits))
+
+    require(len(extract(expanded=raw.tell(), per_file=3, selected=6)) == 2, 'archive boundary')
+    rejects(lambda: extract(expanded=raw.tell() - 1), 'expanded archive too large')
+    rejects(lambda: extract(per_file=2), 'runtime member too large')
+    rejects(lambda: extract(selected=5), 'runtime member too large')
+
+
+def check():
+    require(len(list(fixtures())) == 2, 'missing image')
+    for _, _, _, triple, _ in TARGETS.values():
+        pins = list(inputs(triple))
+        require(len(pins) == 13 and all(re.fullmatch('[a-f0-9]{64}', sha) for _, _, sha, _ in pins),
+                'incomplete pins')
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        check_sizes(root)
+        libs = ['libtesseract.so.5', 'libleptonica.so.6']
+        expected = {Path('lib') / name: 'synthetic' for name in libs}
+        paths = sorted(root / path for path in expected)
+        listing = ('\tlinux-vdso.so.1 (0x123)\n\t/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 (0x456)\n' + '\n'.join(
+            f'\t{path.name} => {root}/bin/../lib/{path.name} (0x123)' for path in paths)).encode()
+        require(check_libraries(root, expected, listing, False, listing=True) == paths, 'loader preflight')
+        for bad in (listing.replace(str(root).encode(), b'/usr'), listing + b'\nlibpng.so => not found'):
+            rejects(lambda: check_libraries(root, expected, bad, False, listing=True))
+        prefix = '  1: calling init: '
+        trace = '\n'.join(prefix + str(root / path) for path in expected).encode()
+        require(check_libraries(root, expected, trace, False) == paths, 'trace parser')
+        for bad in (b'/usr/lib/libtesseract.so.5', b'/tmp/unknown'):
+            rejects(lambda: check_libraries(root, expected, trace + b'\n' + prefix.encode() + bad, False))
+        rejects(lambda: check_libraries(root, expected, b'', False))
+        # No executable or valid model is created by the local checks.
+        engine = Path('bin/tesseract')
+        model = Path('model/eng.traineddata')
+        (root / 'bin').mkdir()
+        (root / 'model').mkdir()
+        (root / model).write_bytes(b'wrong')
+        (root / engine).write_bytes(b'inert')
+        check_dyld(root, engine)
+        pins = {engine: digest(b'inert'), model: ENGLISH}
+        rejects(lambda: admit(root, pins), f'unapproved {model}')
+        (root / engine).unlink()
+        rejects(lambda: admit(root, pins), f'unapproved {engine}')
+    print('Synthetic raster, pin, size, archive, admission and loader checks passed')
+
+
+if __name__ == '__main__':
+    mode, = sys.argv[1:]
+    if mode == 'check':
+        check()
+    elif mode == 'provision':
+        root, triple, _ = runner()
+        provision(root, triple)
+    elif mode == 'recognize':
+        recognize(*runner())
+    else:
+        raise SystemExit('unknown mode')
