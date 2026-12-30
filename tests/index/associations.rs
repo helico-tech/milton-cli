@@ -45,15 +45,9 @@ impl Fixture {
     }
 
     fn closed_report(&self, action: &str, args: &[&str], merged: bool) {
-        let (reader, writer) = std::io::pipe().unwrap();
-        drop(reader);
         let mut cmd = self.cli(action);
-        cmd.args(args).stderr(if merged {
-            writer.try_clone().unwrap().into()
-        } else {
-            Stdio::piped()
-        });
-        let out = watched(cmd.stdout(writer), |_| {});
+        cmd.args(args);
+        let out = super::closed_output::run(cmd, merged);
         assert_eq!(
             out.status.code(),
             Some(1),
