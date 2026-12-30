@@ -1,0 +1,612 @@
+use crate::storage::{self, DirectoryLock, VerificationError};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::Path,
+    time::Duration,
+};
+
+pub mod associations;
+pub mod extraction;
+pub mod intent;
+pub mod scan;
+#[cfg(test)]
+pub(crate) mod tests;
+
+#[derive(Debug, Serialize)]
+pub struct IndexStatus {
+    pub schema_version: u32,
+}
+
+#[derive(Debug)]
+pub enum IndexError {
+    Verification(VerificationError),
+    State,
+    Empty,
+    NotRefreshed,
+    InvalidAssertion,
+    StaleGeneration,
+    OccurrenceNotPresent,
+    AssertionConflict,
+    InvalidAppend,
+    AppendConflict,
+    ExtractionConflict,
+    ScanTooLarge,
+    Source,
+    Query,
+    Busy,
+    Database,
+}
+
+impl IndexError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Verification(e) => e.code(),
+            Self::Empty => "index_not_initialized",
+            Self::Query => "invalid_query",
+            Self::Source => "invalid_index_source",
+            Self::ScanTooLarge => "scan_too_large",
+            Self::NotRefreshed => "index_not_refreshed",
+            Self::InvalidAssertion => "invalid_assertion",
+            Self::StaleGeneration => "stale_generation",
+            Self::OccurrenceNotPresent => "occurrence_not_present",
+            Self::AssertionConflict => "assertion_conflict",
+            Self::InvalidAppend => "invalid_append",
+            Self::AppendConflict => "append_conflict",
+            Self::ExtractionConflict => "extraction_conflict",
+            Self::Busy => "index_busy",
+            Self::State => "invalid_index_state",
+            Self::Database => "invalid_index_database",
+        }
+    }
+}
+impl std::fmt::Display for IndexError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "index operation failed: {}", self.code())
+    }
+}
+impl std::error::Error for IndexError {}
+impl From<std::io::Error> for IndexError {
+    fn from(_: std::io::Error) -> Self {
+        Self::State
+    }
+}
+impl From<rusqlite::Error> for IndexError {
+    fn from(_: rusqlite::Error) -> Self {
+        Self::Database
+    }
+}
+
+type Result<T> = std::result::Result<T, IndexError>;
+const SCHEMA: &str =
+    "CREATE TABLE ownership (id INTEGER PRIMARY KEY CHECK(id=1), digest BLOB NOT NULL) STRICT";
+const MIGRATION: &str = "
+    CREATE TABLE occurrences (
+        row_id INTEGER PRIMARY KEY,
+        occurrence_id TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
+        path TEXT NOT NULL UNIQUE
+    ) STRICT;
+    CREATE TABLE snapshot (
+        row_id INTEGER PRIMARY KEY REFERENCES occurrences,
+        sidecar TEXT,
+        body TEXT NOT NULL
+    ) STRICT;
+    CREATE VIRTUAL TABLE terms USING fts5(path, body, content='', contentless_delete=1);
+    PRAGMA user_version=2;";
+const EXTRACTION_SEARCH: &str = "
+    CREATE VIRTUAL TABLE extraction_terms USING fts5(body, content='', contentless_delete=1);
+    PRAGMA user_version=7;";
+const STORE: &str = "index/store.sqlite3";
+
+fn owner(binding: &[u8; 72], witness: &[u8; 32]) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(binding)
+        .chain_update(witness)
+        .finalize()
+        .into()
+}
+
+fn open(path: &Path, mode: OpenFlags) -> Result<Connection> {
+    let db = Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+    db.busy_timeout(Duration::ZERO)?;
+    db.execute_batch(
+        "PRAGMA trusted_schema=OFF;
+         PRAGMA temp_store=MEMORY;
+         PRAGMA foreign_keys=ON;
+         PRAGMA synchronous=EXTRA;
+         PRAGMA fullfsync=ON;",
+    )?;
+    let journal: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if journal != "delete" {
+        return Err(IndexError::Database);
+    }
+    db.query_row("SELECT fts5_source_id()", [], |_| Ok(()))?;
+    Ok(db)
+}
+
+fn private(file: &File) -> Result<()> {
+    let meta = file.metadata()?;
+    if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
+        return Err(IndexError::State);
+    }
+    Ok(())
+}
+
+impl From<fs::TryLockError> for IndexError {
+    fn from(error: fs::TryLockError) -> Self {
+        match error {
+            fs::TryLockError::WouldBlock => Self::Busy,
+            _ => Self::State,
+        }
+    }
+}
+
+fn guard(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    writer: bool,
+) -> Result<(DirectoryLock, DirectoryLock, storage::Verified)> {
+    let first = storage::verified(workspace, binding).map_err(IndexError::Verification)?;
+    let parent = storage::directory(state, Some(&first.workspace)).ok_or(IndexError::State)?;
+    private(&parent)?;
+    #[cfg(test)]
+    tests::checkpoint("verified");
+    // Acquire separately so a busy state directory releases the workspace lock.
+    let root = DirectoryLock::acquire(first.workspace, writer)?;
+    let parent = DirectoryLock::acquire(parent, writer)?;
+    let current = storage::verified(workspace, binding).map_err(IndexError::Verification)?;
+    let locked = parent.dir.metadata()?;
+    let observed = storage::directory(state, Some(&root.dir))
+        .ok_or(IndexError::State)?
+        .metadata()?;
+    private(&parent.dir)?;
+    if current.bytes != first.bytes
+        || (locked.dev(), locked.ino()) != (observed.dev(), observed.ino())
+    {
+        return Err(IndexError::State);
+    }
+    Ok((root, parent, current))
+}
+
+/// Create the first store in an existing, dedicated private state directory.
+pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
+    let (_root, parent, verified) = guard(workspace, binding, state, true)?;
+    contents(state, &[])?;
+    let mut witness = [0; 32];
+    getrandom::fill(&mut witness).map_err(|_| IndexError::State)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(state.join("witness"))?;
+    file.write_all(&witness)?;
+    file.sync_all()?;
+    parent.dir.sync_all()?;
+    #[cfg(test)]
+    tests::checkpoint("witness");
+    DirBuilder::new().mode(0o700).create(state.join("index"))?;
+    let path = state.join(STORE);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    let mut db = open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(SCHEMA)?;
+    tx.execute(
+        "INSERT INTO ownership VALUES (1, ?)",
+        [owner(&verified.bytes, &witness)],
+    )?;
+    tx.execute_batch("PRAGMA user_version=1")?;
+    #[cfg(test)]
+    {
+        tx.cache_flush()?;
+        tests::checkpoint("transaction");
+    }
+    tx.commit()?;
+    File::open(state.join("index"))?.sync_all()?;
+    parent.dir.sync_all()?;
+    Ok(IndexStatus { schema_version: 1 })
+}
+
+// Reject partial state, including hot journals, before SQLite can touch side files.
+fn contents(path: &Path, expected: &[&str]) -> Result<()> {
+    let mut count = 0;
+    for entry in fs::read_dir(path)? {
+        let name = entry?.file_name();
+        if !expected.iter().any(|&s| name == s) {
+            return Err(IndexError::State);
+        }
+        count += 1;
+    }
+    if count != expected.len() {
+        return Err(IndexError::State);
+    }
+    Ok(())
+}
+
+fn existing(parent: &File, name: &str) -> Result<File> {
+    let file = storage::regular(parent, Path::new(name)).ok_or(IndexError::State)?;
+    private(&file)?;
+    Ok(file)
+}
+
+/// Verify an existing index without creating, upgrading or recovering it.
+pub fn index_status(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
+    with_store(workspace, binding, state, false, |_, schema_version, _| {
+        Ok(IndexStatus { schema_version })
+    })
+}
+
+fn with_store<T>(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    writer: bool,
+    operation: impl FnOnce(&mut Connection, u32, &storage::Verified) -> Result<T>,
+) -> Result<T> {
+    with_checked_store(
+        workspace,
+        binding,
+        state,
+        writer,
+        |db, version, verified, _| operation(db, version, verified),
+    )
+}
+
+fn with_checked_store<T>(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    writer: bool,
+    operation: impl FnOnce(
+        &mut Connection,
+        u32,
+        &storage::Verified,
+        &dyn Fn() -> Result<()>,
+    ) -> Result<T>,
+) -> Result<T> {
+    let (_root, parent, verified) = guard(workspace, binding, state, writer)?;
+    if fs::read_dir(state)?.next().is_none() {
+        return Err(IndexError::Empty);
+    }
+    contents(state, &["index", "witness"])?;
+    let mut witness = [0; 32];
+    let mut file = existing(&parent.dir, "witness")?;
+    if file.metadata()?.len() != 32 {
+        return Err(IndexError::State);
+    }
+    file.read_exact(&mut witness)?;
+    let index = state.join("index");
+    let dir = storage::directory(&index, None).ok_or(IndexError::State)?;
+    private(&dir)?;
+    contents(&index, &["store.sqlite3"])?;
+    let mut header = [0; 20];
+    let mut store = existing(&dir, "store.sqlite3")?;
+    store.read_exact(&mut header)?;
+    // WAL-mode databases can create -shm and -wal even when opened read-only.
+    if header[18..] != [1, 1] {
+        return Err(IndexError::Database);
+    }
+    let mode = if writer {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+    };
+    let mut db = open(&state.join(STORE), mode)?;
+    let schema_version = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    // Include SQLite-generated indexes and FTS shadow tables in the exact schema check.
+    let expected = Connection::open_in_memory()?;
+    expected.execute_batch(SCHEMA)?;
+    match schema_version {
+        1 => (),
+        2..=4 | 6..=7 => {
+            expected.execute_batch(MIGRATION)?;
+            if schema_version >= 3 {
+                expected.execute_batch(associations::MIGRATION)?;
+            }
+            if schema_version >= 4 {
+                expected.execute_batch(intent::MIGRATION)?;
+            }
+            if schema_version >= 6 {
+                extraction::migrate(&expected)?;
+            }
+            if schema_version == 7 {
+                expected.execute_batch(EXTRACTION_SEARCH)?;
+            }
+        }
+        #[cfg(test)]
+        5 => {
+            expected.execute_batch(MIGRATION)?;
+            expected.execute_batch(associations::MIGRATION)?;
+            expected.execute_batch(intent::MIGRATION)?;
+            expected.execute_batch(tests::recovery::MIGRATION)?;
+        }
+        _ => return Err(IndexError::Database),
+    }
+    if schema(&db)? != schema(&expected)? {
+        return Err(IndexError::Database);
+    }
+    let integrity: String = db.query_one("PRAGMA integrity_check(1)", [], |r| r.get(0))?;
+    if integrity != "ok" || db.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(IndexError::Database);
+    }
+    let digest: [u8; 32] = db.query_one("SELECT digest FROM ownership", [], |r| r.get(0))?;
+    if digest != owner(&verified.bytes, &witness) {
+        return Err(IndexError::Database);
+    }
+    if schema_version >= 3 {
+        associations::generation(&db)?;
+    }
+    if schema_version >= 6 {
+        extraction::validate(&db)?;
+    }
+    let recheck = || {
+        let fresh = storage::verified(workspace, binding).map_err(IndexError::Verification)?;
+        let current = storage::directory(state, Some(&fresh.workspace)).ok_or(IndexError::State)?;
+        let subdir = storage::directory(&index, None).ok_or(IndexError::State)?;
+        contents(state, &["index", "witness"])?;
+        let mut token = [0; 32];
+        let mut witness_file = existing(&current, "witness")?;
+        witness_file.read_exact(&mut token)?;
+        if fresh.bytes != verified.bytes
+            || fresh.root != verified.root
+            || token != witness
+            || witness_file.metadata()?.len() != 32
+        {
+            return Err(IndexError::State);
+        }
+        // Do not open and close a second SQLite descriptor while a transaction owns locks.
+        for (held, now) in [
+            (&parent.dir, current.metadata()?),
+            (&dir, subdir.metadata()?),
+            (&store, state.join(STORE).symlink_metadata()?),
+        ] {
+            private(held)?;
+            let old = held.metadata()?;
+            if (old.dev(), old.ino()) != (now.dev(), now.ino())
+                || (now.is_file() && now.nlink() != 1)
+            {
+                return Err(IndexError::State);
+            }
+        }
+        Ok(())
+    };
+    operation(&mut db, schema_version, &verified, &recheck)
+}
+
+type SchemaEntry = (String, String, String, Option<String>);
+
+fn schema(db: &Connection) -> Result<Vec<SchemaEntry>> {
+    let mut stmt =
+        db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name")?;
+    Ok(stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Explicitly upgrade and publish a new search snapshot.
+pub fn refresh_index(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
+    with_store(workspace, binding, state, true, |db, version, verified| {
+        let inventory =
+            crate::inventory::verified_inventory(verified).map_err(|_| IndexError::Source)?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if version == 1 {
+            tx.execute_batch(MIGRATION)?;
+        }
+        if version < 3 {
+            tx.execute_batch(associations::MIGRATION)?;
+        }
+        if version < 4 {
+            tx.execute_batch(intent::MIGRATION)?;
+        }
+        if version <= 4 {
+            extraction::migrate(&tx)?;
+        }
+        if version <= 4 || version == 6 {
+            tx.execute_batch(EXTRACTION_SEARCH)?;
+        }
+        publish_snapshot(tx, workspace, binding, verified, inventory)
+    })
+}
+
+fn publish_snapshot(
+    tx: rusqlite::Transaction<'_>,
+    workspace: &Path,
+    binding: &Path,
+    verified: &storage::Verified,
+    inventory: crate::inventory::Inventory,
+) -> Result<IndexStatus> {
+    tx.execute_batch("INSERT OR REPLACE INTO publication(id) VALUES(1); DELETE FROM snapshot;")?;
+    {
+        let mut record =
+            tx.prepare("INSERT INTO occurrences(path) VALUES (?) ON CONFLICT(path) DO NOTHING")?;
+        let mut save = tx.prepare(
+            "INSERT INTO snapshot(row_id, sidecar, body)
+                SELECT row_id, ?, ? FROM occurrences WHERE path=?",
+        )?;
+        for file in inventory.documents {
+            record.execute([&file.path])?;
+            let body = match &file.sidecar {
+                Some(path) => verified.read_sidecar(path).ok_or(IndexError::Source)?,
+                None => String::new(),
+            };
+            save.execute((file.sidecar, body, file.path))?;
+        }
+    }
+    publish_terms(tx, workspace, binding, verified)
+}
+
+/// Rebuild only search terms from the last successful refresh.
+pub fn rebuild_index(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
+    with_store(workspace, binding, state, true, |db, version, verified| {
+        if version == 1 {
+            return Err(IndexError::NotRefreshed);
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        publish_terms(tx, workspace, binding, verified)
+    })
+}
+
+fn publish_terms(
+    tx: rusqlite::Transaction<'_>,
+    workspace: &Path,
+    binding: &Path,
+    verified: &storage::Verified,
+) -> Result<IndexStatus> {
+    tx.execute_batch(
+        "DELETE FROM terms;
+         INSERT INTO terms(rowid, path, body)
+         SELECT row_id, path, body FROM occurrences JOIN snapshot USING(row_id);",
+    )?;
+    let schema_version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if schema_version == 7 {
+        tx.execute_batch(
+            "DELETE FROM extraction_terms;
+             INSERT INTO extraction_terms(rowid, body)
+             SELECT sequence, retained_text FROM extraction_attempts
+             JOIN publication USING(generation) JOIN occurrences USING(occurrence_id)
+             JOIN snapshot USING(row_id) WHERE status='succeeded';",
+        )?;
+    }
+    commit_verified(tx, workspace, binding, verified)?;
+    Ok(IndexStatus { schema_version })
+}
+
+fn commit_verified(
+    tx: rusqlite::Transaction<'_>,
+    workspace: &Path,
+    binding: &Path,
+    verified: &storage::Verified,
+) -> Result<()> {
+    #[cfg(test)]
+    {
+        tx.cache_flush()?;
+        tests::checkpoint("publish");
+    }
+    let current = storage::verified(workspace, binding).map_err(IndexError::Verification)?;
+    if current.bytes != verified.bytes || current.root != verified.root {
+        return Err(IndexError::State);
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct SearchHit {
+    pub occurrence_id: String,
+    pub path: String,
+    pub sidecar: Option<String>,
+    pub path_match: bool,
+    pub sidecar_match: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EnrichedSearchHit {
+    #[serde(flatten)]
+    pub hit: SearchHit,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extraction_match: Option<ExtractionMatch>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExtractionMatch {
+    pub attempt_id: extraction::AttemptId,
+    pub generation: associations::Generation,
+    pub profile: String,
+    pub adapter_sha256: String,
+    pub engine_sha256: String,
+    pub model_sha256: String,
+}
+
+/// Search paths and paired sidecar text for a literal token phrase.
+pub fn search_index(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    query: &str,
+) -> Result<Vec<SearchHit>> {
+    search(workspace, binding, state, query, false, |result| result.hit)
+}
+
+/// Include matches from successful extractions in the current snapshot.
+pub fn search_index_with_extractions(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    query: &str,
+) -> Result<Vec<EnrichedSearchHit>> {
+    search(workspace, binding, state, query, true, |result| result)
+}
+
+fn search<T>(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    query: &str,
+    include_extractions: bool,
+    project: impl Fn(EnrichedSearchHit) -> T,
+) -> Result<Vec<T>> {
+    if query.len() > 4096 || query.trim().is_empty() || query.contains('\0') {
+        return Err(IndexError::Query);
+    }
+    with_store(workspace, binding, state, false, |db, version, _| {
+        if version == 1 {
+            return Err(IndexError::NotRefreshed);
+        }
+        let phrase = format!("\"{}\"", query.replace('"', "\"\""));
+        // A unique root and linear retries allow at most one success per observation.
+        let extracted = if include_extractions && version == 7 {
+            "SELECT row_id, attempt_id, generation, profile, observed_adapter, observed_engine, observed_model
+             FROM extraction_terms JOIN extraction_attempts ON extraction_terms.rowid=sequence
+             JOIN publication USING(generation) JOIN occurrences USING(occurrence_id)
+             WHERE extraction_terms MATCH ?1 AND status='succeeded'"
+        } else {
+            "SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL WHERE FALSE"
+        };
+        let mut stmt = db.prepare(&format!(
+            "WITH extracted(id, attempt, generation, profile, adapter, engine, model) AS ({extracted}),
+             hits AS (
+                SELECT rowid AS id, 1 AS path_hit, 0 AS text_hit FROM terms WHERE path MATCH ?1
+                UNION ALL SELECT rowid, 0, 1 FROM terms WHERE body MATCH ?1
+                UNION ALL SELECT id, 0, 0 FROM extracted
+            ) SELECT occurrence_id, path, sidecar, max(path_hit), max(text_hit),
+                     attempt, generation, profile, adapter, engine, model
+              FROM occurrences JOIN snapshot USING(row_id) JOIN hits ON row_id=hits.id
+              LEFT JOIN extracted USING(id)
+              GROUP BY row_id ORDER BY path COLLATE BINARY, occurrence_id"
+        ))?;
+        Ok(stmt
+            .query_map([phrase], |r| {
+                Ok(project(EnrichedSearchHit {
+                    hit: SearchHit {
+                        occurrence_id: r.get(0)?,
+                        path: r.get(1)?,
+                        sidecar: r.get(2)?,
+                        path_match: r.get(3)?,
+                        sidecar_match: r.get(4)?,
+                    },
+                    extraction_match: if let Some(id) = r.get(5)? {
+                        let digest = |i| r.get::<_, [u8; 32]>(i).map(|d| crate::baseline::hex(&d));
+                        Some(ExtractionMatch {
+                            attempt_id: extraction::AttemptId(id),
+                            generation: associations::Generation(r.get(6)?),
+                            profile: r.get(7)?,
+                            adapter_sha256: digest(8)?,
+                            engine_sha256: digest(9)?,
+                            model_sha256: digest(10)?,
+                        })
+                    } else {
+                        None
+                    },
+                }))
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    })
+}

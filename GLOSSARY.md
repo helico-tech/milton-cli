@@ -1,0 +1,76 @@
+# Milton administration
+
+Milton connects the evidence people keep with the work they owe or expect from others.
+
+## Language
+
+### Records
+
+**Workspace**:
+A private collection of administrative records, settings and links to storage.
+_Avoid_: Archive
+
+**Archive**:
+The organised collection of retained **Files** and their **Sidecars**.
+
+**File**:
+One stored copy at a particular location. Two copies can contain identical bytes.
+_Avoid_: Document
+
+**Occurrence**:
+A location in one store. Its identity survives absence and replacement, not a move to a new path.
+
+**Generation**:
+The snapshot published by one successful index refresh, even if the same locations appear again.
+
+**Observed File**:
+A **File** recorded at one **Occurrence** in one **Generation**. This observation does not establish continuity across refreshes.
+
+**Document Assertion**:
+A caller’s statement that selected **Observed Files** carry specified **Representations** of one **Document**. It is not an **Approval**.
+
+**Document**:
+A distinct item of evidence, such as a particular monthly statement, regardless of how many copies or forms exist.
+_Avoid_: File, attachment
+
+**Representation**:
+A form of a **Document**, such as the received scan or a searchable derivative. Several **Files** can carry the same form.
+
+**Sidecar**:
+The editable companion to an archived **File** containing its descriptive metadata and notes.
+
+**Provenance**:
+The history of where evidence came from and how it was transformed. A forwarded attachment has another source even when its bytes are unchanged.
+
+### Work and evidence
+
+**Party**:
+A person or organisation involved in administrative work, not an address or mailbox.
+
+**Correspondence**:
+Messages exchanged between **Parties**, with or without attachments.
+
+**Obligation**:
+A commitment or duty owed by a **Party**, potentially with a deadline.
+
+**Task**:
+A specific piece of work to do, such as collecting a statement.
+
+**Expectation**:
+Something awaited from another **Party**, such as a missing statement or confirmation.
+_Avoid_: Task
+
+**Case**:
+An optional grouping of related work and evidence around one matter. A request alone can start one.
+_Avoid_: Thread, folder
+
+### Decisions
+
+**Proposal**:
+A suggested action with supporting evidence, not permission or proof of completion.
+
+**Approval**:
+An authorised decision permitting a particular revision of a **Proposal** against particular inputs.
+
+**Changeset**:
+A tracked group of related changes whose individual outcomes can be checked and recovered together.
