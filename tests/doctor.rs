@@ -1,3 +1,5 @@
+#[path = "index/closed_output.rs"]
+mod closed_output;
 #[path = "index/fixture.rs"]
 mod fixture;
 use fixture::{Fixture, fixture, watched};
@@ -58,13 +60,17 @@ fn rejected(f: &Fixture, code: &str) {
     }
 }
 
-// Model `2>&1` with no reader left for either the report or the diagnostic.
-fn closed_merged_pipe(cmd: &mut Command, status: i32) {
-    let (reader, writer) = std::io::pipe().unwrap();
-    drop(reader);
-    cmd.stderr(writer.try_clone().unwrap()).stdout(writer);
-    let out = watched(cmd, |_| {});
-    assert_eq!(out.status.code(), Some(status), "{cmd:?}");
+fn report_command(f: &Fixture, verb: &str, json: bool) -> Command {
+    let mut cmd = command(f, verb, &evidence(f));
+    if json {
+        cmd.arg("--json");
+    }
+    cmd
+}
+
+fn closed_merged_pipe(cmd: Command, status: i32) {
+    let out = closed_output::run(cmd, true);
+    assert_eq!(out.status.code(), Some(status), "{out:?}");
 }
 
 #[test]
@@ -77,13 +83,7 @@ fn closed_stdout_is_an_operational_failure_even_with_findings() {
         }
         let before = f.snapshot();
         for json in [false, true] {
-            let mut cmd = command(&f, verb, &evidence(&f));
-            if json {
-                cmd.arg("--json");
-            }
-            let (reader, writer) = std::io::pipe().unwrap();
-            drop(reader);
-            let out = watched(cmd.stdout(writer), |_| {});
+            let out = closed_output::run(report_command(&f, verb, json), false);
             assert_eq!(f.snapshot(), before);
             assert_eq!(
                 out.status.code(),
@@ -100,7 +100,7 @@ fn closed_stdout_is_an_operational_failure_even_with_findings() {
             } else {
                 assert_eq!(out.stderr, b"Error: Cannot write report to stdout.\n");
             }
-            closed_merged_pipe(&mut cmd, 1);
+            closed_merged_pipe(report_command(&f, verb, json), 1);
             assert_eq!(f.snapshot(), before);
         }
     }
@@ -114,12 +114,10 @@ fn closed_diagnostics_preserve_argument_and_verification_statuses() {
     let before = f.snapshot();
     for verb in ["doctor", "baseline"] {
         for json in [false, true] {
-            let mut cmd = command(&f, verb, &evidence(&f));
-            if json {
-                cmd.arg("--json");
-            }
-            closed_merged_pipe(&mut cmd, 1);
-            closed_merged_pipe(cmd.arg("--secret"), 2);
+            closed_merged_pipe(report_command(&f, verb, json), 1);
+            let mut cmd = report_command(&f, verb, json);
+            cmd.arg("--secret");
+            closed_merged_pipe(cmd, 2);
             assert_eq!(f.snapshot(), before);
         }
     }
