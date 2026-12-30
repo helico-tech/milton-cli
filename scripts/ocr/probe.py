@@ -301,7 +301,7 @@ def load_edges(path, output, names):
         if rows[1] not in ('cmd LC_LOAD_DYLIB', 'cmd LC_LOAD_WEAK_DYLIB', 'cmd LC_REEXPORT_DYLIB',
                            'cmd LC_LOAD_UPWARD_DYLIB', 'cmd LC_LAZY_LOAD_DYLIB', 'cmd LC_ID_DYLIB'):
             continue
-        match = re.fullmatch(r'name (\S(?:.*\S)?) \(offset (24|28)\)', rows[3]) if len(rows) == 7 else None
+        match = re.fullmatch(r'name (.+) \(offset (24|28)\)', rows[3]) if len(rows) == 7 else None
         require(match, 'invalid dylib name')
         offset = int(match[2])
         require(size >= offset + len(match[1].encode()) + 1 and dylib_metadata(offset, rows[4]) and
@@ -655,6 +655,10 @@ def check_dyld(root, engine):
         raise subprocess.TimeoutExpired('private', 1, output=b'private')
 
     rejects(lambda: parse(collisions, tool=failed), reason + partial_edges)
+    for name in ('@rpath/Other Library.dylib ', '@rpath/liblzma.5.dylib ', ' liblzma.5.dylib'):
+        check_main(sample + dylib('LC_LOAD_DYLIB', name, 1), True)
+    padded = dylib('LC_LOAD_DYLIB', '@rpath/abc/libz.1.dylib ', 1)
+    check_main(sample + padded.replace(b'cmdsize 56', b'cmdsize 48'), False)
     spaced = f'{main}:\n'.encode() + dylib('LC_LOAD_DYLIB', '@loader_path/Private Directory/' + z.name)
     rejects(lambda: parse(collisions, tool=lambda p: spaced if p == main else synthetic(p)),
             reason + edges.replace('usr-lib:', 'loader-path:') + partial)
