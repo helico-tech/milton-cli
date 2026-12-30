@@ -6,6 +6,8 @@ use std::{
 
 #[path = "index/associations.rs"]
 mod associations;
+#[path = "index/closed_output.rs"]
+mod closed_output;
 #[path = "index/extraction.rs"]
 mod extraction;
 #[path = "index/fixture.rs"]
