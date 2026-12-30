@@ -3,11 +3,13 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import closing, contextmanager
 
 # Also work under python -I; import only from the reviewed checkout.
@@ -19,6 +21,7 @@ MODEL = Path('model/eng.traineddata')
 ADAPTER = 'edebcd091c3ace3a402eea5aa6a6c80cc6b6dd80bc3d3f9ea4785346f343b7c5'
 PROFILE = 'p5-stdin-utf8-v1'
 SCAN = 'archive/scan.pgm'
+CLI_LIMIT = 64 * 1024
 
 
 def private_root(root):
@@ -117,6 +120,37 @@ def retained(state, first, second, word):
                 and rows[1][1].replace('\r\n', '\n').strip(' \t\n\f') == word, 'retained text mismatch')
 
 
+def capture(command, base, env):
+    stdout, stderr = bytearray(), bytearray()
+    deadline = time.monotonic() + 20
+    with selectors.DefaultSelector() as pipes, subprocess.Popen(
+            command, cwd=base, env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            pipes.register(child.stdout, selectors.EVENT_READ, stdout)
+            pipes.register(child.stderr, selectors.EVENT_READ, stderr)
+            while pipes.get_map():
+                remaining = deadline - time.monotonic()
+                require(remaining > 0, 'CLI timeout')
+                for key, _ in pipes.select(remaining):
+                    chunk = os.read(key.fd, CLI_LIMIT + 1 - len(key.data))
+                    if not chunk:
+                        pipes.unregister(key.fd)
+                    key.data.extend(chunk)
+                    require(len(key.data) <= CLI_LIMIT, 'CLI output too large')
+            child.wait(timeout=deadline - time.monotonic())
+        finally:
+            if child.returncode is None:
+                child.kill()
+    return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+
+
+def unique_object(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), 'duplicate CLI key')
+    return obj
+
+
 def exercise(invocation, root, pins, base, word, image):
     command, env = invocation
     work, binding, state = base / 'work', base / 'binding', base / 'state'
@@ -127,11 +161,10 @@ def exercise(invocation, root, pins, base, word, image):
         require(not any(token.encode() in (data or b'').upper() for token in IMAGES), 'token leaked')
 
     def cli(*args, failure=False):
-        run = subprocess.run([*command, *args, '--binding', binding, '--json'], cwd=base,
-                             env=env, input=b'', capture_output=True, timeout=20)
+        run = capture([*command, *args, '--binding', binding, '--json'], base, env)
         require(run.returncode == int(failure) and not (run.stdout if failure else run.stderr),
                 f'unexpected CLI result: {args[1] if args[0] == "index" else args[0]}')
-        result = json.loads((run.stderr if failure else run.stdout).decode())
+        result = json.loads((run.stderr if failure else run.stdout).decode(), object_pairs_hook=unique_object)
         if failure:
             require(run.stderr == json.dumps(result, separators=(',', ':')).encode() + b'\n',
                     'unexpected failure diagnostics')
@@ -144,6 +177,7 @@ def exercise(invocation, root, pins, base, word, image):
     saved = base / 'baseline.json'
     saved.write_text(json.dumps(baseline))
     index('init')
+    witness = (state / 'witness').read_bytes()
     index('refresh')
     view = index('inspect')
     generation = view['generation']
@@ -160,6 +194,7 @@ def exercise(invocation, root, pins, base, word, image):
     def checkpoint(active=False):
         if history:
             retained(state, first, second, word)
+        require((state / 'witness').read_bytes() == witness, 'store witness changed')
         require(index('attempts') == history, 'history changed')
         require(index('search', 'witness') == {'hits': [dict(hit, sidecar_match=True)]}, 'witness')
         for query in IMAGES:
@@ -200,6 +235,12 @@ def exercise(invocation, root, pins, base, word, image):
         history.append(success)
         checkpoint(active=True)
         with absent(root / ENGINE):
+            # Remove only derived terms in this disposable store, never the retained text.
+            uri = (state / 'index/store.sqlite3').as_uri() + '?mode=rw'
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                db.execute('DELETE FROM extraction_terms')
+                db.commit()
+            checkpoint()
             require(index('rebuild') == {'schema_version': 7}, 'rebuild failed')
             checkpoint(active=True)
             index('refresh')
@@ -275,7 +316,21 @@ fn main() {
             with (root / path).open('wb') as file:
                 file.truncate(64 * 1024 * 1024 + 1)
             rejects(lambda: descriptor(root, pins), 'invalid adapter member')
+    for payload in ('{"files":[],"files":[]}', '{"files":[{"path":"a","path":"b"}]}'):
+        command = [sys.executable, '-IBc', f'print({payload!r})']
+        rejects(lambda: cases((command, {}), root, pins), 'duplicate CLI key')
+    for stream in ('stdout', 'stderr'):
+        command = [sys.executable, '-IBc', f"import sys; sys.{stream}.write('{{}}' + ' ' * 65535)"]
+        rejects(lambda: cases((command, {}), root, pins), 'CLI output too large')
     binary = build(base / 'target', descriptor(root, pins))
+    # Status returns the same schema report without rebuilding any terms.
+    noop = [sys.executable, '-IBc', '''import os, sys
+args = sys.argv[1:]
+if args[1:3] == ['index', 'rebuild']:
+    args[2] = 'status'
+os.execv(args[0], args)
+''', binary]
+    rejects(lambda: cases((noop, {}), root, pins), 'search mismatch')
     completed = cases(([binary], {}), root, pins)
     # Unit-test the output contract in memory. Never emit a hosted receipt for a double.
     rejects(lambda: receipt('intel', []))
