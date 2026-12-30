@@ -276,14 +276,20 @@ def load_edges(path, output, names):
         rows = [line.strip() for line in block.splitlines()]
         require(len(rows) >= 3 and rows[0] == str(number) and
                 re.fullmatch(r'cmd LC_[A-Z0-9_]+', rows[1]) and
-                re.fullmatch(r'cmdsize [0-9]+', rows[2]) and
+                re.fullmatch(r'cmdsize [0-9]{1,10}', rows[2]) and
                 not any(row.startswith(('cmd ', 'Load command ')) for row in rows[3:]), 'invalid command')
+        size = int(rows[2].split()[1])
+        require(8 <= size <= 0xffffffff and size % 8 == 0, 'invalid arm64 command size')
         if rows[1] not in ('cmd LC_LOAD_DYLIB', 'cmd LC_LOAD_WEAK_DYLIB', 'cmd LC_REEXPORT_DYLIB',
-                           'cmd LC_LOAD_UPWARD_DYLIB', 'cmd LC_LAZY_LOAD_DYLIB'):
+                           'cmd LC_LOAD_UPWARD_DYLIB', 'cmd LC_LAZY_LOAD_DYLIB', 'cmd LC_ID_DYLIB'):
             continue
         match = re.fullmatch(r'name (\S+) \(offset 24\)', rows[3]) if len(rows) == 7 else None
-        require(match and rows[4].startswith('time stamp ') and rows[5].startswith('current version ') and
-                re.fullmatch(r'compatibility version [0-9.]+', rows[6]), 'invalid import')
+        require(match and size >= 24 + len(match[1].encode()) + 1 and
+                re.fullmatch(r'time stamp [0-9]+ .+', rows[4]) and
+                re.fullmatch(r'current version [0-9]+\.[0-9]+\.[0-9]+', rows[5]) and
+                re.fullmatch(r'compatibility version [0-9]+\.[0-9]+\.[0-9]+', rows[6]), 'invalid dylib command')
+        if rows[1] == 'cmd LC_ID_DYLIB':
+            continue
         target = match[1]
         name = target.rsplit('/', 1)[-1]
         if name in names:
@@ -529,15 +535,19 @@ def check_dyld(root, engine):
               'usr-lib:libz.1.dylib packaged=libz.1.dylib')
     calls = []
 
+    def dylib(cmd, name, number=0):
+        size = (24 + len(name.encode()) + 1 + 7) & ~7
+        return (f'Load command {number}\n          cmd {cmd}\n      cmdsize {size}\n'
+                f'         name {name} (offset 24)\n   time stamp 2 Thu Jan  1 00:00:02 1970\n'
+                '      current version 1.0.0\ncompatibility version 1.0.0\n').encode()
+
     def synthetic(path):
         calls.append(path)
         cmd, name = {
             main: ('LC_LOAD_DYLIB', '/usr/lib/libz.1.dylib'),
             paths[1]: ('LC_LOAD_WEAK_DYLIB', '@rpath/liblzma.5.dylib'),
-        }.get(path, ('LC_ID_DYLIB', '@rpath/libz.1.dylib'))
-        return (f'{path}:\nLoad command 0\n          cmd {cmd}\n      cmdsize 56\n'
-                f'         name {name} (offset 24)\n   time stamp 2 private\n'
-                '      current version 1.0.0\ncompatibility version 1.0.0\n').encode()
+        }.get(path, ('LC_ID_DYLIB', f'@rpath/{path.name}'))
+        return f'{path}:\n'.encode() + dylib(cmd, name)
 
     edges = '; declared=main->usr-lib:libz.1.dylib,libleptonica.6.dylib->rpath:liblzma.5.dylib'
     rejects(lambda: parse(collisions, tool=synthetic), reason + edges)
@@ -545,7 +555,21 @@ def check_dyld(root, engine):
     partial_edges = edges.split(',')[0] + '; incomplete declarations'
     rejects(lambda: parse([*collisions, 'private'], tool=synthetic),
             reason + '; incomplete trace: malformed-record' + edges + '; incomplete declarations')
+    imported = synthetic(paths[1])
+    identity = dylib('LC_ID_DYLIB', '@rpath/libleptonica.6.dylib', 1)
+    rejects(lambda: parse(collisions, tool=lambda p: imported + identity if p == paths[1] else synthetic(p)),
+            reason + edges)
+    truncated = identity.split(b'         name')[0]
+    # The 24-byte UTF-8 name fits in 48 bytes with the header, but its NUL does not.
+    narrow = dylib('LC_ID_DYLIB', '@rpath/éé/libz.1.dylib', 1).replace(b'cmdsize 56', b'cmdsize 48')
+    for invalid in (truncated, narrow, identity.replace(b'offset 24', b'offset 32')):
+        rejects(lambda: parse(collisions, tool=lambda p: imported + invalid if p == paths[1] else synthetic(p)),
+                reason + partial_edges)
     sample = synthetic(main)
+    for size in (0, 40, 49):
+        bad = sample.replace(b'cmdsize 48', f'cmdsize {size}'.encode())
+        rejects(lambda: parse(collisions, tool=lambda p: bad if p == main else synthetic(p)),
+                reason + '; declared=libleptonica.6.dylib->rpath:liblzma.5.dylib; incomplete declarations')
     from unittest.mock import MagicMock
     for stdout, stderr, status in ((sample, b'', 0), (sample, b'private', 0), (sample, b'', 1),
                                    (sample + b' ' * MIB, b'', 0)):
@@ -574,8 +598,8 @@ def check_dyld(root, engine):
         raise subprocess.TimeoutExpired('private', 1, output=b'private')
 
     rejects(lambda: parse(collisions, tool=failed), reason + partial_edges)
-    for directory in (b'/usr/lib/../hidden/', b'/private/hidden/'):
-        unknown = sample.replace(b'/usr/lib/', directory)
+    for directory in ('/usr/lib/../hidden/', '/private/hidden/'):
+        unknown = f'{main}:\n'.encode() + dylib('LC_LOAD_DYLIB', directory + z.name)
         rejects(lambda: parse(collisions, tool=lambda p: unknown if p == main else synthetic(p)),
                 reason + edges.replace('usr-lib:', 'unknown:') + '; incomplete declarations')
     calls.clear()
@@ -591,7 +615,10 @@ def check_dyld(root, engine):
     calls.clear()
 
     def repeated(path):
-        return synthetic(path).replace(b'LC_ID_DYLIB', b'LC_LOAD_DYLIB')
+        output = synthetic(path)
+        if path in extras:
+            output += dylib('LC_LOAD_DYLIB', '@rpath/libz.1.dylib', 1)
+        return output
 
     limited = ','.join(f'libfixture{i:02}.dylib->rpath:libz.1.dylib' for i in range(7))
     rejects(lambda: parse([*collisions, *extras], tool=repeated),
