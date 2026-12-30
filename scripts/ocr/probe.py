@@ -1,5 +1,5 @@
 """Manual native runner probe. Only 'check' is for development hosts."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 import gzip
 import hashlib
 import io
@@ -402,10 +402,17 @@ def listing_shape(trace):
 
 def preflight(root, expected, scratch, machine, run=run_native):
     loader = {'x86_64': '/lib64/ld-linux-x86-64.so.2', 'aarch64': '/lib/ld-linux-aarch64.so.1'}[machine]
-    control, _ = run(root, scratch, [loader, '--list', '/usr/bin/true'], b'')
-    print('loader control:', listing_shape(control), flush=True)
-    target, _ = run(root, scratch, [loader, '--list', root / 'bin/tesseract'], b'')
-    print('loader target:', listing_shape(target), flush=True)
+
+    def listing(stage, executable):
+        try:
+            trace, _ = run(root, scratch, [loader, '--list', executable], b'')
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            raise ValueError(f'loader {stage} failed') from None
+        print(f'loader {stage}:', listing_shape(trace), flush=True)
+        return trace
+
+    listing('control', '/usr/bin/true')
+    target = listing('target', root / 'bin/tesseract')
     return check_libraries(root, expected, target, False, listing=True)
 
 
@@ -637,6 +644,39 @@ def check_sizes(root):
     rejects(lambda: extract(selected=5), 'runtime member too large')
 
 
+def check_native(root):
+    from unittest.mock import patch
+
+    args = ['/lib/ld-linux-aarch64.so.1', '--list', '/usr/bin/true']
+    scratch = root / 'scratch'
+    scratch.mkdir()
+
+    def launch():
+        return run_native(root, scratch, args, b'')
+
+    def inert(command, *, env, cwd, input, stdout, stderr, timeout):
+        require(command == [root / 'offline', *args] and cwd == scratch and input == b'', 'native command')
+        require(env == {'GITHUB_ACTIONS': 'true', 'LC_ALL': 'C', 'OMP_THREAD_LIMIT': '1'} and timeout == 20,
+                'native launch policy')
+        if isinstance(result, Exception):
+            raise result
+        stdout.write(out)
+        stderr.write(err)
+        return subprocess.CompletedProcess(command, result)
+
+    with patch.object(subprocess, 'run', side_effect=inert) as run, patch.object(sys, 'platform', 'linux'):
+        out, err, result = b'o' * MIB, b'e' * MIB, 0
+        require(launch() == (out, err), 'native output boundary')
+        for out, err, result in ((b'x' * (MIB + 1), b'', 0), (b'', b'x' * (MIB + 1), 0),
+                                 (b'private', b'private', 1),
+                                 (b'', b'', OSError('private')), (b'', b'', subprocess.TimeoutExpired('private', 20))):
+            run.reset_mock()
+            with redirect_stdout(io.StringIO()) as log, redirect_stderr(io.StringIO()) as errors:
+                rejects(launch, 'native probe failed')
+            run.assert_called_once()
+            require(not log.getvalue() and not errors.getvalue(), 'unexpected native failure output')
+
+
 def check_preflight(root, expected, listing, paths):
     row = b'\t (0x0000abcdef123456)'
     named = 'anonymous=False anonymous_first=False other_singleton=False other_first=False named_vdso=True'
@@ -668,6 +708,21 @@ def check_preflight(root, expected, listing, paths):
                                                f'loader control: {other}', f'loader target: {named}'],
                 'listing diagnostics')
 
+        for stage, count in (('control', 1), ('target', 2)):
+            calls.clear()
+
+            def failing(base, cwd, args, data):
+                calls.append(args)
+                if len(calls) == count:
+                    raise ValueError('private diagnostic')
+                return listing, b'private'
+
+            with redirect_stdout(io.StringIO()) as log, redirect_stderr(io.StringIO()) as errors:
+                rejects(lambda: preflight(root, expected, root, machine, failing), f'loader {stage} failed')
+            require(len(calls) == count, 'continued after loader failure')
+            require(not errors.getvalue() and log.getvalue() == ('' if count == 1 else f'loader control: {named}\n'),
+                    'unexpected loader failure output')
+
 
 def check():
     require(len(list(fixtures())) == 2, 'missing image')
@@ -678,6 +733,7 @@ def check():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         check_sizes(root)
+        check_native(root)
         libs = ['libtesseract.so.5', 'libleptonica.so.6']
         expected = {Path('lib') / name: 'synthetic' for name in libs}
         paths = sorted(root / path for path in expected)
