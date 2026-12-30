@@ -20,6 +20,8 @@ pub use index::{
     EnrichedSearchHit, ExtractionMatch, IndexError, IndexStatus, SearchHit, index_status,
     init_index, rebuild_index, refresh_index, search_index, search_index_with_extractions,
 };
+mod preview;
+pub use preview::{CategoryProposal, Preview, PreviewError, preview_category};
 mod storage;
 pub use storage::{VerificationError, verify_storage};
 mod inventory;
