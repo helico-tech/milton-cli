@@ -171,6 +171,20 @@ def controls(root, expected):
         admit(root, expected)
 
 
+def listing_failure(line):
+    # Classify only rejected records. Never echo a path or arbitrary token.
+    name, separator, result = line.lstrip().partition(' => ')
+    if separator and result == 'not found':
+        if not re.fullmatch(r'lib[A-Za-z0-9.+_-]{1,64}\.so(?:\.[0-9.]{1,10})?', name):
+            name = 'redacted'
+        return f'missing dependency: {name}'
+    virtual = re.fullmatch(r'\s*(linux-(?:vdso|gate)\.so\.1)(?:\s+.*)?', line)
+    if virtual:
+        return f'unsupported virtual image: {virtual[1]}'
+    return (f'unsupported loader entry: fields={len(line.split())} '
+            f'arrow={"=>" in line} path={"/" in line}')
+
+
 def scan_images(root, expected, trace, mac, listing, seen, overlaps):
     main_seen = False
     for raw in trace.splitlines():
@@ -180,7 +194,8 @@ def scan_images(root, expected, trace, mac, listing, seen, overlaps):
             if re.fullmatch(r'\s*linux-vdso\.so\.1 \(0x[0-9a-f]+\)', line):
                 continue
             match = re.fullmatch(r'\s*(?:(\S+) => )?(/.+) \(0x[0-9a-f]+\)', line)
-            require(match, 'unresolved loader entry')
+            if not match:
+                raise ValueError(listing_failure(line))
             path = Path(match[2])
             require(not match[1] or match[1] == path.name or
                     (match[1].startswith('/') and Path(match[1]).resolve() == path.resolve()),
@@ -230,7 +245,11 @@ def check_libraries(root, expected, trace, mac, *, listing=False):
     suffix = ''
     try:
         scan_images(root, expected, trace, mac, listing, seen, overlaps)
-    except (ValueError, OSError, RuntimeError):
+    except (ValueError, OSError, RuntimeError) as error:
+        if listing and isinstance(error, UnicodeDecodeError):
+            raise ValueError('invalid UTF-8 in loader listing') from None
+        if listing and isinstance(error, (OSError, RuntimeError)):
+            raise ValueError('loader path resolution failed') from None
         if not overlaps:
             raise
         # Keep the collision, never the failing path or raw trace.
@@ -422,8 +441,20 @@ def check():
         listing = ('\tlinux-vdso.so.1 (0x123)\n\t/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 (0x456)\n' + '\n'.join(
             f'\t{path.name} => {root}/bin/../lib/{path.name} (0x123)' for path in paths)).encode()
         require(check_libraries(root, expected, listing, False, listing=True) == paths, 'loader preflight')
-        for bad in (listing.replace(str(root).encode(), b'/usr'), listing + b'\nlibpng.so => not found'):
-            rejects(lambda: check_libraries(root, expected, bad, False, listing=True))
+        rejects(lambda: check_libraries(root, expected, listing.replace(str(root).encode(), b'/usr'),
+                                        False, listing=True))
+        for record, reason in (
+            (b'libpng.so => not found', 'missing dependency: libpng.so'),
+            (b'/tmp/libhidden.so => not found', 'missing dependency: redacted'),
+            (b'libhidden.so /tmp/private => not found', 'missing dependency: redacted'),
+            (b'libhidden.so\x1b => not found', 'missing dependency: redacted'),
+            (b'lib' + b'x' * 100 + b'.so => not found', 'missing dependency: redacted'),
+            (b'linux-vdso.so.1 => (0x123)', 'unsupported virtual image: linux-vdso.so.1'),
+            (b'unknown.so (0x123)', 'unsupported loader entry: fields=2 arrow=False path=False'),
+            (b'libbad.so => /tmp/hidden\x1b[31m', 'unsupported loader entry: fields=3 arrow=True path=True'),
+            (b'libbad.so => /tmp/hidden\xff (0x123)', 'invalid UTF-8 in loader listing'),
+        ):
+            rejects(lambda: check_libraries(root, expected, listing + b'\n' + record, False, listing=True), reason)
         prefix = '  1: calling init: '
         trace = '\n'.join(prefix + str(root / path) for path in expected).encode()
         require(check_libraries(root, expected, trace, False) == paths, 'trace parser')
