@@ -42,6 +42,7 @@ impl Fixture {
             ("rebuild", status_code),
             ("search", status_code),
             ("inspect", status_code),
+            ("attempts", status_code),
             ("assert-document", status_code),
             ("init", "invalid_index_state"),
         ] {

@@ -25,6 +25,155 @@ fn setup(bytes: &[u8]) -> (Fixture, Generation, OccurrenceId) {
     (f, view.generation, view.occurrences.remove(0).occurrence_id)
 }
 
+#[test]
+fn extraction_cli_requires_build_trust_before_opening_state() {
+    let (f, generation, id) = setup(IMAGE);
+    let before = f.snapshot();
+    let invoke = || {
+        let mut cmd = f.cli_at("extract", &f.state.join("missing"));
+        cmd.env("MILTON_OCR_DESCRIPTOR", "runtime-secret").args([
+            "--generation",
+            &generation.0,
+            "--occurrence",
+            &id.0,
+            "--input-sha256",
+            &digest(&f),
+        ]);
+        cmd
+    };
+    super::error(invoke().output().unwrap(), "extraction_unavailable");
+    for arg in ["--engine", "--model", "--adapter", "--flags"] {
+        let out = invoke().args([arg, "runtime-secret"]).output().unwrap();
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("runtime-secret"));
+        super::error(out, "invalid_arguments");
+    }
+    assert_eq!(f.snapshot(), before);
+}
+
+#[test]
+fn extraction_cli_uses_only_embedded_pins_and_requires_explicit_retry() {
+    use serde_json::{Value, json};
+    use std::os::unix::fs::DirBuilderExt;
+    let (f, generation, id) = setup(IMAGE);
+    let original = snapshot(&f.workspace);
+    let root = f.binding.with_file_name("private installation");
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    fs::create_dir(root.join("bin")).unwrap();
+    fs::create_dir(root.join("model")).unwrap();
+    let exe = root.join("bin/tesseract");
+    let model = root.join("model/eng.traineddata");
+    let req = native_request(&generation, &id, &exe);
+    let hex = |pin: [u8; 32]| pin.map(|byte| format!("{byte:02x}")).concat();
+    let descriptor = json!({"root": root,
+        "engine_sha256": hex(req.engine_sha256), "model_sha256": hex(req.model_sha256)});
+    let target = tempfile::tempdir().unwrap();
+    let build = |descriptor: Option<&Value>| {
+        let mut cargo = Command::new(env!("CARGO"));
+        cargo
+            .args([
+                "build",
+                "--locked",
+                "--offline",
+                "--bin",
+                "milton",
+                "--target-dir",
+            ])
+            .arg(target.path())
+            .env_remove("MILTON_OCR_DESCRIPTOR");
+        if let Some(value) = descriptor {
+            cargo.env("MILTON_OCR_DESCRIPTOR", value.to_string());
+        }
+        assert!(cargo.status().unwrap().success());
+    };
+    let invoke = |generation: &Generation| {
+        let mut cmd = Command::new(target.path().join("debug/milton"));
+        cmd.env("MILTON_OCR_DESCRIPTOR", "ignored")
+            .args(f.cli("extract").get_args())
+            .args([
+                "--generation",
+                &generation.0,
+                "--occurrence",
+                &id.0,
+                "--input-sha256",
+                &digest(&f),
+            ]);
+        cmd
+    };
+    let extract = || invoke(&generation);
+    let positional = json!([
+        root,
+        descriptor["engine_sha256"],
+        descriptor["model_sha256"]
+    ]);
+    build(Some(&positional));
+    super::error(extract().output().unwrap(), "extraction_unavailable");
+    build(Some(&descriptor));
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+    super::error(extract().output().unwrap(), "extraction_unavailable");
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(f.success("attempts", &[]), json!([]));
+    let out = extract().output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty());
+    let failed: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(failed["error"]["code"], "extraction_failed");
+    let first = &failed["attempt"];
+    assert_eq!(first["failure"], "unavailable");
+    assert_eq!(first["expected_model"], descriptor["model_sha256"]);
+    assert_eq!(first["observed_engine"], descriptor["engine_sha256"]);
+    assert_eq!(first["observed_model"], Value::Null);
+    assert_eq!(f.success("attempts", &[]), json!([first]));
+    fs::write(&model, MODEL).unwrap();
+    super::error(extract().output().unwrap(), "extraction_conflict");
+    let retry = ["--prior-id", first["attempt_id"].as_str().unwrap()];
+    let mut changed = descriptor.clone();
+    changed["model_sha256"] = json!("0".repeat(64));
+    build(Some(&changed));
+    super::error(
+        extract().args(retry).output().unwrap(),
+        "extraction_conflict",
+    );
+    build(Some(&descriptor));
+    let out = extract().args(retry).output().unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let success: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(success["status"], "succeeded");
+    assert_eq!(success["prior_id"], first["attempt_id"]);
+    assert_eq!(success["expected_adapter"], hex(req.adapter_sha256));
+    assert_eq!(success["delivered_sha256"], digest(&f));
+    assert_eq!(
+        f.hits(MODEL)[0]["extraction_match"]["attempt_id"],
+        success["attempt_id"]
+    );
+    super::error(
+        extract().args(retry).output().unwrap(),
+        "extraction_conflict",
+    );
+    let history = f.success("attempts", &[]);
+    assert_eq!(history, json!([first, success]));
+    assert_eq!(
+        history,
+        json!(inspect_extraction_attempts(&f.workspace, &f.binding, &f.state).unwrap())
+    );
+    f.success("refresh", &[]);
+    super::error(extract().output().unwrap(), "stale_generation");
+    let current = inspect_index(&f.workspace, &f.binding, &f.state)
+        .unwrap()
+        .generation;
+    super::error(
+        super::closed_output::run(invoke(&current), false),
+        "output_failed",
+    );
+    let recorded = f.success("attempts", &[]);
+    assert_eq!(recorded.as_array().unwrap().len(), 3);
+    assert_eq!(recorded[2]["status"], "succeeded");
+    assert_eq!(snapshot(&f.workspace), original);
+    build(None);
+    super::error(invoke(&current).output().unwrap(), "extraction_unavailable");
+    assert_eq!(f.success("attempts", &[]), recorded);
+}
+
 fn adapter(exe: &Path) -> [u8; 32] {
     compile(exe, "tests/fixtures/extract.rs")
 }

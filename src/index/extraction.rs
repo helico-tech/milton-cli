@@ -178,5 +178,7 @@ fn report(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExtractionAttempt> {
     })
 }
 
+mod configured;
+pub use configured::extract_configured_scan;
 mod run;
 pub use run::{ExtractionRequest, extract_scan, extract_scan_tesseract};

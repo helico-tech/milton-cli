@@ -34,7 +34,17 @@ Schema 7 requires a separate contentless FTS5 table keyed by attempt sequence. O
 
 Use only a caller-trusted, generated native direct child on a quiescent local tree. The fixture embeds a simulated engine (same executable SHA-256) and reads its sibling `.model` file. Both files must be external to the workspace, single-link and at most 64 MiB each. Pin their actual bytes independently of the document. Milton measures both before and after invocation; drift rejects the result as `adapter_failed` while retaining the pre-launch observations and any complete pipe write. The adapter receives only stdin, no arguments or inherited environment, with a five-second exchange deadline, 1 MiB stdout and 64 KiB discarded stderr. This is not a sandbox, an atomic executable binding, proof of model use or a real OCR test. Transient substitutions can escape detection. A killed parent cannot guarantee termination of a running child.
 
-#### Fixed native profile (library only)
+#### Fixed native profile
+
+`index extract` calls `extract_configured_scan` with only the storage paths, source selection, digest and optional prior ID. For disposable qualification, supply `MILTON_OCR_DESCRIPTOR` **only to `cargo build --locked --bin milton`**, as a UTF-8 JSON object with exactly these fields (placeholders below):
+
+```json
+{"root":"/absolute/canonical/private/root","engine_sha256":"<64 lowercase hex>","model_sha256":"<64 lowercase hex>"}
+```
+
+Use a trusted checkout, isolated build target and private, owner-controlled root outside the workspace and state. Independently authenticate `<root>/bin/tesseract` from the pinned archive member and `<root>/model/eng.traineddata` from the approved English model digest. Admit the runtime libraries separately. The adapter digest below is fixed in Rust. No engine or model bytes are embedded. Cargo tracks descriptor changes and removal via `option_env!`; no runtime lookup, binding extension, discovery or fallback. Cargo release builds exclude the descriptor at compilation. Keep the variable unset outside disposable qualification builds. Discard configured artifacts after qualification.
+
+Absent or malformed configuration or an unusable root returns `extraction_unavailable` before opening the store. A valid installation root with missing or mismatched engine or model files instead goes through guarded attempt recording. For a missing-model control keep the root and descriptor unchanged and restore only the approved bytes before explicit retry. The ordinary `index attempts` command uses `inspect_extraction_attempts` independently of provisioning.
 
 `extract_scan_tesseract(workspace, binding, state, &request, tessdata_dir)` uses the same guarded attempt and retry path. Trusted provisioning supplies the absolute resolved engine (`request.executable`, e.g. `<root>/bin/tesseract`) and model directory (`<root>/model`), not an argument list. Both engine and `eng.traineddata` must be external single-link regular files up to 64 MiB with no symlink traversal. Protect the whole installation, including the loader and libraries, separately from the workspace and state. No fallback to `PATH`, system model data or the synthetic fixture.
 

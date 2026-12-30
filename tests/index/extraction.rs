@@ -172,6 +172,9 @@ fn schema_six_preserves_history_and_ordinary_search_until_refresh() {
         .execute_batch("DROP TABLE extraction_terms; PRAGMA user_version=6")
         .unwrap();
     assert_eq!(inspect_extraction_attempts(w, b, s).unwrap(), history);
+    let before = f.snapshot();
+    assert_eq!(f.success("attempts", &[]), json!(history));
+    assert_eq!(f.snapshot(), before);
     assert_eq!(rebuild_index(w, b, s).unwrap().schema_version, 6);
     assert_eq!(f.hits("notes"), notes);
     assert!(f.hits("privatepixels").is_empty());

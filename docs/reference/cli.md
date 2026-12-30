@@ -101,6 +101,8 @@ Commands:
   status           Check an existing store without changing it
   refresh          Refresh paths and paired Markdown, upgrading the store if necessary
   inspect          Inspect published locations and explicit document assertions
+  attempts         List extraction attempts in recorded order without paths or text
+  extract          Extract one verified synthetic P5 scan (trusted qualification builds only)
   assert-document  Assert one document with one or more explicitly selected forms
   rebuild          Rebuild search terms from the last refresh without rescanning the archive
   search           Search the last refresh for a literal token phrase without changing it
@@ -177,6 +179,52 @@ Options:
       --state <PRIVATE_EXTERNAL_DIRECTORY>
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
+```
+
+## `milton index attempts --help`
+
+```text
+List extraction attempts in recorded order without paths or text
+
+Usage: milton index attempts [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton index extract --help`
+
+```text
+Extract one verified synthetic P5 scan (trusted qualification builds only)
+
+Usage: milton index extract [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --generation <GENERATION> --occurrence <OCCURRENCE> --input-sha256 <INPUT_SHA256> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+
+      --generation <GENERATION>
+
+      --occurrence <OCCURRENCE>
+
+      --input-sha256 <INPUT_SHA256>
+          Independently trusted lowercase SHA-256 of the entire original
+      --prior-id <PRIOR_ID>
+          Explicit retry of the latest failed or interrupted attempt
+      --json
+          Print machine-readable results to stdout
+  -h, --help
+          Print help
 ```
 
 ## `milton index assert-document --help`
