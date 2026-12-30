@@ -1,4 +1,5 @@
 """Manual native runner probe. Only 'check' is for development hosts."""
+from contextlib import redirect_stdout
 import gzip
 import hashlib
 import io
@@ -268,24 +269,50 @@ def check_libraries(root, expected, trace, mac, *, listing=False):
     return sorted(seen)
 
 
-def invoke(root, expected, scratch, args, data, *, listing=False):
+def run_native(root, scratch, args, data):
     mac = sys.platform == 'darwin'
-    command = [root / 'offline', root / 'bin/tesseract', *args]
-    if listing:
-        loader = {'x86_64': '/lib64/ld-linux-x86-64.so.2', 'aarch64': '/lib/ld-linux-aarch64.so.1'}
-        command[1:1] = [loader[platform.machine()], '--list']
+    command = [root / 'offline', *args]
     env = {'GITHUB_ACTIONS': 'true', 'LC_ALL': 'C', 'OMP_THREAD_LIMIT': '1'}
     if mac:
         command = ['/usr/bin/sandbox-exec', '-p', '(version 1)(allow default)(deny network*)', *command]
     with tempfile.TemporaryFile(dir=scratch) as out, tempfile.TemporaryFile(dir=scratch) as err:
-        result = subprocess.run(command, env=env, cwd=scratch, input=data, stdout=out, stderr=err, timeout=20)
+        try:
+            result = subprocess.run(command, env=env, cwd=scratch, input=data, stdout=out, stderr=err, timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            raise ValueError('native probe failed') from None
         require(result.returncode == 0 and max(out.tell(), err.tell()) <= 1048576, 'native probe failed')
         out.seek(0)
         err.seek(0)
-        if listing:
-            return check_libraries(root, expected, out.read(), mac, listing=True)
-        libraries = check_libraries(root, expected, err.read(), mac)
-        return out.read().decode().replace('\r\n', '\n').strip(' \t\n\f'), libraries
+        return out.read(), err.read()
+
+
+def listing_shape(trace):
+    anonymous = anonymous_first = other_singleton = other_first = named_vdso = False
+    for index, row in enumerate(trace.split(b'\n')):
+        if re.fullmatch(rb'\t \(0x[0-9a-f]{16}\)', row):
+            anonymous = True
+            anonymous_first |= index == 0
+        elif len(row.split()) == 1:
+            other_singleton = True
+            other_first |= index == 0
+        elif re.fullmatch(rb'[ \t]*linux-vdso\.so\.1 \(0x[0-9a-f]+\)', row):
+            named_vdso = True
+    return (f'{anonymous=} {anonymous_first=} {other_singleton=} {other_first=} {named_vdso=}')
+
+
+def preflight(root, expected, scratch, machine, run=run_native):
+    loader = {'x86_64': '/lib64/ld-linux-x86-64.so.2', 'aarch64': '/lib/ld-linux-aarch64.so.1'}[machine]
+    control, _ = run(root, scratch, [loader, '--list', '/usr/bin/true'], b'')
+    print('loader control:', listing_shape(control), flush=True)
+    target, _ = run(root, scratch, [loader, '--list', root / 'bin/tesseract'], b'')
+    print('loader target:', listing_shape(target), flush=True)
+    return check_libraries(root, expected, target, False, listing=True)
+
+
+def invoke(root, expected, scratch, args, data):
+    out, err = run_native(root, scratch, [root / 'bin/tesseract', *args], data)
+    libraries = check_libraries(root, expected, err, sys.platform == 'darwin')
+    return out.decode().replace('\r\n', '\n').strip(' \t\n\f'), libraries
 
 
 def recognize(root, triple, receipt):
@@ -294,7 +321,7 @@ def recognize(root, triple, receipt):
     controls(root, expected)
     with tempfile.TemporaryDirectory(dir=root) as scratch:
         if sys.platform == 'linux':
-            resolved = invoke(root, expected, scratch, [], b'', listing=True)
+            resolved = preflight(root, expected, scratch, platform.machine())
         version, libraries = invoke(root, expected, scratch, ['--version'], b'')
         if sys.platform == 'linux':
             require(libraries == resolved, 'loader preflight mismatch')
@@ -426,6 +453,38 @@ def check_sizes(root):
     rejects(lambda: extract(selected=5), 'runtime member too large')
 
 
+def check_preflight(root, expected, listing, paths):
+    row = b'\t (0x0000abcdef123456)'
+    named = 'anonymous=False anonymous_first=False other_singleton=False other_first=False named_vdso=True'
+    other = 'anonymous=False anonymous_first=False other_singleton=True other_first=True named_vdso=False'
+    mixed = 'anonymous=True anonymous_first=True other_singleton=False other_first=False named_vdso=True'
+    reason = 'unsupported loader entry: fields=1 arrow=False path=False'
+    require(listing_shape(listing) == named, 'named virtual shape')
+    require(listing_shape(listing + b'\n' + row) == mixed.replace('first=True', 'first=False'), 'late row')
+    for bad in (row[:-2] + b')', row[:-1] + b'0)', row.replace(b'a', b'A'), row[1:], row + b'\r',
+                row + b'\x1b', b'unknown'):
+        require(listing_shape(bad) == other, 'unexpected singleton shape')
+        rejects(lambda: check_libraries(root, expected, bad + b'\n' + listing, False, listing=True), reason)
+
+    for machine, loader in (('aarch64', '/lib/ld-linux-aarch64.so.1'), ('x86_64', '/lib64/ld-linux-x86-64.so.2')):
+        calls = []
+        outputs = iter([listing, row + b'\n' + listing, b'unknown', listing])
+
+        def synthetic(base, cwd, args, data):
+            require((base, cwd, data) == (root, root, b''), 'listing inputs')
+            calls.append(args)
+            return next(outputs), b'private'
+
+        with redirect_stdout(io.StringIO()) as log:
+            rejects(lambda: preflight(root, expected, root, machine, synthetic), reason)
+            require(preflight(root, expected, root, machine, synthetic) == paths, 'target admission')
+        require(calls == [[loader, '--list', '/usr/bin/true'], [loader, '--list', root / 'bin/tesseract']] * 2,
+                'listing order')
+        require(log.getvalue().splitlines() == [f'loader control: {named}', f'loader target: {mixed}',
+                                               f'loader control: {other}', f'loader target: {named}'],
+                'listing diagnostics')
+
+
 def check():
     require(len(list(fixtures())) == 2, 'missing image')
     for _, _, _, triple, _ in TARGETS.values():
@@ -440,7 +499,7 @@ def check():
         paths = sorted(root / path for path in expected)
         listing = ('\tlinux-vdso.so.1 (0x123)\n\t/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 (0x456)\n' + '\n'.join(
             f'\t{path.name} => {root}/bin/../lib/{path.name} (0x123)' for path in paths)).encode()
-        require(check_libraries(root, expected, listing, False, listing=True) == paths, 'loader preflight')
+        check_preflight(root, expected, listing, paths)
         rejects(lambda: check_libraries(root, expected, listing.replace(str(root).encode(), b'/usr'),
                                         False, listing=True))
         for record, reason in (
