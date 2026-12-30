@@ -17,6 +17,7 @@ import time
 
 MIB = 1024 * 1024
 DOWNLOAD_CAP = 64 * MIB
+MEMBER_CAP = 128 * MIB
 HERE = Path(__file__).resolve().parent
 PACKAGES = json.loads((HERE / 'packages.json').read_text())
 MODEL = '65727574dfcd264acbb0c3e07860e4e9e9b22185'
@@ -91,7 +92,7 @@ def native(data, machine):
             int.from_bytes(data[18:20], 'little') == {'aarch64': 183, 'x86_64': 62}[machine])
 
 
-def selected_members(data, name, *, expanded=512 * MIB, per_file=128 * MIB, selected=512 * MIB):
+def selected_members(data, name, *, expanded=512 * MIB, per_file=MEMBER_CAP, selected=512 * MIB):
     # Bound even ignored tar records and padding before parsing or resolving links.
     with tempfile.TemporaryFile() as raw, gzip.GzipFile(fileobj=io.BytesIO(data), mode='rb') as source:
         while chunk := source.read(MIB):
@@ -283,7 +284,7 @@ def load_edges(path, output, names):
         if rows[1] not in ('cmd LC_LOAD_DYLIB', 'cmd LC_LOAD_WEAK_DYLIB', 'cmd LC_REEXPORT_DYLIB',
                            'cmd LC_LOAD_UPWARD_DYLIB', 'cmd LC_LAZY_LOAD_DYLIB', 'cmd LC_ID_DYLIB'):
             continue
-        match = re.fullmatch(r'name (\S+) \(offset 24\)', rows[3]) if len(rows) == 7 else None
+        match = re.fullmatch(r'name (\S(?:.*\S)?) \(offset 24\)', rows[3]) if len(rows) == 7 else None
         require(match and size >= 24 + len(match[1].encode()) + 1 and
                 re.fullmatch(r'time stamp [0-9]+ .+', rows[4]) and
                 re.fullmatch(r'current version [0-9]+\.[0-9]+\.[0-9]+', rows[5]) and
@@ -313,7 +314,10 @@ def declared_edges(root, expected, seen, names, tool, incomplete):
         try:
             source = 'main' if path == main else path.name
             require(re.fullmatch(r'[A-Za-z0-9.+_-]{1,79}', source) and path.resolve() == path and
-                    path.is_file() and digest(path.read_bytes()) == expected[path.relative_to(root)],
+                    path.is_file(), 'unverified image')
+            with path.open('rb') as image:
+                data = image.read(MEMBER_CAP + 1)
+            require(len(data) <= MEMBER_CAP and digest(data) == expected[path.relative_to(root)],
                     'unverified image')
             for kind, name in load_edges(path, tool(path), names):
                 missing.discard(name)
@@ -323,7 +327,7 @@ def declared_edges(root, expected, seen, names, tool, incomplete):
             incomplete = True
     if not edges:
         return '; declared=unavailable'
-    status = '; incomplete declarations' if incomplete or missing or len(edges) > 8 else ''
+    status = '; incomplete declarations' if incomplete or missing or len(edges) > 8 else '; partial declarations'
     return '; declared=' + ','.join(edges[:8]) + status
 
 
@@ -550,7 +554,8 @@ def check_dyld(root, engine):
         return f'{path}:\n'.encode() + dylib(cmd, name)
 
     edges = '; declared=main->usr-lib:libz.1.dylib,libleptonica.6.dylib->rpath:liblzma.5.dylib'
-    rejects(lambda: parse(collisions, tool=synthetic), reason + edges)
+    partial = '; partial declarations'
+    rejects(lambda: parse(collisions, tool=synthetic), reason + edges + partial)
     require(calls == [main, *sorted([*paths, root / z, root / xz])], 'unexpected inspection targets')
     partial_edges = edges.split(',')[0] + '; incomplete declarations'
     rejects(lambda: parse([*collisions, 'private'], tool=synthetic),
@@ -558,7 +563,10 @@ def check_dyld(root, engine):
     imported = synthetic(paths[1])
     identity = dylib('LC_ID_DYLIB', '@rpath/libleptonica.6.dylib', 1)
     rejects(lambda: parse(collisions, tool=lambda p: imported + identity if p == paths[1] else synthetic(p)),
-            reason + edges)
+            reason + edges + partial)
+    clipped = b'Load command 1\n      cmd LC_CODE_SIGNATURE\n  cmdsize 16\n'
+    rejects(lambda: parse(collisions, tool=lambda p: imported + clipped if p == paths[1] else synthetic(p)),
+            reason + edges + partial)
     truncated = identity.split(b'         name')[0]
     # The 24-byte UTF-8 name fits in 48 bytes with the header, but its NUL does not.
     narrow = dylib('LC_ID_DYLIB', '@rpath/éé/libz.1.dylib', 1).replace(b'cmdsize 56', b'cmdsize 48')
@@ -566,11 +574,12 @@ def check_dyld(root, engine):
         rejects(lambda: parse(collisions, tool=lambda p: imported + invalid if p == paths[1] else synthetic(p)),
                 reason + partial_edges)
     sample = synthetic(main)
-    for size in (0, 40, 49):
-        bad = sample.replace(b'cmdsize 48', f'cmdsize {size}'.encode())
+    for bad in (sample.replace(b'current version 1.0.0', b'current version private'),
+                sample.replace(b'compatibility version 1.0.0', b'compatibility version 1..0'),
+                *(sample.replace(b'cmdsize 48', f'cmdsize {size}'.encode()) for size in (0, 40, 49))):
         rejects(lambda: parse(collisions, tool=lambda p: bad if p == main else synthetic(p)),
                 reason + '; declared=libleptonica.6.dylib->rpath:liblzma.5.dylib; incomplete declarations')
-    from unittest.mock import MagicMock
+    from unittest.mock import MagicMock, patch
     for stdout, stderr, status in ((sample, b'', 0), (sample, b'private', 0), (sample, b'', 1),
                                    (sample + b' ' * MIB, b'', 0)):
         child = MagicMock()
@@ -598,6 +607,9 @@ def check_dyld(root, engine):
         raise subprocess.TimeoutExpired('private', 1, output=b'private')
 
     rejects(lambda: parse(collisions, tool=failed), reason + partial_edges)
+    spaced = f'{main}:\n'.encode() + dylib('LC_LOAD_DYLIB', '@loader_path/Private Directory/' + z.name)
+    rejects(lambda: parse(collisions, tool=lambda p: spaced if p == main else synthetic(p)),
+            reason + edges.replace('usr-lib:', 'loader-path:') + partial)
     for directory in ('/usr/lib/../hidden/', '/private/hidden/'):
         unknown = f'{main}:\n'.encode() + dylib('LC_LOAD_DYLIB', directory + z.name)
         rejects(lambda: parse(collisions, tool=lambda p: unknown if p == main else synthetic(p)),
@@ -624,6 +636,12 @@ def check_dyld(root, engine):
     rejects(lambda: parse([*collisions, *extras], tool=repeated),
             reason + edges.split(',')[0] + ',' + limited + '; incomplete declarations')
     require(len(calls) == 32, 'unbounded inspection')
+    calls.clear()
+    with patch.object(sys.modules[__name__], 'MEMBER_CAP', 24):
+        oversized = b'x' * 25
+        (root / libs[1]).write_bytes(oversized)
+        rejects(lambda: parse(collisions, {**pins, libs[1]: digest(oversized)}, synthetic), reason + partial_edges)
+        require(paths[1] not in calls, 'inspected oversized image')
     calls.clear()
     (root / libs[1]).write_bytes(b'drift')
     rejects(lambda: parse(collisions, tool=synthetic), reason + partial_edges)
