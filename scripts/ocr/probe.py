@@ -189,9 +189,16 @@ def listing_failure(line):
             f'arrow={"=>" in line} path={"/" in line}')
 
 
+class TraceError(ValueError):
+    def __init__(self, category, message):
+        super().__init__(message)
+        self.category = category
+
+
 def scan_images(root, expected, trace, mac, listing, seen, overlaps):
     engine = Path('bin/tesseract')
-    for raw in trace.splitlines():
+    rows = trace.split(b'\n') if mac else trace.splitlines()
+    for index, raw in enumerate(rows):
         line = raw.decode()
         if listing:
             # glibc --list resolves the transitive closure without running initializers.
@@ -205,15 +212,27 @@ def scan_images(root, expected, trace, mac, listing, seen, overlaps):
                     (match[1].startswith('/') and Path(match[1]).resolve() == path.resolve()),
                     'unexpected library alias')
         elif mac:
-            if not line.startswith('dyld['):
+            if 'dyld[' not in line:
                 continue
+            if index == len(rows) - 1 or line.count('dyld[') != 1 or re.search(r'[^\x20-\x7e]', line):
+                raise TraceError('malformed-record', 'malformed dyld trace')
             match = re.fullmatch(r'dyld\[\d+\]:\s+(?:<[^>]+>\s+)?(/.+)', line)
-            require(match, 'malformed dyld trace')
+            if not match:
+                leaf = r'[A-Za-z0-9_][A-Za-z0-9.+_-]{0,254}'
+                prefix = r'dyld\[[0-9]+\]: '
+                if re.fullmatch(prefix + rf'(?:move loaded to delayed: {leaf}|move delayed to loaded: {leaf}|'
+                                rf'{leaf} has weak-def \(or flat lookup\) symbol used by {leaf}, so cannot be delayed)',
+                                line):
+                    continue
+                if re.fullmatch(prefix + rf'has interposing tuples so cannot be delayed: {leaf}', line):
+                    raise TraceError('interposing', 'dyld interposing tuples')
+                raise TraceError('malformed-record', 'malformed dyld trace')
             path = Path(match[1])
             # Compare the raw spelling before Path normalizes dot components or separators.
             if match[1] == str(root / engine):
-                require(path not in seen and path.resolve() == path and path.is_file() and
-                        digest(path.read_bytes()) == expected.get(engine), 'unapproved dyld main')
+                if (path in seen or path.resolve() != path or not path.is_file() or
+                        digest(path.read_bytes()) != expected.get(engine)):
+                    raise TraceError('unapproved-main', 'unapproved dyld main')
                 seen.add(path)
                 continue
         else:
@@ -223,9 +242,11 @@ def scan_images(root, expected, trace, mac, listing, seen, overlaps):
         require(path.is_absolute(), 'relative loader result')
         # dyld shared-cache paths need not exist as individual files on disk.
         if mac and str(path).startswith(('/usr/lib/', '/System/Library/')):
-            require('..' not in path.parts, 'system fallback')
+            if '..' in path.parts:
+                raise TraceError('invalid-system-image', 'system fallback')
             if Path('lib') / path.name in expected or path.name.startswith(('libtesseract.', 'libleptonica.')):
-                require(re.fullmatch(r'lib[A-Za-z0-9.+_-]{1,76}', path.name), 'system fallback')
+                if not re.fullmatch(r'lib[A-Za-z0-9.+_-]{1,76}', path.name):
+                    raise TraceError('invalid-system-image', 'system fallback')
                 origin = 'usr-lib' if str(path).startswith('/usr/lib/') else 'system-library'
                 overlaps.add((origin, path.name))
             continue
@@ -233,13 +254,14 @@ def scan_images(root, expected, trace, mac, listing, seen, overlaps):
         path = path.resolve()
         if not mac and re.fullmatch(r'/usr/lib/(?:aarch64|x86_64)-linux-gnu/(?:ld-linux-[\w-]+|lib(?:c|m|pthread|dl|rt|gcc_s|stdc\+\+|gomp|atomic))\.so[.\d]*', str(path)):
             continue
-        require(path.is_relative_to(root), 'unapproved library')
-        rel = path.relative_to(root)
-        require(original == path and rel.parent == Path('lib') and rel in expected, 'unapproved library')
+        if original != path or path.parent != root / 'lib' or path.relative_to(root) not in expected:
+            raise TraceError('unapproved-library', 'unapproved library')
         seen.add(path)
-    require(not mac or root / engine in seen, 'missing dyld main')
+    if mac and root / engine not in seen:
+        raise TraceError('missing-main', 'missing dyld main')
     for prefix in ('libtesseract.', 'libleptonica.'):
-        require(any(path.name.startswith(prefix) for path in seen), 'missing runtime trace')
+        if not any(path.name.startswith(prefix) for path in seen):
+            raise TraceError('missing-runtime', 'missing runtime trace')
 
 
 def otool(path, launch=subprocess.Popen):
@@ -358,9 +380,11 @@ def check_libraries(root, expected, trace, mac, *, listing=False, tool=None):
     except (ValueError, OSError, RuntimeError) as error:
         if listing and isinstance(error, UnicodeDecodeError):
             raise ValueError('invalid UTF-8 in loader listing') from None
-        if listing and isinstance(error, (OSError, RuntimeError)):
-            raise ValueError('loader path resolution failed') from None
         if not overlaps:
+            if isinstance(error, (OSError, RuntimeError)):
+                raise ValueError('loader path resolution failed') from None
+            if mac and isinstance(error, UnicodeDecodeError):
+                raise ValueError('invalid UTF-8 in dyld trace') from None
             raise
         # Keep the collision, never the failing path or raw trace.
         if isinstance(error, UnicodeDecodeError):
@@ -368,14 +392,7 @@ def check_libraries(root, expected, trace, mac, *, listing=False, tool=None):
         elif isinstance(error, (OSError, RuntimeError)):
             category = 'path-resolution'
         else:
-            category = {
-                'malformed dyld trace': 'malformed-record',
-                'unapproved dyld main': 'unapproved-main',
-                'missing dyld main': 'missing-main',
-                'system fallback': 'invalid-system-image',
-                'unapproved library': 'unapproved-library',
-                'missing runtime trace': 'missing-runtime',
-            }.get(str(error), 'unknown')
+            category = error.category if isinstance(error, TraceError) else 'unknown'
         suffix = f'; incomplete trace: {category}'
     if overlaps:
         # The packaged alias may appear after the OS image.
@@ -506,6 +523,8 @@ def fixtures():
 
 
 def check_dyld(root, engine):
+    from unittest.mock import MagicMock, patch
+
     libs = [Path('lib/libtesseract.5.5.dylib'), Path('lib/libleptonica.6.dylib')]
     extra = Path('lib/libpng16.16.dylib')
     pins = {path: path.name for path in [*libs, extra]}
@@ -535,6 +554,46 @@ def check_dyld(root, engine):
             'system fallback (1): system-library:libpng16.16.dylib packaged=none' + unavailable)
     rejects(lambda: parse([*entries, overlap, '/tmp/private/unknown.dylib']),
             'system fallback (1): system-library:libpng16.16.dylib packaged=none; incomplete trace: unapproved-library' + unavailable)
+
+    def status(row, images):
+        trace = ''.join(f'{prefix}{entry}\n' for entry in images)
+        return check_libraries(root, pins, f'{trace}dyld[231]: {row}\n'.encode(), True)
+
+    fallback = 'system fallback (1): system-library:libpng16.16.dylib packaged=none'
+    for row in ('move loaded to delayed: CoreFoundation',
+                'move delayed to loaded: libpng16.16.dylib',
+                'Foundation has weak-def (or flat lookup) symbol used by libz.1.dylib, so cannot be delayed'):
+        require(status(row, entries) == baseline, 'dyld status counted as image')
+        rejects(lambda: status(row, [*entries, overlap]), fallback + unavailable)
+    for leaf in ('', 'Private/Path', 'Private\tName', 'Private\rName', 'Private trailing', 'x' * 256):
+        rejects(lambda: status('move loaded to delayed: ' + leaf, [*entries, overlap]),
+                fallback + '; incomplete trace: malformed-record' + unavailable)
+    rejects(lambda: status('has interposing tuples so cannot be delayed: Private', [*entries, overlap]),
+            fallback + '; incomplete trace: interposing' + unavailable)
+    rejects(lambda: status('move delayed to loaded: libleptonica.6.dylib', [*entries[:-1], overlap]),
+            fallback + '; incomplete trace: missing-runtime' + unavailable)
+
+    valid = ''.join(f'{prefix}{entry}\n' for entry in entries).encode()
+    require(check_libraries(root, pins, valid + 'engine progress\rterminé\u2028\n'.encode(), True) == baseline,
+            'ordinary engine stderr changed dyld evidence')
+    delayed = b'dyld[7]: move loaded to delayed: Secret'
+    image = b'dyld[7]: /usr/lib/libpng16.16.dylib'
+    for bad in (*(image + (char + '\n').encode() for char in '\u2028\u2029\u0085é'),
+                delayed, image, image + b'\r\n', image + b'\tSecret\n', image + b'\x7fSecret\n',
+                image + b'\x00dyld[7]: /Private/Secret\n', image + b'dyld[7]: /Private/Secret\n',
+                b'warningdyld[7]: /tmp/Secret.dylib\n', b'progress\rdyld[7]: /tmp/Secret.dylib\n'):
+        rejects(lambda: check_libraries(root, pins, valid + bad, True), 'malformed dyld trace')
+        rejects(lambda: check_libraries(root, pins, valid + f'{prefix}{overlap}\n'.encode() + bad, True),
+                fallback + '; incomplete trace: malformed-record' + unavailable)
+    rejects(lambda: check_libraries(root, pins, valid + delayed + b'\n\xff', True), 'invalid UTF-8 in dyld trace')
+
+    for error in (OSError, RuntimeError):
+        with patch.object(Path, 'resolve', side_effect=error('/private/image')):
+            rejects(lambda: parse(entries), 'loader path resolution failed')
+            rejects(lambda: check_libraries(root, pins, b'calling init: /private/image', False),
+                    'loader path resolution failed')
+            rejects(lambda: parse([overlap, *entries]), fallback + '; incomplete trace: path-resolution' + unavailable)
+
     other = Path('lib/libpng16.dylib')
     rejects(lambda: parse([overlap, *entries, root / other], {**pins, other: pins[extra]}),
             'system fallback (1): system-library:libpng16.16.dylib packaged=libpng16.dylib' + unavailable)
@@ -627,7 +686,6 @@ def check_dyld(root, engine):
                 *(sample.replace(b'cmdsize 48', f'cmdsize {size}'.encode()) for size in (0, 40, 49))):
         check_main(bad, False)
 
-    from unittest.mock import MagicMock, patch
     for stdout, stderr, status in ((sample, b'', 0), (sample, b'private', 0), (sample, b'', 1),
                                    (sample + b' ' * MIB, b'', 0)):
         child = MagicMock()
@@ -645,6 +703,34 @@ def check_dyld(root, engine):
             launch.assert_called_once_with(['/usr/bin/otool', '-arch', 'arm64', '-l', main],
                                            env={'LC_ALL': 'C'}, stdin=subprocess.DEVNULL,
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    for stall in ('read', 'wait'):
+        child = MagicMock()
+        launch = MagicMock()
+        launch.return_value.__enter__.return_value = child
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd, 'rb') as child.stdout, os.fdopen(write_fd, 'wb') as writer, \
+                tempfile.TemporaryFile() as child.stderr:
+            writer.write(sample)
+            writer.flush()
+            if stall == 'wait':
+                writer.close()
+                child.wait.side_effect = subprocess.TimeoutExpired('private', 1)
+            # Leave three ticks after launch: read the sample, poll again, then wait on EOF.
+            tick = 1 / 64
+            clock = [0, 2 - 3 * tick, 2 - 2 * tick, 2 - tick]
+            with patch.object(time, 'monotonic', side_effect=clock), \
+                    patch.object(select, 'select', wraps=select.select) as poll:
+                rejects(lambda: parse(collisions, tool=lambda p: otool(p, launch) if p == main else synthetic(p)),
+                        reason + '; declared=libleptonica.6.dylib->rpath:liblzma.5.dylib; incomplete declarations')
+            require([call.args[-1] for call in poll.call_args_list] == [3 * tick, 2 * tick],
+                    'tool read deadline reset')
+            child.kill.assert_called_once_with()
+            if stall == 'read':
+                child.wait.assert_not_called()
+            else:
+                child.wait.assert_called_once_with(timeout=tick)
+
     for bad in (b'', b'private\xff', sample[:-12], sample + sample, sample.replace(b'offset 24', b'offset 42'),
                 sample.replace(b'LC_LOAD_DYLIB', b'LC_ID_DYLIB'), sample + b' ' * MIB):
         rejects(lambda: parse(collisions, tool=lambda p: bad if p == main else b''), reason + unavailable)
