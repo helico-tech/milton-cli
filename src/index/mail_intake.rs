@@ -237,14 +237,34 @@ pub fn import_mail(
             });
         }
 
+        // A retry uses the recorded decision, even if the selection policy has changed.
+        let prior_files = pending.as_ref().map(|record| {
+            record
+                .message
+                .parts
+                .iter()
+                .filter(|part| part.action == MailPartAction::Saved)
+                .map(|part| part.position.as_slice())
+                .collect::<BTreeSet<_>>()
+        });
         let mut payloads = Payloads::new();
-        let inspection = mail::inspect_bytes(&raw, &mut |position, bytes| {
-            payloads.insert(position.to_vec(), bytes.to_vec());
+        let mut inline_images = BTreeSet::new();
+        let inspection = mail::inspect_bytes(&raw, &mut |position, bytes, selection| {
+            if prior_files
+                .as_ref()
+                .map_or(matches!(selection, mail::Separation::File), |files| {
+                    files.contains(position)
+                })
+            {
+                payloads.insert(position.to_vec(), bytes.to_vec());
+            } else if matches!(selection, mail::Separation::InlineImage) {
+                inline_images.insert(position.to_vec());
+            }
         })?;
         let record = match pending {
             Some(record) => record,
             None => {
-                let message = plan(v, inspection, &payloads)?;
+                let message = plan(v, inspection, &payloads, &inline_images)?;
                 if db
                     .prepare("SELECT 1 FROM mail_imports WHERE folder=? AND outcome<>'cancelled'")?
                     .exists([&message.folder])?
@@ -457,6 +477,7 @@ fn plan(
     v: &storage::Verified,
     inspection: MailInspection,
     payloads: &Payloads,
+    inline_images: &BTreeSet<Vec<usize>>,
 ) -> Result<ImportedMessage> {
     use MailPartAction::*;
     let folder = names::layout(&inspection);
@@ -489,7 +510,9 @@ fn plan(
             ct.eq_ignore_ascii_case("message/rfc822") || ct.eq_ignore_ascii_case("message/global")
         }) {
             Forwarded
-        } else if part.disposition == MailDisposition::Inline {
+        } else if inline_images.contains(&part.position)
+            || part.disposition == MailDisposition::Inline
+        {
             Inline
         } else {
             Embedded

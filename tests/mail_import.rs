@@ -202,6 +202,127 @@ fn keeps_exact_mail_two_attachments_and_both_sources_after_filing_and_undo() {
 }
 
 #[test]
+fn saves_files_by_mime_shape_not_just_by_disposition() {
+    type MimeCase<'a> = (&'a str, &'a [usize], &'a str, Option<&'a str>, &'a str);
+    let f = store();
+    let cases: &[MimeCase<'_>] = &[
+        (
+            "Content-Type: application/pdf\nContent-Disposition: inline; filename=inline.pdf\n\nInline PDF",
+            &[1, 1],
+            "saved",
+            Some("inline.pdf"),
+            "Inline PDF",
+        ),
+        (
+            "Content-Type: application/pdf; name=named.pdf\n\nNamed PDF",
+            &[1, 2],
+            "saved",
+            Some("named.pdf"),
+            "Named PDF",
+        ),
+        (
+            "Content-Type: application/pdf\nContent-Disposition: attachment\n\nUnnamed attachment",
+            &[1, 3],
+            "saved",
+            Some("attachment"),
+            "Unnamed attachment",
+        ),
+        (
+            "Content-Type: application/pdf; name=cid.pdf\nContent-ID: <cid@example.test>\n\nPDF with a CID",
+            &[1, 4],
+            "saved",
+            Some("cid.pdf"),
+            "PDF with a CID",
+        ),
+        (
+            "Content-Type: image/png; name=photo.png\n\nOrdinary image",
+            &[1, 5],
+            "saved",
+            Some("photo.png"),
+            "Ordinary image",
+        ),
+        (
+            "Content-Type: image/png\nContent-Disposition: inline; filename=inline.png\n\nInline image",
+            &[1, 6],
+            "inline",
+            None,
+            "",
+        ),
+        (
+            "Content-Type: image/png; name=cid.png\nContent-ID: <image@example.test>\n\nCID image",
+            &[1, 7],
+            "inline",
+            None,
+            "",
+        ),
+        (
+            "Content-Type: image/png\nContent-Disposition: attachment; filename=attachment.png\nContent-ID: <marked@example.test>\n\nExplicit attachment with a CID",
+            &[1, 8],
+            "inline",
+            None,
+            "",
+        ),
+        (
+            "Content-Type: application/pdf; name=damaged.pdf\nContent-Transfer-Encoding: base64\n\n!!",
+            &[1, 9],
+            "damaged",
+            None,
+            "",
+        ),
+        (
+            "Content-Type: message/rfc822\nContent-Disposition: attachment; filename=forward.eml\n\nFrom: inner@example.test\nContent-Type: application/pdf; name=inner.pdf\n\nForwarded PDF",
+            &[1, 10],
+            "forwarded",
+            None,
+            "",
+        ),
+        (
+            "Content-Type: multipart/alternative; boundary=alt; name=alternatives.mime\nContent-Disposition: attachment\n\n--alt\nContent-Type: text/calendar\n\nBEGIN:VCALENDAR\nEND:VCALENDAR\n--alt--",
+            &[1, 11],
+            "embedded",
+            None,
+            "",
+        ),
+    ];
+    let raw = message(
+        "Subject: MIME shapes\n",
+        &cases.iter().map(|case| case.0).collect::<Vec<_>>(),
+    );
+    input(&f, "shapes.eml", &raw);
+    let imported = import(&f, "shapes.eml");
+    let report = &imported["message"];
+    let archive = f.workspace.join("archive");
+    let folder = archive.join(path(report, "folder"));
+    let expected = cases
+        .iter()
+        .map(|(_, pos, action, name, bytes)| (*pos, *action, *name, *bytes))
+        .chain([
+            (&[1, 10, 1][..], "saved", Some("inner.pdf"), "Forwarded PDF"),
+            (&[1, 11, 1][..], "embedded", None, ""),
+        ]);
+    let parts = report["parts"].as_array().unwrap();
+    for (pos, action, name, bytes) in expected {
+        let part = parts
+            .iter()
+            .find(|r| r["position"] == serde_json::json!(pos))
+            .unwrap_or_else(|| panic!("missing part {pos:?}"));
+        assert_eq!(part["action"], action, "part {pos:?}");
+        if let Some(name) = name {
+            assert_eq!(archive.join(path(part, "path")), folder.join(name));
+            assert_eq!(fs::read(folder.join(name)).unwrap(), bytes.as_bytes());
+            assert_eq!(part["decoded"]["sha256"], hash(bytes));
+        } else {
+            assert!(part["path"].is_null(), "part {pos:?}: {part}");
+        }
+    }
+    assert_eq!(
+        fs::read(folder.join("message.eml")).unwrap(),
+        raw.as_bytes()
+    );
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 7);
+}
+
+#[test]
 fn deduplicates_archive_bytes_but_not_empty_files_or_different_messages() {
     let f = store();
     let archive = f.workspace.join("archive");
@@ -279,7 +400,7 @@ fn sanitizes_names_and_reports_damage_without_publishing_ambiguous_parts() {
             &encoded("%C3%89t%C3%A9.pdf"),
             "Content-Type: application/octet-stream\nContent-Disposition: attachment; filename*=utf-8''E%CC%81te%CC%81.PDF\n\nUnicode collision",
             "Content-Type: application/octet-stream\nContent-Disposition: attachment; filename=damaged.bin\nContent-Transfer-Encoding: base64\n\n!!",
-            "Content-Type: application/octet-stream; name=unmarked.bin\n\nUnmarked",
+            "Content-Type: application/octet-stream\n\nUnmarked",
         ],
     );
     input(&f, "hostile.eml", &raw);

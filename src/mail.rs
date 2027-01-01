@@ -160,7 +160,7 @@ impl std::error::Error for MailError {}
 /// root ([1]), including multipart containers and the root of each nested message.
 pub fn inspect_mail(path: &Path) -> Result<MailInspection, MailError> {
     let raw = read_mail(path, None)?;
-    inspect_bytes(&raw, &mut |_, _| {})
+    inspect_bytes(&raw, &mut |_, _, _| {})
 }
 
 pub(crate) fn read_mail(path: &Path, exclude: Option<&File>) -> Result<Vec<u8>, MailError> {
@@ -179,9 +179,37 @@ pub(crate) fn read_mail(path: &Path, exclude: Option<&File>) -> Result<Vec<u8>, 
     Ok(raw)
 }
 
+pub(crate) enum Separation {
+    File,
+    InlineImage,
+    Embedded,
+}
+
+fn separation(part: &MessagePart<'_>, container: bool) -> Separation {
+    if container {
+        return Separation::Embedded;
+    }
+    let disposition = part.content_disposition();
+    if part
+        .content_type()
+        .is_some_and(|ty| ty.ctype().eq_ignore_ascii_case("image"))
+        && (disposition.as_ref().is_some_and(|d| d.is_inline()) || part.content_id().is_some())
+    {
+        Separation::InlineImage
+    } else if disposition.is_some_and(|d| d.is_attachment())
+        || part
+            .attachment_name()
+            .is_some_and(|name| !name.trim().is_empty())
+    {
+        Separation::File
+    } else {
+        Separation::Embedded
+    }
+}
+
 pub(crate) fn inspect_bytes(
     raw: &[u8],
-    attachment_bytes: &mut impl FnMut(&[usize], &[u8]),
+    intake: &mut impl FnMut(&[usize], &[u8], Separation),
 ) -> Result<MailInspection, MailError> {
     use HeaderName::{Cc, Date, From, MessageId, Subject, To};
     let mut parser = MessageParser::new()
@@ -235,13 +263,7 @@ pub(crate) fn inspect_bytes(
         };
         values.push(field.value().as_text().unwrap_or_default().into());
     }
-    report.visit(
-        message.root_part(),
-        &mut vec![1],
-        true,
-        false,
-        attachment_bytes,
-    );
+    report.visit(message.root_part(), &mut vec![1], true, false, intake);
     Ok(report)
 }
 
@@ -252,7 +274,7 @@ impl MailInspection {
         position: &mut Vec<usize>,
         outer: bool,
         uncertain: bool,
-        attachment_bytes: &mut impl FnMut(&[usize], &[u8]),
+        intake: &mut impl FnMut(&[usize], &[u8], Separation),
     ) {
         use MailProblemKind::*;
         let flags = part.flags();
@@ -340,13 +362,8 @@ impl MailInspection {
             let certain = decoded
                 .as_deref()
                 .filter(|_| self.problems.len() == first_problem);
-            if marked_attachment
-                && !inline
-                && !multipart
-                && !forwarded
-                && let Some(bytes) = certain
-            {
-                attachment_bytes(position, bytes);
+            if let Some(bytes) = certain {
+                intake(position, bytes, separation(&part, multipart || forwarded));
             }
             self.parts.push(MailPart {
                 position: position.clone(),
@@ -378,7 +395,7 @@ impl MailInspection {
                 position,
                 false,
                 uncertain || cut,
-                attachment_bytes,
+                intake,
             );
             position.pop();
             if self.problems.len() > first_problem && self.parts[entry].decoded.take().is_some() {
@@ -398,7 +415,7 @@ impl MailInspection {
                 position,
                 outer && !attachment,
                 uncertain || bad_separator || flags.contains(PartFlags::FALLBACK_DELIMITER),
-                attachment_bytes,
+                intake,
             );
             position.pop();
         }
