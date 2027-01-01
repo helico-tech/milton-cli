@@ -148,10 +148,67 @@ fn work_does_not_block_or_disturb_unfinished_mail() {
         show_work(w, b, s, item.number).unwrap(),
         [item, done.clone()]
     );
+    let staged = stage(&f).join("message.eml");
+    assert_eq!(
+        crate::change_work_evidence(
+            w,
+            b,
+            s,
+            done.number,
+            crate::WorkEvidenceChange::Link(&staged)
+        )
+        .unwrap_err()
+        .code(),
+        "invalid_work_file"
+    );
     assert_eq!(mail(), before);
     assert_eq!(fixture::snapshot(&archive(&f)), sources);
     assert_eq!(import(&f).unwrap().status, MailImportStatus::Imported);
     assert_eq!(list_work(w, b, s, true).unwrap(), [done]);
+}
+
+#[test]
+fn work_evidence_uses_only_completed_mail_imports() {
+    use crate::{WorkEvidenceChange::*, WorkKind, add_work, change_work_evidence, inspect_work};
+    let f = store();
+    let (w, b, s) = paths(&f);
+    fs::write(
+        archive(&f).join("sample.bin"),
+        b"synthetic attachment bytes",
+    )
+    .unwrap();
+    add_work(w, b, s, WorkKind::Task, "Read later", None, None).unwrap();
+    let file = Path::new("sample.bin");
+    change_work_evidence(w, b, s, 1, Link(file)).unwrap();
+    kill(&f, "mail_renamed");
+    let before = f.snapshot();
+    assert_eq!(
+        list_mail(w, b, s).unwrap().messages[0].state,
+        MailState::Published
+    );
+    let read = || inspect_work(w, b, s, 1).unwrap();
+    let shown = read();
+    assert!(shown.evidence[0].messages.is_empty());
+    assert!(
+        !change_work_evidence(w, b, s, 1, Link(file))
+            .unwrap()
+            .changed
+    );
+    assert_eq!(f.snapshot(), before);
+    let digest = &shown.evidence[0].file.sha256;
+    assert!(
+        change_work_evidence(w, b, s, 1, UnlinkSha256(digest))
+            .unwrap()
+            .changed
+    );
+    assert!(
+        change_work_evidence(w, b, s, 1, Link(file))
+            .unwrap()
+            .changed
+    );
+    assert!(read().evidence[0].messages.is_empty());
+    let message = import(&f).unwrap().message;
+    assert_eq!(read().evidence[0].messages[0].sha256, message.sha256);
 }
 
 #[test]
@@ -775,7 +832,7 @@ fn schema_nine_refresh_preserves_earlier_records_and_enables_mail() {
     let f = store();
     let (w, b, s) = paths(&f);
     let db = Connection::open(s.join(STORE)).unwrap();
-    db.execute_batch("DROP TABLE work_versions; DROP TABLE mail_imports; PRAGMA user_version=9")
+    db.execute_batch("DROP TABLE work_evidence; DROP TABLE work_versions; DROP TABLE mail_imports; PRAGMA user_version=9")
         .unwrap();
     drop(db);
     filing_tests::prepare_rule_child(&f, "invoice");
@@ -803,7 +860,7 @@ fn schema_nine_refresh_preserves_earlier_records_and_enables_mail() {
         "index_not_refreshed"
     );
     let archive_before = fixture::snapshot(&archive(&f));
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 11);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 12);
     assert_eq!(fixture::snapshot(&archive(&f)), archive_before);
     assert_eq!(
         serde_json::to_value(crate::list_filing(w, b, s).unwrap()).unwrap(),

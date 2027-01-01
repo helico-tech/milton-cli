@@ -106,7 +106,7 @@ A leftover rollback journal stops every other index command that reaches the sto
 milton index recover "$workspace" --binding "$binding" --state "$state" --json
 ```
 
-SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":11,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
+SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":12,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
 
 If verification fails, Milton stops. An interrupted initialisation holds no history; preserve that state and initialise a new store in an empty private directory. SQLite may discard a damaged or incomplete journal, or replay only part of it. If the damage was not from an interrupted commit, integrity checks cannot catch every resulting error, and a verified backup is the way back.
 
@@ -114,7 +114,7 @@ If verification fails, Milton stops. An interrupted initialisation holds no hist
 
 ### Refresh, search and rebuild
 
-Only `index refresh` upgrades schemas 1–4 and 6–10 to 11, skipping the isolated rehearsal schema 5. It returns `{"schema_version":11}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact.
+Only `index refresh` upgrades schemas 1–4 and 6–11 to 12, skipping the isolated rehearsal schema 5. It returns `{"schema_version":12}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact.
 
 `index search` is read-only and requires a successful refresh (`index_not_refreshed` otherwise). It searches the last snapshot, not pending edits. Supply a nonblank UTF-8 query of at most 4096 bytes without NUL (`invalid_query`). The query is one literal FTS5 `unicode61` token phrase, not a substring or expression: case and many Latin accents fold, punctuation separates tokens, and `OR` is a word, not an operator.
 
@@ -124,7 +124,7 @@ On schema 7 and later, a matching successful extraction adds `extraction_match` 
 
 The Rust library’s `search_index` returns `SearchHit` for path and sidecar matches only. The CLI uses `search_index_with_extractions`, which returns `EnrichedSearchHit` with `hit` and optional `extraction_match`. An extraction-only match has both path and sidecar flags set to false.
 
-`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":11}` after a new refresh, or 2–4 and 6–10 for a legacy snapshot). Paths, paired text and IDs come from the last refresh, so pending archive edits stay invisible until you refresh again. Rebuild restores extraction terms from retained current successes on schema 7 and later. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage.
+`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":12}` after a new refresh, or 2–4 and 6–11 for a legacy snapshot). Paths, paired text and IDs come from the last refresh, so pending archive edits stay invisible until you refresh again. Rebuild restores extraction terms from retained current successes on schema 7 and later. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage.
 
 ### Inspect and assert document relationships
 
@@ -355,10 +355,13 @@ Fetch re-downloads the page each time but keeps only messages with new bytes, us
 
 ## Track synthetic administrative work
 
-A task is work to do. An expectation is something awaited from a party; an obligation is a duty owed by a party. Both require `--party`. Work lives only in the private index after `index refresh`, independent of archive contents and unfinished filing or mail imports.
+A task is work to do. An expectation is something awaited from a party; an obligation is a duty owed by a party. Both require `--party`. Work lives only in the private index; run `index refresh` to enable it on an older store. An optional `--case` groups items by name. A new name starts a case; there is no separate record to create or close.
+
+An accountant asks for two statements in the body of an email. Record the obligation to answer, a task to review the statements and an expectation for the missing one. Link the request and the first statement, which is already on disk.
 
 ```sh
 demo=$(mktemp -d)
+demo=$(cd "$demo" && pwd -P)
 trap 'rm -rf "$demo"' EXIT
 setup=$(scripts/demo.sh "$demo/work")
 eval "$setup"
@@ -369,16 +372,46 @@ run() {
 }
 run index init
 run index refresh
-run work add --kind expectation --title "Receive sample statement" --party "Example Co" --due 2028-02-29
-run work list
-run work edit 1 --clear-due
-run work done 1 --note "Received outside Milton"
-run work drop 1 --note "No longer needed"
-run work reopen 1
+printf 'First statement\n' > "$workspace/archive/first.txt"
+printf '%s\n' 'From: accountant@example.test' 'Subject: Please send two statements' \
+  '' 'Please send both statements.' > "$demo/request.eml"
+request=$(run mail import --file "$demo/request.eml" --json | \
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["message"]["folder"] + "/message.eml")')
+run work add --kind obligation --title "Answer the request" --party "Example Accountant" --case Statements
+run work add --kind task --title "Review both statements" --case Statements
+run work add --kind expectation --title "Receive the second statement" --party "Example Co" --case Statements
+run work link 1 --file "$request"
+run work link 1 --file first.txt
 run work show 1
 ```
 
-The list shows only open items unless you pass `--all`; dates sort earliest first, followed by undated items. Edit can set or clear (`--clear-party`, `--clear-due`) optional fields. Show lists every version with its UTC recording time, current last. Repeating a change with no effect adds no version; a new note does, even if the state stays the same. Write text that starts with a dash as `--title="-50% discount"`. Text is trimmed and normalized to NFC (one nonempty line of up to 1024 UTF-8 bytes, without controls). Use `--json` for current items from list, a version history from show, or `changed` plus the current `item` from add and changes. Work is not indexed for search; protect the index and its backups.
+The second statement arrives in two different emails. Link the file once; the second import adds a source for the same bytes. Mark the expectation done and show its evidence.
+
+```sh
+statement_mail() {
+  printf '%s\n' 'From: statements@example.test' "Subject: $1" \
+    'Content-Type: multipart/mixed; boundary=example' '' '--example' \
+    'Content-Type: application/octet-stream' 'Content-Disposition: attachment; filename=second.txt' \
+    '' 'Second statement' '--example--' > "$demo/statement.eml"
+}
+statement_mail 'Statement delivery'
+statement=$(run mail import --file "$demo/statement.eml" --json | \
+  python3 -c 'import json,sys; print(next(p["path"] for p in json.load(sys.stdin)["message"]["parts"] if p["name"] == "second.txt"))')
+run work link 3 --file "$statement"
+statement_mail 'Statement redelivery'
+run mail import --file "$demo/statement.eml"
+run work done 3 --note "Received"
+run work list --case Statements
+run work show 3
+```
+
+`work show 3` lists one linked statement and both imported `message.eml` paths. The expectation is done; the review task and the obligation stay open. List shows only open items unless you pass `--all`; dates sort earliest first, followed by undated items. Edit can set or clear (`--clear-party`, `--clear-due`, `--clear-case`) optional fields. Case filters compare names exactly after trimming and NFC, just like work text (one nonempty line of up to 1024 UTF-8 bytes, without controls). `work done`, `drop` and `reopen` accept `--note`. Repeating a change with no effect adds no version; a new note does, even if the state stays the same.
+
+For `--file`, use a path relative to the archive root or an absolute path inside it. Select a readable regular file, not a link, folder, marker or Milton staging file. Milton reads live bytes and records the size, SHA-256, path at linkage and UTC time. It does not keep a copy or track moves: filing, edits and deletion do not change the recorded evidence. An identical copy does not add another link. `work unlink` accepts the same `--file` to identify the current bytes or `--sha256 <digest>` from `work show` to remove a link even if the file changed or is gone.
+
+Work can use a stable, published file while filing or mail import is interrupted: evidence concerns just that file, not a complete filing or import. If an unfinished mail stage cannot be safely ruled out, complete or cancel the import before trying that file again. If SQLite reports `interrupted_commit`, run `index recover` first. Sources shown come only from completed imports, including ones recorded later; they are not looked up in the live archive.
+
+With `--json`, list returns current items; add, edit and state changes return `changed` and `item`; link and unlink return `changed` and `number`. Show returns `history` (versions, links and unlinks in recording order, tagged by `event`) and current `evidence` with source `messages`. Work is not indexed for search; protect the index and its backups.
 
 ## Development
 

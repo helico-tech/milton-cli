@@ -1,7 +1,13 @@
-use super::{Cli, IndexPaths, fail, json_error, print_evidence, write_report};
+use super::{Cli, IndexPaths, fail, json_error, print_evidence, terminal_json, write_report};
 use clap::Subcommand;
-use milton::{DueDate, IndexError, WorkChange, WorkEdit, WorkState, WorkUpdate, WorkVersion};
-use std::io::{self, Write};
+use milton::{
+    DueDate, IndexError, WorkChange, WorkDraft, WorkEdit, WorkEvent, WorkEvidenceChange, WorkState,
+    WorkUpdate, WorkVersion,
+};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+};
 
 #[derive(Subcommand)]
 pub(super) enum Work {
@@ -17,6 +23,9 @@ pub(super) enum Work {
         /// Required for an expectation or obligation.
         #[arg(long)]
         party: Option<String>,
+        /// Group this item in a named case.
+        #[arg(long)]
+        case: Option<String>,
         #[arg(long, value_name = "YYYY-MM-DD")]
         due: Option<String>,
     },
@@ -27,10 +36,32 @@ pub(super) enum Work {
         /// Include done and dropped items.
         #[arg(long)]
         all: bool,
+        /// Include only items in this case.
+        #[arg(long)]
+        case: Option<String>,
     },
-    /// Show every version of one item, current version last.
+    /// Show the item's history, linked evidence and imported source messages.
     Show(Number),
-    /// Edit the title, party or due date of an item.
+    /// Link the current bytes of one archive file.
+    Link {
+        #[command(flatten)]
+        target: Number,
+        /// Archive-relative file path, or absolute path inside the archive.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Remove an evidence link by current file bytes or recorded SHA-256.
+    Unlink {
+        #[command(flatten)]
+        target: Number,
+        /// Archive-relative file path, or absolute path inside the archive.
+        #[arg(long, required_unless_present = "sha256")]
+        file: Option<PathBuf>,
+        /// Recorded SHA-256 from work show (use for changed or missing files).
+        #[arg(long, conflicts_with = "file")]
+        sha256: Option<String>,
+    },
+    /// Edit the title, party, case or due date of an item.
     Edit {
         #[command(flatten)]
         target: Number,
@@ -40,6 +71,10 @@ pub(super) enum Work {
         party: Option<String>,
         #[arg(long, conflicts_with = "party")]
         clear_party: bool,
+        #[arg(long)]
+        case: Option<String>,
+        #[arg(long, conflicts_with = "case")]
+        clear_case: bool,
         #[arg(long, value_name = "YYYY-MM-DD")]
         due: Option<String>,
         #[arg(long, conflicts_with = "due")]
@@ -92,35 +127,109 @@ fn due_date(due: &Option<String>) -> Result<Option<DueDate>, IndexError> {
 
 pub(super) fn run(cli: &Cli, command: &Work) -> anyhow::Result<()> {
     let update = match command {
-        Work::List { paths: p, all } => {
+        Work::List {
+            paths: p,
+            all,
+            case,
+        } => {
             return listing(
                 cli,
-                milton::list_work(&p.workspace, &p.binding, &p.state, *all),
-                false,
+                milton::list_work_in_case(
+                    &p.workspace,
+                    &p.binding,
+                    &p.state,
+                    *all,
+                    case.as_deref(),
+                ),
             );
         }
         Work::Show(target) => {
             let p = &target.paths;
-            let history = target
+            let shown = target
                 .parse()
-                .and_then(|n| milton::show_work(&p.workspace, &p.binding, &p.state, n));
-            return listing(cli, history, true);
+                .and_then(|n| milton::inspect_work(&p.workspace, &p.binding, &p.state, n));
+            return report(cli, shown, |out, shown| {
+                for event in shown.history {
+                    let linked = matches!(event, WorkEvent::Linked(_));
+                    match event {
+                        WorkEvent::Version(item) => item_line(out, item, true)?,
+                        WorkEvent::Linked(file) | WorkEvent::Unlinked(file) => {
+                            let label = if linked { "linked" } else { "unlinked" };
+                            writeln!(
+                                out,
+                                "  {} {label} {} ({} bytes; SHA-256 {})",
+                                file.recorded_at,
+                                path_text(&file.path),
+                                file.size,
+                                file.sha256
+                            )?;
+                        }
+                    }
+                }
+                if !shown.evidence.is_empty() {
+                    writeln!(out, "Linked evidence:")?;
+                }
+                for evidence in shown.evidence {
+                    let file = evidence.file;
+                    writeln!(
+                        out,
+                        "  {} ({} bytes; SHA-256 {}; linked {})",
+                        path_text(&file.path),
+                        file.size,
+                        file.sha256,
+                        file.recorded_at
+                    )?;
+                    for source in evidence.messages {
+                        writeln!(
+                            out,
+                            "    imported message {} (SHA-256 {})",
+                            path_text(&source.path),
+                            source.sha256
+                        )?;
+                    }
+                }
+                Ok(())
+            });
+        }
+        Work::Link { target, file } => {
+            return evidence_change(
+                cli,
+                target,
+                WorkEvidenceChange::Link(file),
+                "Linked evidence",
+            );
+        }
+        Work::Unlink {
+            target,
+            file,
+            sha256,
+        } => {
+            let change = match (file, sha256) {
+                (Some(path), _) => WorkEvidenceChange::UnlinkFile(path),
+                (_, Some(digest)) => WorkEvidenceChange::UnlinkSha256(digest),
+                _ => unreachable!("clap requires --file or --sha256"),
+            };
+            return evidence_change(cli, target, change, "Unlinked evidence");
         }
         Work::Add {
             paths: p,
             kind,
             title,
             party,
+            case,
             due,
         } => kind.parse().and_then(|kind| {
-            milton::add_work(
+            milton::record_work(
                 &p.workspace,
                 &p.binding,
                 &p.state,
-                kind,
-                title,
-                party.as_deref(),
-                due_date(due)?,
+                WorkDraft {
+                    kind,
+                    title,
+                    party: party.as_deref(),
+                    due: due_date(due)?,
+                    case: case.as_deref(),
+                },
             )
         }),
         Work::Edit {
@@ -128,6 +237,8 @@ pub(super) fn run(cli: &Cli, command: &Work) -> anyhow::Result<()> {
             title,
             party,
             clear_party,
+            case,
+            clear_case,
             due,
             clear_due,
         } => due_date(due).and_then(|due| {
@@ -137,6 +248,11 @@ pub(super) fn run(cli: &Cli, command: &Work) -> anyhow::Result<()> {
                     Some(None)
                 } else {
                     party.as_deref().map(Some)
+                },
+                case: if *clear_case {
+                    Some(None)
+                } else {
+                    case.as_deref().map(Some)
                 },
                 due: if *clear_due {
                     Some(None)
@@ -181,35 +297,61 @@ fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn listing(
+fn path_text(path: &str) -> String {
+    terminal_json(&format!("{path:?}"))
+}
+
+fn evidence_change(
     cli: &Cli,
-    result: Result<Vec<WorkVersion>, IndexError>,
-    history: bool,
+    target: &Number,
+    change: WorkEvidenceChange<'_>,
+    label: &str,
 ) -> anyhow::Result<()> {
+    let p = &target.paths;
+    let update = target
+        .parse()
+        .and_then(|n| milton::change_work_evidence(&p.workspace, &p.binding, &p.state, n, change));
+    report(cli, update, |out, update| {
+        if update.changed {
+            writeln!(out, "{label} for work #{}.", update.number)
+        } else {
+            writeln!(out, "Evidence for work #{} unchanged.", update.number)
+        }
+    })
+}
+
+fn listing(cli: &Cli, result: Result<Vec<WorkVersion>, IndexError>) -> anyhow::Result<()> {
     report(cli, result, |out, items| {
         if items.is_empty() {
             return writeln!(out, "No work items.");
         }
         for item in items {
-            write!(out, "#{} ", item.number)?;
-            if history {
-                write!(out, "v{} {} ", item.version, item.recorded_at)?;
-            }
-            write!(out, "{} {}", item.state.as_str(), item.kind.as_str())?;
-            if let Some(due) = item.due {
-                write!(out, " due {}", due.as_str())?;
-            }
-            write!(out, ": {}", quoted(&item.title))?;
-            if let Some(party) = item.party {
-                write!(out, " (party: {})", quoted(&party))?;
-            }
-            if history && let Some(note) = item.note {
-                write!(out, " (note: {})", quoted(&note))?;
-            }
-            writeln!(out)?;
+            item_line(out, item, false)?;
         }
         Ok(())
     })
+}
+
+fn item_line(out: &mut io::StdoutLock<'_>, item: WorkVersion, history: bool) -> io::Result<()> {
+    write!(out, "#{} ", item.number)?;
+    if history {
+        write!(out, "v{} {} ", item.version, item.recorded_at)?;
+    }
+    write!(out, "{} {}", item.state.as_str(), item.kind.as_str())?;
+    if let Some(due) = item.due {
+        write!(out, " due {}", due.as_str())?;
+    }
+    write!(out, ": {}", quoted(&item.title))?;
+    if let Some(party) = item.party {
+        write!(out, " (party: {})", quoted(&party))?;
+    }
+    if let Some(case) = item.case {
+        write!(out, " (case: {})", quoted(&case))?;
+    }
+    if history && let Some(note) = item.note {
+        write!(out, " (note: {})", quoted(&note))?;
+    }
+    writeln!(out)
 }
 
 fn report<T: serde::Serialize>(

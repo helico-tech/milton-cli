@@ -64,8 +64,11 @@ Something awaited from another **Party**, such as a missing statement or confirm
 _Avoid_: Task
 
 **Case**:
-An optional grouping of related work and evidence around one matter. A request alone can start one.
+An optional shared name grouping work items around one matter, not a separate record. A request alone can start one.
 _Avoid_: Thread, folder
+
+**Evidence Link**:
+A recorded association between a work item and exact **File** bytes, identified by size and SHA-256. Its path notes where the bytes were at linkage; it does not track the live copy.
 
 ### Decisions
 

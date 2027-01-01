@@ -551,8 +551,10 @@ Usage: milton work [OPTIONS] <COMMAND>
 Commands:
   add     Record a new open item and print its number
   list    List open items, earliest due first, followed by undated items
-  show    Show every version of one item, current version last
-  edit    Edit the title, party or due date of an item
+  show    Show the item's history, linked evidence and imported source messages
+  link    Link the current bytes of one archive file
+  unlink  Remove an evidence link by current file bytes or recorded SHA-256
+  edit    Edit the title, party, case or due date of an item
   done    Mark an item done
   drop    Drop an item without deleting it
   reopen  Return an item to the open list
@@ -579,6 +581,7 @@ Options:
       --kind <KIND>                         Task, expectation or obligation (use lowercase)
       --title <TITLE>
       --party <PARTY>                       Required for an expectation or obligation
+      --case <CASE>                         Group this item in a named case
       --due <YYYY-MM-DD>
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
@@ -598,6 +601,7 @@ Options:
       --binding <TRUSTED_EXTERNAL_FILE>
       --state <PRIVATE_EXTERNAL_DIRECTORY>
       --all                                 Include done and dropped items
+      --case <CASE>                         Include only items in this case
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -605,7 +609,7 @@ Options:
 ## `milton work show --help`
 
 ```text
-Show every version of one item, current version last
+Show the item's history, linked evidence and imported source messages
 
 Usage: milton work show [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
 
@@ -620,10 +624,60 @@ Options:
   -h, --help                                Print help
 ```
 
+## `milton work link --help`
+
+```text
+Link the current bytes of one archive file
+
+Usage: milton work link [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --file <FILE> <WORKSPACE> <NUMBER>
+
+Arguments:
+  <WORKSPACE>
+  <NUMBER>     Number from work add or work list
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+
+      --file <FILE>
+          Archive-relative file path, or absolute path inside the archive
+      --json
+          Print machine-readable results to stdout
+  -h, --help
+          Print help
+```
+
+## `milton work unlink --help`
+
+```text
+Remove an evidence link by current file bytes or recorded SHA-256
+
+Usage: milton work unlink [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+
+Arguments:
+  <WORKSPACE>
+  <NUMBER>     Number from work add or work list
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+
+      --file <FILE>
+          Archive-relative file path, or absolute path inside the archive
+      --sha256 <SHA256>
+          Recorded SHA-256 from work show (use for changed or missing files)
+      --json
+          Print machine-readable results to stdout
+  -h, --help
+          Print help
+```
+
 ## `milton work edit --help`
 
 ```text
-Edit the title, party or due date of an item
+Edit the title, party, case or due date of an item
 
 Usage: milton work edit [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
 
@@ -637,6 +691,8 @@ Options:
       --title <TITLE>
       --party <PARTY>
       --clear-party
+      --case <CASE>
+      --clear-case
       --due <YYYY-MM-DD>
       --clear-due
       --json                                Print machine-readable results to stdout

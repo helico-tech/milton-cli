@@ -4,6 +4,10 @@ use serde::Serialize;
 use std::{path::Path, str::FromStr};
 use unicode_normalization::UnicodeNormalization;
 
+mod evidence;
+pub(super) use evidence::MIGRATION as CASE_EVIDENCE_MIGRATION;
+pub use evidence::*;
+
 pub(super) const MIGRATION: &str = "
     CREATE TABLE work_versions (
         number INTEGER NOT NULL CHECK(number BETWEEN 1 AND 4294967295),
@@ -122,6 +126,7 @@ pub struct WorkVersion {
     pub state: WorkState,
     pub title: String,
     pub party: Option<String>,
+    pub case: Option<String>,
     pub due: Option<DueDate>,
     /// A note belongs to this change, not to the current item fields.
     pub note: Option<String>,
@@ -134,11 +139,20 @@ pub struct WorkUpdate {
     pub item: WorkVersion,
 }
 
+pub struct WorkDraft<'a> {
+    pub kind: WorkKind,
+    pub title: &'a str,
+    pub party: Option<&'a str>,
+    pub due: Option<DueDate>,
+    pub case: Option<&'a str>,
+}
+
 /// Leave a field alone with `None`; clear an optional field with `Some(None)`.
 #[derive(Default)]
 pub struct WorkEdit<'a> {
     pub title: Option<&'a str>,
     pub party: Option<Option<&'a str>>,
+    pub case: Option<Option<&'a str>>,
     pub due: Option<Option<DueDate>>,
 }
 
@@ -150,7 +164,7 @@ pub enum WorkChange<'a> {
     },
 }
 
-const ROW: &str = "number, version, kind, state, title, party, due, note, recorded_at";
+const ROW: &str = "number, version, kind, state, title, party, due, note, recorded_at, case_name";
 
 fn row(r: &Row<'_>) -> rusqlite::Result<WorkVersion> {
     let bad = |_| rusqlite::Error::InvalidQuery;
@@ -173,6 +187,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<WorkVersion> {
             .map_err(bad)?,
         note: r.get(7)?,
         recorded_at: r.get(8)?,
+        case: r.get(9)?,
     })
 }
 
@@ -201,7 +216,7 @@ fn require_party(kind: WorkKind, party: &Option<String>) -> Result<()> {
 }
 
 fn ready(version: u32) -> Result<()> {
-    if version < 11 {
+    if version < 12 {
         return Err(IndexError::NotRefreshed);
     }
     Ok(())
@@ -243,8 +258,8 @@ fn write(
 fn insert(db: &Connection, mut item: WorkVersion) -> Result<WorkUpdate> {
     require_party(item.kind, &item.party)?;
     item.recorded_at = db.query_one(
-        "INSERT INTO work_versions(number,version,kind,state,title,party,due,note)
-         VALUES (?,?,?,?,?,?,?,?) RETURNING recorded_at",
+        "INSERT INTO work_versions(number,version,kind,state,title,party,due,note,case_name)
+         VALUES (?,?,?,?,?,?,?,?,?) RETURNING recorded_at",
         (
             item.number,
             item.version,
@@ -254,6 +269,7 @@ fn insert(db: &Connection, mut item: WorkVersion) -> Result<WorkUpdate> {
             item.party.as_deref(),
             item.due.as_ref().map(DueDate::as_str),
             item.note.as_deref(),
+            item.case.as_deref(),
         ),
         |r| r.get(0),
     )?;
@@ -273,8 +289,37 @@ pub fn add_work(
     party: Option<&str>,
     due: Option<DueDate>,
 ) -> Result<WorkUpdate> {
+    record_work(
+        workspace,
+        binding,
+        state,
+        WorkDraft {
+            kind,
+            title,
+            party,
+            due,
+            case: None,
+        },
+    )
+}
+
+/// Record a new open item, optionally grouped in a named case.
+pub fn record_work(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    draft: WorkDraft<'_>,
+) -> Result<WorkUpdate> {
+    let WorkDraft {
+        kind,
+        title,
+        party,
+        due,
+        case,
+    } = draft;
     let title = text(title)?;
     let party = party.map(text).transpose()?;
+    let case = case.map(text).transpose()?;
     write(workspace, binding, state, |db| {
         let previous: u32 = db.query_one(
             "SELECT coalesce(max(number),0) FROM work_versions",
@@ -290,6 +335,7 @@ pub fn add_work(
                 state: WorkState::Open,
                 title,
                 party,
+                case,
                 due,
                 note: None,
                 recorded_at: String::new(),
@@ -305,16 +351,29 @@ pub fn list_work(
     state: &Path,
     all: bool,
 ) -> Result<Vec<WorkVersion>> {
+    list_work_in_case(workspace, binding, state, all, None)
+}
+
+/// List current versions, optionally restricted to an exact normalized case name.
+pub fn list_work_in_case(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    all: bool,
+    case: Option<&str>,
+) -> Result<Vec<WorkVersion>> {
+    let case = case.map(text).transpose()?;
     with_store(workspace, binding, state, false, |db, version, _| {
         ready(version)?;
         let mut stmt = db.prepare(&format!(
-            "SELECT {ROW} FROM work_versions w WHERE (? OR w.state='open')
+            "SELECT {ROW} FROM work_versions w WHERE (?1 OR w.state='open')
+             AND (?2 IS NULL OR w.case_name=?2)
              AND NOT EXISTS (SELECT 1 FROM work_versions newer
                              WHERE newer.number=w.number AND newer.version>w.version)
              ORDER BY due IS NULL, due, number"
         ))?;
         Ok(stmt
-            .query_map([all], row)?
+            .query_map((all, case.as_deref()), row)?
             .collect::<rusqlite::Result<_>>()?)
     })
 }
@@ -329,17 +388,21 @@ pub fn show_work(
     check_number(number)?;
     with_store(workspace, binding, state, false, |db, version, _| {
         ready(version)?;
-        let mut stmt = db.prepare(&format!(
-            "SELECT {ROW} FROM work_versions WHERE number=? ORDER BY version"
-        ))?;
-        let history: Vec<_> = stmt
-            .query_map([number], row)?
-            .collect::<rusqlite::Result<_>>()?;
-        if history.is_empty() {
-            return Err(IndexError::WorkNotFound);
-        }
-        Ok(history)
+        history(db, number)
     })
+}
+
+fn history(db: &Connection, number: u32) -> Result<Vec<WorkVersion>> {
+    let mut stmt = db.prepare(&format!(
+        "SELECT {ROW} FROM work_versions WHERE number=? ORDER BY version"
+    ))?;
+    let history: Vec<_> = stmt
+        .query_map([number], row)?
+        .collect::<rusqlite::Result<_>>()?;
+    if history.is_empty() {
+        return Err(IndexError::WorkNotFound);
+    }
+    Ok(history)
 }
 
 /// Append a new version only if a field or state changes or a note is new.
@@ -370,6 +433,9 @@ pub fn change_work(
                 }
                 if let Some(party) = edit.party {
                     item.party = party.map(text).transpose()?;
+                }
+                if let Some(case) = edit.case {
+                    item.case = case.map(text).transpose()?;
                 }
                 if let Some(due) = edit.due {
                     item.due = due;

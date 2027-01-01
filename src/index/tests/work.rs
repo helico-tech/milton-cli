@@ -1,5 +1,72 @@
 use super::*;
-use crate::{WorkChange, WorkKind, WorkState, add_work, change_work, list_work, show_work};
+use crate::{
+    WorkChange, WorkEvidenceChange::Link, WorkKind, WorkState, add_work, change_work,
+    change_work_evidence, inspect_work, list_work, show_work,
+};
+
+pub(super) fn child_link(w: &Path, b: &Path, s: &Path) {
+    change_work_evidence(w, b, s, 1, Link(Path::new("nota.pdf"))).unwrap();
+}
+
+#[test]
+fn killed_evidence_commit_leaves_no_link_after_recovery() {
+    let f = fixture();
+    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
+    init_index(w, b, s).unwrap();
+    refresh_index(w, b, s).unwrap();
+    add_work(w, b, s, WorkKind::Task, "Collect", None, None).unwrap();
+    let before = f.snapshot();
+    kill_at_journal(&f, "work_evidence_commit");
+    assert_eq!(
+        inspect_work(w, b, s, 1).unwrap_err().code(),
+        "interrupted_commit"
+    );
+    recover_work_commit(w, b, s);
+    assert_eq!(f.snapshot(), before);
+    let shown = inspect_work(w, b, s, 1).unwrap();
+    assert_eq!(shown.history.len(), 1);
+    assert!(shown.evidence.is_empty());
+    child_link(w, b, s);
+    assert_eq!(inspect_work(w, b, s, 1).unwrap().evidence.len(), 1);
+}
+
+#[test]
+fn schema_eleven_work_versions_survive_migration_without_a_case() {
+    let f = fixture();
+    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
+    init_index(w, b, s).unwrap();
+    refresh_index(w, b, s).unwrap();
+    {
+        let db = Connection::open(s.join(STORE)).unwrap();
+        db.execute_batch("DROP TABLE work_evidence; DROP TABLE work_versions;")
+            .unwrap();
+        db.execute_batch(work::MIGRATION).unwrap();
+        db.execute_batch(
+            "INSERT INTO work_versions VALUES
+            (1,1,'task','open','Collect',NULL,NULL,NULL,'2028-01-01T10:00:00.000Z'),
+            (1,2,'task','done','Collect',NULL,NULL,'Received','2028-01-02T10:00:00.000Z');",
+        )
+        .unwrap();
+    }
+    let archive = w.join("archive");
+    let before = fixture::snapshot(&archive);
+    assert_eq!(rebuild_index(w, b, s).unwrap().schema_version, 11);
+    assert_eq!(
+        inspect_work(w, b, s, 1).unwrap_err().code(),
+        "index_not_refreshed"
+    );
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 12);
+    let history = show_work(w, b, s, 1).unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().all(|version| version.case.is_none()));
+    assert_eq!(history[0].recorded_at, "2028-01-01T10:00:00.000Z");
+    assert_eq!(history[1].recorded_at, "2028-01-02T10:00:00.000Z");
+    assert_eq!(history[1].note.as_deref(), Some("Received"));
+    child_link(w, b, s);
+    assert_eq!(inspect_work(w, b, s, 1).unwrap().evidence.len(), 1);
+    assert_eq!(show_work(w, b, s, 1).unwrap(), history);
+    assert_eq!(fixture::snapshot(&archive), before);
+}
 
 pub(super) fn child_change(w: &Path, b: &Path, s: &Path) {
     change_work(
@@ -30,26 +97,7 @@ fn killed_work_commit_keeps_prior_version_after_recovery() {
         list_work(w, b, s, false).unwrap_err().code(),
         "interrupted_commit"
     );
-    if let Some(cli) = std::env::var_os("MILTON_RECOVERY_CLI") {
-        let cli = Path::new(&cli);
-        assert!(cli.is_absolute());
-        let out = Command::new(cli)
-            .args(["index", "recover", "--json"])
-            .arg(w)
-            .arg("--binding")
-            .arg(b)
-            .arg("--state")
-            .arg(s)
-            .output()
-            .unwrap();
-        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
-            serde_json::json!({"schema_version":11,"recovered":true})
-        );
-    } else {
-        assert!(recover_index(w, b, s).unwrap().recovered);
-    }
+    recover_work_commit(w, b, s);
     assert_eq!(f.snapshot(), before);
     assert_eq!(show_work(w, b, s, 1).unwrap(), std::slice::from_ref(&item));
     let retried = change_work(
@@ -65,6 +113,29 @@ fn killed_work_commit_keeps_prior_version_after_recovery() {
     .unwrap();
     assert_eq!(show_work(w, b, s, 1).unwrap(), [item, retried.item]);
     assert!(list_work(w, b, s, false).unwrap().is_empty());
+}
+
+fn recover_work_commit(w: &Path, b: &Path, s: &Path) {
+    if let Some(cli) = std::env::var_os("MILTON_RECOVERY_CLI") {
+        let cli = Path::new(&cli);
+        assert!(cli.is_absolute());
+        let out = Command::new(cli)
+            .args(["index", "recover", "--json"])
+            .arg(w)
+            .arg("--binding")
+            .arg(b)
+            .arg("--state")
+            .arg(s)
+            .output()
+            .unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+            serde_json::json!({"schema_version":12,"recovered":true})
+        );
+    } else {
+        assert!(recover_index(w, b, s).unwrap().recovered);
+    }
 }
 
 #[test]
@@ -137,7 +208,7 @@ fn refresh_from_schema_ten_preserves_operational_records() {
         "index_not_refreshed"
     );
     assert_eq!(f.snapshot(), before);
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 11);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 12);
     assert_eq!(fixture::snapshot(&archive), sources);
     let current = crate::inspect_index(w, b, s).unwrap();
     assert_ne!(current.generation, old.generation);

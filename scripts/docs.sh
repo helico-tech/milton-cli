@@ -67,7 +67,7 @@ grep -Fxq "applied $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-outp
 grep -Fq '"path":"archive/invoice/nota.txt","sidecar":"archive/invoice/nota.txt.md"' "$tmp/filing-output"
 grep -Fxq "Undone plan: $plan" "$tmp/filing-output"
 grep -Fxq "undone $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-output"
-test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 11)."
+test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 12)."
 run_example 'Inspect and import a synthetic mail file' > "$tmp/mail-output"
 cat "$tmp/mail-output"
 grep -Fq '"subject":["Synthetic example"]' "$tmp/mail-output"
@@ -109,11 +109,14 @@ grep -Fq '"listing_errors":0,"more":false' "$tmp/fetch-output"
 
 run_example 'Track synthetic administrative work' > "$tmp/work-output"
 cat "$tmp/work-output"
-grep -Fxq 'Added work #1.' "$tmp/work-output"
-grep -Fxq '#1 open expectation due 2028-02-29: "Receive sample statement" (party: "Example Co")' "$tmp/work-output"
-grep -Eq '^#1 v3 .*Z done expectation:.* \(note: "Received outside Milton"\)$' "$tmp/work-output"
-grep -Eq '^#1 v4 .*Z dropped expectation:.* \(note: "No longer needed"\)$' "$tmp/work-output"
-grep -Eq '^#1 v5 .*Z open expectation:' "$tmp/work-output"
+grep -Fxq '#1 open obligation: "Answer the request" (party: "Example Accountant") (case: "Statements")' "$tmp/work-output"
+grep -Fxq '#2 open task: "Review both statements" (case: "Statements")' "$tmp/work-output"
+grep -Eq '^#3 v2 .*Z done expectation:.* \(note: "Received"\)$' "$tmp/work-output"
+grep -Eq '^  "first.txt" \([0-9]+ bytes; SHA-256 [0-9a-f]{64}; linked .+Z\)$' "$tmp/work-output"
+test "$(grep -Ec '^  "mail/undated/Statement delivery \([0-9a-f]{8}\)/second.txt" \([0-9]+ bytes; SHA-256 [0-9a-f]{64}; linked .+Z\)$' "$tmp/work-output")" = 1
+for subject in 'Please send two statements' 'Statement delivery' 'Statement redelivery'; do
+    grep -Eq "^    imported message \"mail/undated/$subject \([0-9a-f]{8}\)/message.eml\" \(SHA-256 [0-9a-f]{64}\)$" "$tmp/work-output"
+done
 
 if scripts/demo.sh "$tmp" > "$tmp/demo-out" 2> "$tmp/demo-error"; then
     echo 'Demo failed to reject an existing path' >&2
