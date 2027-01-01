@@ -329,13 +329,18 @@ fn print_evidence(cli: &Cli, report: impl serde::Serialize) -> Result<()> {
     Ok(())
 }
 
-fn mail_evidence(
+fn mail_evidence<T: serde::Serialize>(
     cli: &Cli,
-    result: Result<impl serde::Serialize, milton::IndexError>,
+    result: Result<T, milton::IndexError>,
+    text: impl FnOnce(&mut io::StdoutLock<'_>, T) -> io::Result<()>,
 ) -> Result<()> {
     use milton::{IndexError::*, MailError};
     let error = match result {
-        Ok(report) => return print_evidence(cli, report),
+        Ok(report) if cli.json => return print_evidence(cli, report),
+        Ok(report) => {
+            write_report(cli, |out| text(out, report));
+            return Ok(());
+        }
         Err(error) => error,
     };
     let message = match error {
@@ -357,6 +362,86 @@ fn mail_evidence(
         format_args!("Mail intake failed ({}): {message}", error.code()),
         1,
     );
+}
+
+fn print_mail_import(out: &mut impl Write, report: milton::MailImport) -> io::Result<()> {
+    use milton::{MailImportStatus::*, MailPartAction::*};
+    let status = match report.status {
+        Imported => "Imported",
+        AlreadyImported => "Already imported",
+    };
+    let message = report.message;
+    writeln!(out, "{status}: {}", message.sha256)?;
+    writeln!(out, "Folder: {:?}", message.folder)?;
+    for part in message.parts {
+        write!(out, "  {:?}", part.position)?;
+        if let Some(name) = part.name {
+            write!(out, " {name:?}")?;
+        }
+        let reason = match part.action {
+            Saved | Reused => {
+                let description = if part.action == Saved {
+                    "Saved as"
+                } else {
+                    "Already in the archive at"
+                };
+                writeln!(
+                    out,
+                    ": {description} {:?}",
+                    part.path.as_deref().unwrap_or("path not recorded")
+                )?;
+                continue;
+            }
+            Inline => "inline part",
+            Forwarded => "forwarded message",
+            Damaged => "damaged part",
+            Embedded => "not a separate attachment",
+        };
+        writeln!(out, ": Kept only in message.eml ({reason}).")?;
+    }
+    for problem in message.problems {
+        writeln!(out, "  {:?} {}", problem.position, problem.kind)?;
+    }
+    writeln!(out, "Run `milton index refresh` to update search.")
+}
+
+fn print_mail_listing(out: &mut impl Write, report: milton::MailListing) -> io::Result<()> {
+    use milton::MailState::*;
+    if report.messages.is_empty() {
+        return writeln!(out, "No mail imports.");
+    }
+    for entry in report.messages {
+        let state = match entry.state {
+            Pending => "pending",
+            Published => "published",
+            Conflict => "conflict",
+            Imported => "imported",
+            Cancelled => "cancelled",
+        };
+        writeln!(
+            out,
+            "{state} {} {:?}",
+            entry.message.sha256, entry.message.folder
+        )?;
+    }
+    for entry in report.attachments {
+        writeln!(
+            out,
+            "Attachment {}: sources {}",
+            entry.sha256,
+            entry.messages.join(", ")
+        )?;
+    }
+    Ok(())
+}
+
+fn print_mail_cancel(out: &mut impl Write, report: milton::MailCancellation) -> io::Result<()> {
+    match report {
+        milton::MailCancellation::Cancelled { sha256 } => {
+            writeln!(out, "Cancelled mail import: {sha256}")
+        }
+        milton::MailCancellation::NothingPending => writeln!(out, "No pending mail import."),
+    }
 }
 
 fn print_mail(cli: &Cli, report: milton::MailInspection) -> Result<()> {
@@ -748,15 +833,21 @@ fn run(cli: &Cli) -> Result<()> {
             return mail_evidence(
                 cli,
                 milton::import_mail(&p.workspace, &p.binding, &p.state, file),
+                |out, report| print_mail_import(out, report),
             );
         }
         Command::Mail(Mail::List(p)) => {
-            return mail_evidence(cli, milton::list_mail(&p.workspace, &p.binding, &p.state));
+            return mail_evidence(
+                cli,
+                milton::list_mail(&p.workspace, &p.binding, &p.state),
+                |out, report| print_mail_listing(out, report),
+            );
         }
         Command::Mail(Mail::Cancel(p)) => {
             return mail_evidence(
                 cli,
                 milton::cancel_mail_import(&p.workspace, &p.binding, &p.state),
+                |out, report| print_mail_cancel(out, report),
             );
         }
         Command::Mail(Mail::Inspect { file }) => {

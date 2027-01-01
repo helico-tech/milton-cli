@@ -8,6 +8,12 @@ use sha2::{Digest, Sha256};
 use std::{fs, path::Path, process::Command};
 
 fn command(f: &Fixture, group: &str, action: &str, args: &[&str]) -> Command {
+    let mut cmd = command_base(f, group, action, args);
+    cmd.arg("--json");
+    cmd
+}
+
+fn command_base(f: &Fixture, group: &str, action: &str, args: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_milton"));
     cmd.current_dir(f.binding.parent().unwrap())
         .args([
@@ -18,10 +24,16 @@ fn command(f: &Fixture, group: &str, action: &str, args: &[&str]) -> Command {
             "binding",
             "--state",
             "private",
-            "--json",
         ])
         .args(args);
     cmd
+}
+
+fn mail_text(f: &Fixture, action: &str, args: &[&str]) -> String {
+    let out = command_base(f, "mail", action, args).output().unwrap();
+    assert!(out.status.success(), "{action}: {:?}", out.stderr);
+    assert!(out.stderr.is_empty());
+    String::from_utf8(out.stdout).unwrap()
 }
 
 fn run(f: &Fixture, group: &str, action: &str, args: &[&str]) -> Value {
@@ -451,6 +463,73 @@ fn sanitizes_names_and_reports_damage_without_publishing_ambiguous_parts() {
     let error: Value = serde_json::from_slice(&out.stderr).unwrap();
     assert_eq!(error["error"]["code"], "mail_invalid_file");
     assert!(!String::from_utf8_lossy(&out.stderr).contains("source.eml"));
+    assert_eq!(f.snapshot(), before);
+}
+
+#[test]
+fn text_mail_reports_results_sources_problems_and_escaped_paths() {
+    let f = store();
+    let raw = message(
+        "Subject: Text receipt\n",
+        &[
+            &attachment("new.bin", "new bytes"),
+            &attachment("duplicate.bin", "archived bytes"),
+            "Content-Type: image/png; name=inline.png\nContent-ID: <image@example.test>\n\nImage",
+            "Content-Type: application/octet-stream; name=damaged.bin\nContent-Transfer-Encoding: base64\n\n!!",
+        ],
+    );
+    input(&f, "example.eml", &raw);
+    let message = hash(&raw);
+    let folder = format!("mail/undated/Text receipt ({})", &message[..8]);
+    let reused_path = "existing\u{202e}\n.bin";
+    fs::write(
+        f.workspace.join("archive").join(reused_path),
+        b"archived bytes",
+    )
+    .unwrap();
+    let imported = mail_text(&f, "import", &["--file", "example.eml"]);
+    let expected = [
+        format!("Imported: {message}"),
+        format!("Folder: {folder:?}"),
+        format!("  [1, 1] \"new.bin\": Saved as \"{folder}/new.bin\""),
+        String::from(
+            r#"  [1, 2] "duplicate.bin": Already in the archive at "existing\u{202e}\n.bin""#,
+        ),
+        String::from("  [1, 3] \"inline.png\": Kept only in message.eml (inline part)."),
+        String::from("  [1, 4] \"damaged.bin\": Kept only in message.eml (damaged part)."),
+        String::from("  [1, 4] The transfer encoding is damaged."),
+        String::from("Run `milton index refresh` to update search."),
+    ];
+    assert_eq!(imported.lines().collect::<Vec<_>>(), expected);
+    let again = mail_text(&f, "import", &["--file", "example.eml"]);
+    assert!(again.starts_with(&format!("Already imported: {message}\n")));
+
+    let forward = forwarded(&raw);
+    input(&f, "forward.eml", &forward);
+    let report = import(&f, "forward.eml");
+    let forward_folder = path(&report["message"], "folder").to_str().unwrap();
+    let forward_hash = hash(&forward);
+    let listing = mail_text(&f, "list", &[]);
+    let lines: Vec<_> = listing.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0], format!("imported {message} {folder:?}"));
+    assert_eq!(
+        lines[1],
+        format!("imported {forward_hash} {forward_folder:?}")
+    );
+    for bytes in [b"new bytes".as_slice(), b"archived bytes"] {
+        assert!(
+            lines.contains(
+                &format!(
+                    "Attachment {}: sources {message}, {forward_hash}",
+                    hash(bytes)
+                )
+                .as_str()
+            )
+        );
+    }
+    let before = f.snapshot();
+    assert_eq!(mail_text(&f, "cancel", &[]), "No pending mail import.\n");
     assert_eq!(f.snapshot(), before);
 }
 
