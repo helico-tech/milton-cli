@@ -1,4 +1,4 @@
-"""Isolated CLI rehearsal. Only generated doubles; no hosted entry point yet."""
+"""Manual hosted CLI rehearsal; only 'check' is for development hosts."""
 import json
 import os
 from pathlib import Path
@@ -14,7 +14,8 @@ from contextlib import closing, contextmanager
 
 # Also work under python -I; import only from the reviewed checkout.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from probe import HERE, IMAGES, TARGETS, admit, digest, fixtures, rejects, require, runner, runtime
+import probe
+from probe import HERE, IMAGES, digest, fixtures, rejects, require
 
 ENGINE = Path('bin/tesseract')
 MODEL = Path('model/eng.traineddata')
@@ -44,9 +45,9 @@ def descriptor(root, pins):
 def build(target, config):
     target.mkdir()
     subprocess.run(['cargo', 'build', '--locked', '--offline', '--bin', 'milton',
-                    '--target-dir', target], check=True,
+                    '--target-dir', target], check=True, timeout=240,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                    env=dict(os.environ, MILTON_OCR_DESCRIPTOR=json.dumps(config)))
-    return target / 'debug/milton'
 
 
 def launcher(root, platform):
@@ -64,16 +65,34 @@ def launcher(root, platform):
 
 
 def hosted():
-    # Deliberately not dispatched. Only connect after the direct probe qualifies.
-    root, triple, label = runner()
-    compile_args, invocation = launcher(root, sys.platform)
-    pins = runtime(root, triple)
-    admit(root, pins)
-    build(root / 'cli-target', descriptor(root, pins))
-    subprocess.run(compile_args, check=True)
-    completed = cases(invocation, root, pins)
-    admit(root, pins)
-    return receipt(label, completed)
+    stage = 'runner'
+
+    def phase(name):
+        nonlocal stage
+        stage = name
+
+    try:
+        root, triple, label = probe.runner()
+        phase('initial-admission')
+        private_root(root)
+        pins = probe.runtime(root, triple)
+        probe.admit(root, pins)
+        config = descriptor(root, pins)
+        phase('build')
+        build(root / 'cli-target', config)
+        phase('launcher')
+        compile_args, invocation = launcher(root, sys.platform)
+        subprocess.run(compile_args, check=True, timeout=20,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        completed = cases(invocation, root, pins, phase)
+        phase('final-admission')
+        probe.admit(root, pins)
+        phase('receipt')
+        key, count = receipt(label, completed)
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as out:
+            print(f'{key}={count}', file=out)
+    except Exception:
+        sys.exit(f'CLI rehearsal failed: {stage}')
 
 
 @contextmanager
@@ -151,8 +170,9 @@ def unique_object(pairs):
     return obj
 
 
-def exercise(invocation, root, pins, base, word, image):
+def exercise(invocation, root, pins, base, word, image, phase):
     command, env = invocation
+    deadline = time.monotonic() + 90
     work, binding, state = base / 'work', base / 'binding', base / 'state'
     state.mkdir(mode=0o700)
     setup(work, binding, image)
@@ -161,6 +181,7 @@ def exercise(invocation, root, pins, base, word, image):
         require(not any(token.encode() in (data or b'').upper() for token in IMAGES), 'token leaked')
 
     def cli(*args, failure=False):
+        require(time.monotonic() < deadline, 'pixel case timeout')
         run = capture([*command, *args, '--binding', binding, '--json'], base, env)
         require(run.returncode == int(failure) and not (run.stdout if failure else run.stderr),
                 f'unexpected CLI result: {args[1] if args[0] == "index" else args[0]}')
@@ -211,7 +232,9 @@ def exercise(invocation, root, pins, base, word, image):
 
     original = work / SCAN
     with original.open('rb') as held:
+        phase('initial-observation')
         checkpoint()
+        phase('missing-model')
         with absent(root / MODEL):
             result = index('extract', *selection, failure=True)
             first = result['attempt']['attempt_id']
@@ -223,9 +246,11 @@ def exercise(invocation, root, pins, base, word, image):
             history.append(failure)
             checkpoint()
         descriptor(root, pins)
+        phase('implicit-retry')
         require(index('extract', *selection, failure=True) == {'error': {
             'code': 'extraction_conflict', 'message': 'index operation failed: extraction_conflict'}},
             'implicit retry')
+        phase('explicit-retry')
         result = index('extract', *selection, '--prior-id', first)
         second = result['attempt_id']
         success = dict(common, attempt_id=second, prior_id=first, status='succeeded',
@@ -234,6 +259,7 @@ def exercise(invocation, root, pins, base, word, image):
                 'retry evidence mismatch')
         history.append(success)
         checkpoint(active=True)
+        phase('clear-extraction-terms')
         with absent(root / ENGINE):
             # Remove only derived terms in this disposable store, never the retained text.
             uri = (state / 'index/store.sqlite3').as_uri() + '?mode=rw'
@@ -241,20 +267,25 @@ def exercise(invocation, root, pins, base, word, image):
                 db.execute('DELETE FROM extraction_terms')
                 db.commit()
             checkpoint()
+            phase('rebuild')
             require(index('rebuild') == {'schema_version': 7}, 'rebuild failed')
             checkpoint(active=True)
+            phase('refresh')
             index('refresh')
             require(index('inspect')['generation'] != generation, 'refresh failed')
             checkpoint()
+        phase('restore-engine')
         descriptor(root, pins)
     return sha
 
 
-def cases(invocation, root, pins):
+def cases(invocation, root, pins, phase=lambda _: None):
     completed = []
+    phase('fixtures')
     for word, image in fixtures():
-        with tempfile.TemporaryDirectory() as directory:
-            completed.append(exercise(invocation, root, pins, Path(directory).resolve(), word, image))
+        phase('case-setup')
+        with tempfile.TemporaryDirectory(dir=root.parent) as directory:
+            completed.append(exercise(invocation, root, pins, Path(directory), word, image, phase))
     return completed
 
 
@@ -264,12 +295,9 @@ def receipt(label, completed):
     return 'cli_' + label, str(len(completed))
 
 
-def require_matrix(outputs):
-    # Separate from (and never a replacement for) the three four-match direct receipts.
-    require(outputs == {'cli_intel': '2', 'cli_arm': '2', 'cli_apple': '2'}, 'incomplete CLI matrix')
-
-
 def check(base):
+    from unittest.mock import patch
+
     root = base / 'double'
     root.mkdir(mode=0o700)
     # Inspect construction only. No runner environment, launcher build or execution.
@@ -302,9 +330,10 @@ def check(base):
 fn main() {
     let mut image = Vec::new();
     std::io::stdin().read_to_end(&mut image).unwrap();
-    if image == include_bytes!("0") { println!("PAPER"); }
+    if image == include_bytes!("0") { print!("PAPER\\r\\n\\x0c"); }
     else if image == include_bytes!("1") { println!("WATER"); }
     else { std::process::exit(1); }
+    eprintln!("generated engine diagnostic");
 }''')
     subprocess.run(['rustc', source, '-o', root / ENGINE], check=True)
     pins = {path: digest((root / path).read_bytes()) for path in (ENGINE, MODEL)}
@@ -322,7 +351,30 @@ fn main() {
     for stream in ('stdout', 'stderr'):
         command = [sys.executable, '-IBc', f"import sys; sys.{stream}.write('{{}}' + ' ' * 65535)"]
         rejects(lambda: cases((command, {}), root, pins), 'CLI output too large')
-    binary = build(base / 'target', descriptor(root, pins))
+    binary = root / 'cli-target/debug/milton'
+    # Emulate only the file limit and empty environment; do not build or run the launcher.
+    capped = [sys.executable, '-IBc', '''import os, resource, sys
+resource.setrlimit(resource.RLIMIT_FSIZE, (1048576, 1048576))
+os.execve(sys.argv[1], sys.argv[1:], {})
+''', binary]
+    output = base / 'mock-output'
+    with (patch.object(probe, 'runner', return_value=(root, 'double', 'intel')),
+          patch.object(probe, 'runtime', return_value=pins),
+          patch.object(probe, 'admit') as admission,
+          patch(__name__ + '.launcher', return_value=(['/usr/bin/true'], (capped, {}))),
+          patch.dict(os.environ, GITHUB_OUTPUT=str(output))):
+        hosted()
+        require(admission.call_count == 2 and output.read_text() == 'cli_intel=2\n', 'unexpected mock output')
+        output.unlink()
+        admission.side_effect = [None, ValueError('private exception')]
+        with patch(__name__ + '.build'):  # Reuse the mock's existing qualification binary.
+            try:
+                hosted()
+            except SystemExit as error:
+                require(error.code == 'CLI rehearsal failed: final-admission' and not output.exists(),
+                        'unsafe rejection')
+            else:
+                raise ValueError('final admission failure accepted')
     # Status returns the same schema report without rebuilding any terms.
     noop = [sys.executable, '-IBc', '''import os, sys
 args = sys.argv[1:]
@@ -331,20 +383,26 @@ if args[1:3] == ['index', 'rebuild']:
 os.execv(args[0], args)
 ''', binary]
     rejects(lambda: cases((noop, {}), root, pins), 'search mismatch')
-    completed = cases(([binary], {}), root, pins)
-    # Unit-test the output contract in memory. Never emit a hosted receipt for a double.
-    rejects(lambda: receipt('intel', []))
-    rejects(lambda: receipt('intel', completed[:1] * 2))
-    matrix = dict(receipt(target[-1], completed) for target in TARGETS.values())
-    require_matrix(matrix)
-    rejects(lambda: require_matrix(dict(matrix, cli_arm='0')))
-    del matrix['cli_apple']
-    rejects(lambda: require_matrix(matrix))
+    # Reject duplicate or partial cases, and run the actual workflow comparison.
+    rejects(lambda: receipt('intel', [IMAGES['PAPER']]))
+    rejects(lambda: receipt('intel', [IMAGES['PAPER']] * 2))
+    workflow = HERE.parents[1] / '.github/workflows/ocr.yml'
+    gate, = [line.strip() for line in workflow.read_text().splitlines()
+             if line.strip().startswith('test "$RESULT:')]
+    full = dict(RESULT='success', INTEL='4', ARM='4', APPLE='4', CLI_INTEL='2', CLI_ARM='2', CLI_APPLE='2')
+    for overrides in ({}, {'RESULT': 'skipped'}, {'APPLE': ''}, {'CLI_INTEL': ''}, {'CLI_ARM': '1'}):
+        result = subprocess.run(['/bin/sh', '-c', gate], env=full | overrides, capture_output=True)
+        expected = (1, b'CLI rehearsal failed: matrix\n') if overrides else (0, b'')
+        require((result.returncode, result.stderr) == expected and not result.stdout,
+                'incorrect workflow comparison')
     print('Generated double: both CLI cases passed; no hosted receipt or recognition claim.')
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] != ['check']:
-        sys.exit('usage: python3 -IB scripts/ocr/acceptance.py check')
-    with tempfile.TemporaryDirectory() as temp:
-        check(Path(temp).resolve())
+    if sys.argv[1:] == ['hosted']:
+        hosted()
+    elif sys.argv[1:] == ['check']:
+        with tempfile.TemporaryDirectory() as temp:
+            check(Path(temp).resolve())
+    else:
+        sys.exit('usage: python3 -IB scripts/ocr/acceptance.py {check|hosted}')

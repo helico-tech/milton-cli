@@ -37,6 +37,9 @@ static void offline(void) {
         prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) ||
         socket(AF_INET, SOCK_STREAM, 0) != -1 || errno != EPERM)
         exit(125);
+#ifndef MILTON_CLI
+    if (setenv("LD_DEBUG", "libs", 1)) exit(125);
+#endif
 }
 #else
 #include <netinet/in.h>
@@ -54,9 +57,12 @@ static void offline(void) {
 
 int main(int argc, char **argv) {
     const char *actions = getenv("GITHUB_ACTIONS");
-    if (argc < 2 || !actions || strcmp(actions, "true")) return 125;
+    if (argc < 2 || !actions) return 125;
+#ifdef MILTON_CLI
+    if (strcmp(actions, "true")) return 125;
+#endif
     struct rlimit cap = {1048576, 1048576};
-#ifndef __linux__
+#if !defined(__linux__) && !defined(MILTON_CLI)
     if (setenv("DYLD_PRINT_LIBRARIES", "1", 1)) return 125;
 #endif
     if (setrlimit(RLIMIT_FSIZE, &cap)) return 125;
@@ -68,11 +74,6 @@ int main(int argc, char **argv) {
     char *empty[] = {NULL};
     execve(MILTON_CLI, argv, empty);
 #else
-#ifdef __linux__
-    if (setenv("LD_DEBUG", "libs", 1)) return 125;
-#else
-    if (setenv("DYLD_PRINT_LIBRARIES", "1", 1)) return 125;
-#endif
     execv(argv[1], argv + 1);
 #endif
     return 126;
