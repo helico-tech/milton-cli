@@ -368,7 +368,7 @@ fn print_mail(cli: &Cli, report: milton::MailInspection) -> Result<()> {
         }
         writeln!(out, "Problems: {}", report.problems.len())?;
         for problem in report.problems {
-            writeln!(out, "  {:?} {:?}", problem.position, problem.kind)?;
+            writeln!(out, "  {:?} {}", problem.position, problem.kind)?;
         }
         Ok(())
     });

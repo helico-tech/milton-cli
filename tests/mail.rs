@@ -227,6 +227,217 @@ fn odd_names_are_data_and_terminal_output_is_escaped() {
     assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
 }
 
+fn both_line_endings(raw: &str) -> [String; 2] {
+    [raw.to_owned(), raw.replace('\n', "\r\n")]
+}
+
+#[test]
+fn skipped_header_lines_never_give_part_evidence() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let pdf = concat!(
+        "Content-Type: application/pdf; name=a.pdf\n",
+        "Content-Disposition: attachment; filename=a.pdf\n",
+        "Content-Transfer-Encoding: base64\n",
+        "JVBERi0xLjQg\n\n"
+    );
+    let csv = "Content-Disposition: attachment; filename=a.csv\nrow1,1\nrow2,2\n\nrow3,3";
+    for (raw, positions) in [
+        (
+            multipart("mixed", "b", &[pdf, csv]),
+            json!([[1, 1], [1, 2]]),
+        ),
+        (pdf.into(), json!([[1]])),
+        (
+            format!("Content-Type: message/rfc822\n\n{pdf}"),
+            json!([[1], [1, 1]]),
+        ),
+        (
+            format!(
+                "Content-Type: message/rfc822\n\n{}",
+                multipart("mixed", "b", &[pdf])
+            ),
+            json!([[1], [1, 1, 1]]),
+        ),
+    ] {
+        for raw in both_line_endings(&raw) {
+            let result = report(&path, raw.as_bytes());
+            let problems = result["problems"].as_array().unwrap();
+            for position in positions.as_array().unwrap() {
+                assert!(
+                    problems
+                        .iter()
+                        .any(|problem| problem["position"] == *position),
+                    "{result}"
+                );
+                let part = result["parts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|part| part["position"] == *position)
+                    .unwrap();
+                assert_eq!(part["decoded"], Value::Null, "{result}");
+            }
+        }
+    }
+}
+
+#[test]
+fn lost_parts_outside_multipart_delimiters_are_reported() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let lost = "Content-Type: application/pdf\nContent-Disposition: attachment\n\nPDF\n";
+    let text = "--b\n\ntext\n--b--\n";
+    for body in [
+        format!("{text}--b\n{lost}--b--\n"),
+        format!("--wrong\n{lost}{text}"),
+        format!("{text}{}", lost.to_ascii_lowercase()),
+    ] {
+        for raw in both_line_endings(&format!(
+            "Content-Type: multipart/mixed; boundary=b\nContent-Disposition: attachment\n\n{body}"
+        )) {
+            let result = report(&path, raw.as_bytes());
+            assert_eq!(
+                result["problems"],
+                json!([{"position": [1], "kind": "unexpected_multipart_content"}])
+            );
+            assert_eq!(result["parts"].as_array().unwrap().len(), 1);
+            assert_eq!(result["parts"][0]["decoded"], Value::Null);
+        }
+    }
+}
+
+#[test]
+fn repeated_mime_headers_list_only_the_ambiguous_part() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let attachment = "Content-Disposition: attachment\n\nPDF";
+    let nested = multipart("mixed", "b", &[attachment]);
+    for (raw, position) in [
+        (nested.replacen("\n\n", "\nContent-Type: text/plain\n\n", 1), json!([1])),
+        (nested.replacen("\n\n", "\nContent-Type:\n\n", 1), json!([1])),
+        (nested.replacen("\n\n", "\ncontent-TYPE: multipart/mixed; boundary=b\n\n", 1), json!([1])),
+        (multipart("mixed", "outer", &[&format!("Content-Type: message/rfc822\nContent-Type: text/plain\n\n{nested}")]), json!([1, 1])),
+        ("Content-Disposition: attachment\nContent-Transfer-Encoding: base64\nContent-Transfer-Encoding: 7bit\n\naGVsbG8gd29ybGQ=".into(), json!([1])),
+        ("Content-Disposition: attachment\nContent-Disposition: inline\n\nbytes".into(), json!([1])),
+    ] {
+        for raw in both_line_endings(&raw) {
+            let result = report(&path, raw.as_bytes());
+            assert_eq!(result["problems"], json!([{"position": position, "kind": "repeated_mime_header"}]));
+            assert_eq!(result["parts"].as_array().unwrap().len(), 1);
+            assert_eq!(result["parts"][0]["position"], position);
+            assert_eq!(result["parts"][0]["decoded"], Value::Null);
+            assert_eq!(result["has_text_body"], false);
+            assert_eq!(result["has_html_body"], false);
+        }
+    }
+}
+
+#[test]
+fn quoted_printable_transport_padding_is_not_body_data() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    for (wire, plain) in [
+        ("line \t\nlast\n", "line\nlast\n"),
+        ("ab= \t\ncd\n", "abcd\n"),
+        ("x=20 \t", "x "),
+    ] {
+        for (wire, plain) in both_line_endings(wire)
+            .into_iter()
+            .zip(both_line_endings(plain))
+        {
+            let raw = format!(
+                "Content-Disposition: attachment\nContent-Transfer-Encoding: quoted-printable\n\n{wire}"
+            );
+            let result = report(&path, raw.as_bytes());
+            assert_eq!(result["problems"], json!([]));
+            assert_eq!(result["parts"][0]["decoded"], evidence(plain.as_bytes()));
+        }
+    }
+}
+
+#[test]
+fn intact_messages_have_no_problems() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    for (raw, empty_attachment) in [
+        (
+            "From: from@example.test\nDate: Thu, 01 Jan 2026 12:00:00 +0000\nSubject: Empty\n",
+            false,
+        ),
+        ("X-Local: custom\nSubject: folded\n continues here\n", false),
+        ("Subject: normal\n\nplain body\n", false),
+        (
+            "Content-Type: multipart/mixed; boundary=b\n\nThis is a multi-part message\n--b\n\nContent-Type: part of the body\n--b-- \t\n\nList footer\n--b-other\n",
+            false,
+        ),
+        (
+            "Content-Type: multipart/mixed; boundary=b\n\n--b\n--b--\n",
+            false,
+        ),
+        (
+            "Content-Type: multipart/mixed; boundary=b\n\n--b\nContent-Disposition: attachment; filename=empty.bin\n--b--\n",
+            true,
+        ),
+    ] {
+        for raw in both_line_endings(raw) {
+            let result = report(&path, raw.as_bytes());
+            assert_eq!(result["problems"], json!([]), "{raw:?}");
+            if empty_attachment {
+                assert_eq!(result["parts"][0]["decoded"], evidence(b""));
+            }
+        }
+    }
+}
+
+#[test]
+fn truncated_header_lines_and_content_without_a_separator_are_damaged() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    for raw in [
+        "Content-Disposition: attachment\nSubject: cut",
+        "Content-Disposition: attachment\nbody\n",
+    ] {
+        for raw in both_line_endings(raw) {
+            let result = report(&path, raw.as_bytes());
+            assert_eq!(
+                result["problems"],
+                json!([{"position": [1], "kind": "missing_header_separator"}])
+            );
+            assert_eq!(result["parts"][0]["decoded"], Value::Null);
+        }
+    }
+}
+
+#[test]
+fn attached_multipart_does_not_contribute_to_body_flags() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let attached = multipart(
+        "alternative",
+        "alt",
+        &[
+            "Content-Type: text/plain\n\nplain",
+            "Content-Type: text/html\n\n<p>html</p>",
+        ],
+    )
+    .replacen("\n\n", "\nContent-Disposition: attachment\n\n", 1);
+    for has_outer_body in [false, true] {
+        let mut children = vec![attached.as_str()];
+        if has_outer_body {
+            children.push("\nouter body");
+        }
+        for raw in both_line_endings(&multipart("mixed", "b", &children)) {
+            let result = report(&path, raw.as_bytes());
+            assert_eq!(result["problems"], json!([]));
+            assert_eq!(result["has_text_body"], has_outer_body);
+            assert_eq!(result["has_html_body"], false);
+            assert_eq!(result["parts"][0]["position"], json!([1, 1]));
+            assert_eq!(result["parts"][0]["disposition"], "attachment");
+        }
+    }
+}
+
 #[test]
 fn damaged_transfer_encoding_is_not_a_decoded_digest() {
     let folder = tempdir().unwrap();
@@ -239,6 +450,8 @@ fn damaged_transfer_encoding_is_not_a_decoded_digest() {
         ("quoted-printable", "bad=GG"),
         ("quoted-printable", "end="),
         ("quoted-printable", "end=\r\n"),
+        ("quoted-printable", "end= \t"),
+        ("quoted-printable", "end= \t\r\n"),
     ] {
         let raw = format!(
             "Content-Disposition: attachment\nContent-Transfer-Encoding: {encoding}\n\n{bytes}"
@@ -275,10 +488,78 @@ fn truncated_multipart_marks_both_container_and_last_part() {
             {"position": [1,1], "kind": "missing_delimiter"}
         ])
     );
-    assert_eq!(result["parts"][0]["decoded"], evidence(b"last bytes\n"));
+    assert_eq!(result["parts"][0]["decoded"], Value::Null);
+    let output = cli(&path, false);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("[1] The multipart has no closing separator."));
+    assert!(text.contains("[1, 1] The end of this part was not found."));
     let before_open = cut.split("--cut\n").next().unwrap();
     let result = report(&path, before_open.as_bytes());
     assert_eq!(result["problems"][0]["kind"], "unterminated_multipart");
+}
+
+#[test]
+fn cut_attachment_marks_every_containing_forward() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let inner = multipart(
+        "mixed",
+        "inner",
+        &["Content-Disposition: attachment\n\nPDF"],
+    );
+    let inner = inner.strip_suffix("--inner--\n").unwrap();
+    let forwarded =
+        format!("Content-Type: message/rfc822\n\nContent-Type: message/rfc822\n\n{inner}");
+    let outer = multipart("mixed", "outer", &["\nplain", &forwarded]);
+    for raw in [
+        outer.clone(),
+        outer.split("--outer--").next().unwrap().to_owned(),
+    ] {
+        for raw in both_line_endings(&raw) {
+            let result = report(&path, raw.as_bytes());
+            let parts = result["parts"].as_array().unwrap();
+            let problems = result["problems"].as_array().unwrap();
+            for (part, position) in
+                parts
+                    .iter()
+                    .zip([json!([1, 2]), json!([1, 2, 1]), json!([1, 2, 1, 1, 1])])
+            {
+                assert_eq!(part["position"], position);
+                assert_eq!(part["decoded"], Value::Null, "{result}");
+                assert!(
+                    problems
+                        .iter()
+                        .any(|problem| problem["position"] == position),
+                    "{result}"
+                );
+            }
+            assert_eq!(parts.len(), 3);
+        }
+    }
+}
+
+#[test]
+fn a_forward_without_an_enclosing_delimiter_has_no_digest() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let raw = concat!(
+        "Content-Type: multipart/mixed; boundary=b\n\n--b\n",
+        "Content-Type: message/rfc822\n\n",
+        "Content-Type: multipart/mixed; boundary=inner\n\n--inner\n\nBody\n--inner--\n"
+    );
+    for raw in both_line_endings(raw) {
+        let result = report(&path, raw.as_bytes());
+        assert_eq!(result["parts"][0]["position"], json!([1, 1]));
+        assert_eq!(result["parts"][0]["decoded"], Value::Null);
+        assert_eq!(
+            result["problems"],
+            json!([
+                {"position": [1], "kind": "unterminated_multipart"},
+                {"position": [1, 1], "kind": "missing_delimiter"}
+            ])
+        );
+    }
 }
 
 fn refused(path: &Path, error: MailError, code: &str) {
@@ -289,6 +570,12 @@ fn refused(path: &Path, error: MailError, code: &str) {
     let json: Value = serde_json::from_slice(&result.stderr).unwrap();
     assert_eq!(json["error"]["code"], code);
     assert_eq!(json["error"]["message"], error.to_string());
+    let hint = match error {
+        MailError::InvalidFile => "Check that the file exists and use its physical path",
+        MailError::NotMessage => "Export one complete EML message",
+        _ => "",
+    };
+    assert!(error.to_string().contains(hint));
     assert!(
         !String::from_utf8(result.stderr)
             .unwrap()
@@ -328,6 +615,23 @@ fn limits_refuse_instead_of_returning_partial_evidence() {
     refused(&path, MailError::DepthLimit, "mail_depth_limit");
     fs::write(&path, format!("Subject: {}\n\n", "x".repeat(1024 * 1024))).unwrap();
     refused(&path, MailError::HeaderLimit, "mail_header_limit");
+}
+
+#[test]
+fn header_shaped_non_mail_is_refused() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("private.eml");
+    for raw in [
+        "name: Ada\nreservation: sample\n\n- first\n- second\n",
+        "{\"kind\": \"fixture\",\"items\": [1,2]}\n",
+        "not a field: value\nSubject: synthetic\n\n",
+        "X-☃: value\nSubject: synthetic\n\n",
+    ] {
+        for raw in both_line_endings(raw) {
+            fs::write(&path, raw).unwrap();
+            refused(&path, MailError::NotMessage, "not_mail_message");
+        }
+    }
 }
 
 #[test]

@@ -273,7 +273,7 @@ printf '%s\n' 'Subject: Synthetic example' 'Content-Type: multipart/mixed; bound
 cargo run --quiet --locked -- mail inspect "$demo/example.eml" --json
 ```
 
-Each header is an array in occurrence order: missing is `[]`, and an empty field is `[""]`. Part positions start at `[1]` for the root and append one-based child numbers, including a forwarded message's own root. Hashes of parts cover transfer-decoded bytes, with no charset conversion. Problems have a position too: damaged transfer encoding gives `decoded: null`; a missing multipart close can still leave identifiable parts. A report with problems is not evidence that the mail was complete. Refusals (including non-mail input and limits) exit nonzero; with `--json` their fixed error codes are on stderr. See [mail inspection limits](docs/security.md#local-mail-inspection).
+Each header is an array in occurrence order: missing is `[]`, and an empty field is `[""]`. Part positions start at `[1]` for the root and append one-based child numbers, including a forwarded message's own root. Hashes of parts cover transfer-decoded bytes, with no charset conversion. A body part of another type, such as a calendar invitation, is listed among the parts. Problems have a position too: a damaged listed part has `decoded: null`, and a damaged body may have only a problem entry. A report with problems still exits 0 and is not evidence that the mail was complete. Refusals (including non-mail input and limits) exit nonzero; with `--json` their fixed error codes are on stderr. See [mail inspection limits](docs/security.md#local-mail-inspection).
 
 ## Development
 
