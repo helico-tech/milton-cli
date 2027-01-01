@@ -1,8 +1,9 @@
 use super::{
-    IndexError, Result, StoreMode, associations::generation, with_checked_store, with_store,
+    IndexError, Result, StoreMode, associations::generation, commit_checkpoint, with_checked_store,
+    with_store,
 };
 use crate::{Generation, OccurrenceId, RuleError, baseline, inventory, preview, rules, storage};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use rustix::{
     fs::{AtFlags, Stat, fstat, statat},
     io::Errno,
@@ -176,7 +177,7 @@ pub fn plan_filing(
             tx.execute("INSERT INTO filing_plans(plan_id,evidence) VALUES (?,?) ON CONFLICT(plan_id) DO NOTHING", (&plan_id, &body))?;
             recheck()?;
             source.recheck(verified, Some(&evidence.category))?;
-            commit(tx, "filing_plan")?;
+            commit_checkpoint(tx, "filing_plan")?;
             Ok(Some(FilingPlan { plan_id, evidence }))
         },
     )
@@ -211,7 +212,7 @@ pub fn approve_filing(
             source
                 .recheck(verified, Some(&plan.evidence.category))
                 .map_err(stale)?;
-            commit(tx, "filing_approval")?;
+            commit_checkpoint(tx, "filing_approval")?;
             Ok(FilingApproval {
                 plan_id: plan.plan_id,
             })
@@ -271,7 +272,7 @@ fn write_filing<T>(
         StoreMode::Write,
         |db, version, verified, recheck| {
             require_filing(version)?;
-            require_no_unfinished(db, version)?;
+            super::require_no_unfinished(db, version)?;
             op(db, version, verified, recheck)
         },
     )
@@ -288,15 +289,6 @@ fn stale(error: IndexError) -> IndexError {
         | IndexError::DestinationConflict => IndexError::StalePlan,
         other => other,
     }
-}
-
-fn commit(tx: Transaction<'_>, _stage: &str) -> Result<()> {
-    #[cfg(test)]
-    {
-        tx.cache_flush()?;
-        super::tests::checkpoint(_stage);
-    }
-    Ok(tx.commit()?)
 }
 
 /// Read plans in recording order. Staleness here is by generation only.

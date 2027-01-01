@@ -35,7 +35,7 @@ fn json_index(f: &Fixture, action: &str, args: &[&str]) -> Value {
 }
 
 fn refresh(f: &Fixture) {
-    assert_eq!(json_index(f, "refresh", &[]), json!({"schema_version": 9}));
+    assert_eq!(json_index(f, "refresh", &[]), json!({"schema_version": 10}));
 }
 
 fn refreshed(f: &Fixture) {

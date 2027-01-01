@@ -1,4 +1,4 @@
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, open, openat, statat};
 use std::{
     fs::File,
     io::Read,
@@ -64,35 +64,51 @@ const DIRECTORY: OFlags = READ.union(OFlags::DIRECTORY);
 // NOFOLLOW applies only to the last component. Compare opened ancestors, not path
 // spellings: a case-insensitive filesystem can alias the workspace name.
 pub(crate) fn directory(path: &Path, exclude: Option<&File>) -> Option<File> {
-    let path = std::path::absolute(path).ok()?;
-    let mut dir = File::from(open("/", DIRECTORY, Mode::empty()).ok()?);
+    open_directory(path, exclude).ok()
+}
+
+fn open_directory(path: &Path, exclude: Option<&File>) -> rustix::io::Result<File> {
+    use rustix::io::Errno;
+    let path = std::path::absolute(path).map_err(|_| Errno::INVAL)?;
+    let mut dir = File::from(open("/", DIRECTORY, Mode::empty())?);
     for component in path.components() {
         match component {
             std::path::Component::RootDir => (),
             std::path::Component::Normal(name) => {
-                dir = File::from(openat(&dir, name, DIRECTORY, Mode::empty()).ok()?)
+                dir = File::from(openat(&dir, name, DIRECTORY, Mode::empty())?)
             }
-            _ => return None,
+            _ => return Err(Errno::INVAL),
         }
         if let Some(excluded) = exclude {
-            let a = excluded.metadata().ok()?;
-            let b = dir.metadata().ok()?;
-            if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
-                return None;
+            let a = fstat(excluded)?;
+            let b = fstat(&dir)?;
+            if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) {
+                return Err(Errno::INVAL);
             }
         }
     }
-    Some(dir)
+    Ok(dir)
 }
 
 pub(crate) fn regular(dir: &File, name: &Path) -> Option<File> {
+    let file = regular_entry(dir, name)?;
+    (file.metadata().ok()?.nlink() == 1).then_some(file)
+}
+
+fn regular_entry(dir: &File, name: &Path) -> Option<File> {
     let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+    open_regular_entry(dir, name, stat)
+}
+
+fn open_regular_entry(dir: &File, name: &Path, stat: rustix::fs::Stat) -> Option<File> {
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return None;
     }
     let file = File::from(openat(dir, name, READ, Mode::empty()).ok()?);
-    let meta = file.metadata().ok()?;
-    (meta.is_file() && meta.nlink() == 1).then_some(file)
+    let held = fstat(&file).ok()?;
+    (FileType::from_raw_mode(held.st_mode) == FileType::RegularFile
+        && (held.st_dev, held.st_ino) == (stat.st_dev, stat.st_ino))
+        .then_some(file)
 }
 
 fn fixed<const N: usize>(mut file: File) -> Option<[u8; N]> {
@@ -162,9 +178,16 @@ pub(crate) struct Verified {
 impl Verified {
     pub fn open_file(&self, path: &str) -> Option<File> {
         let relative = path.strip_prefix(&self.root)?.strip_prefix('/')?;
+        let file = self.open_regular(relative)?;
+        (file.metadata().ok()?.nlink() == 1).then_some(file)
+    }
+
+    pub fn open_regular(&self, relative: &str) -> Option<File> {
         match relative.rsplit_once('/') {
-            Some((parent, name)) => regular(&descend(&self.archive, parent)?, Path::new(name)),
-            None => regular(&self.archive, Path::new(relative)),
+            Some((parent, name)) => {
+                regular_entry(&descend(&self.archive, parent)?, Path::new(name))
+            }
+            None => regular_entry(&self.archive, Path::new(relative)),
         }
     }
 
@@ -182,14 +205,38 @@ pub(crate) fn external(workspace: &File, path: &Path) -> Option<File> {
 }
 
 pub(crate) fn explicit_file(path: &Path, exclude: Option<&File>) -> Option<File> {
+    explicit_file_if_present(path, exclude).ok().flatten()
+}
+
+/// Absence is distinct from a link, an excluded ancestor or a failed read.
+pub(crate) fn explicit_file_if_present(
+    path: &Path,
+    exclude: Option<&File>,
+) -> rustix::io::Result<Option<File>> {
+    use rustix::io::Errno;
     // Path::file_name strips trailing slashes and `/.`, which require a directory.
-    let name = path.file_name()?;
-    if !path.as_os_str().as_bytes().ends_with(name.as_bytes()) {
-        return None;
+    let name = path.file_name().ok_or(Errno::INVAL)?;
+    if !path.as_os_str().as_bytes().ends_with(name.as_bytes())
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(Errno::INVAL);
     }
-    let absolute = std::path::absolute(path).ok()?;
-    let parent = directory(absolute.parent()?, exclude)?;
-    regular(&parent, Path::new(name))
+    let absolute = std::path::absolute(path).map_err(|_| Errno::INVAL)?;
+    let parent = match open_directory(absolute.parent().ok_or(Errno::INVAL)?, exclude) {
+        Err(Errno::NOENT) => return Ok(None),
+        result => result?,
+    };
+    let stat = match statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) => return Ok(None),
+        result => result?,
+    };
+    let file = open_regular_entry(&parent, Path::new(name), stat).ok_or(Errno::INVAL)?;
+    if file.metadata().map_err(|_| Errno::IO)?.nlink() != 1 {
+        return Err(Errno::INVAL);
+    }
+    Ok(Some(file))
 }
 
 pub(crate) fn verified(workspace: &Path, binding: &Path) -> Result<Verified, VerificationError> {

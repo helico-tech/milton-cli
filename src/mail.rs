@@ -6,10 +6,11 @@ use encodify::base64;
 use mail_parser::{
     Encoding, HeaderForm, HeaderName, MessageParser, MessagePart, PartFlags, PartKind,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fs::File;
 
-use crate::{baseline::hex, storage::explicit_file};
+use crate::{baseline::hex, storage::explicit_file_if_present};
 
 const FILE_LIMIT: u64 = 50 * 1024 * 1024;
 const PART_LIMIT: usize = 1024;
@@ -37,14 +38,14 @@ pub struct MailHeaders {
     pub message_id: Vec<String>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MailBytes {
     pub size: usize,
     pub sha256: String,
 }
 
 impl MailBytes {
-    fn of(bytes: &[u8]) -> Self {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
         Self {
             size: bytes.len(),
             sha256: hex(&Sha256::digest(bytes)),
@@ -70,13 +71,13 @@ pub enum MailDisposition {
     Attachment,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct MailProblem {
     pub position: Vec<usize>,
     pub kind: MailProblemKind,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MailProblemKind {
     UnterminatedMultipart,
@@ -158,7 +159,15 @@ impl std::error::Error for MailError {}
 /// Reports metadata and byte evidence only. Positions are one-based from the
 /// root ([1]), including multipart containers and the root of each nested message.
 pub fn inspect_mail(path: &Path) -> Result<MailInspection, MailError> {
-    let file = explicit_file(path, None).ok_or(MailError::InvalidFile)?;
+    let raw = read_mail(path, None)?.ok_or(MailError::InvalidFile)?;
+    inspect_bytes(&raw, &mut |_, _, _| {})
+}
+
+pub(crate) fn read_mail(path: &Path, exclude: Option<&File>) -> Result<Option<Vec<u8>>, MailError> {
+    let Some(file) = explicit_file_if_present(path, exclude).map_err(|_| MailError::InvalidFile)?
+    else {
+        return Ok(None);
+    };
     if file.metadata().map_err(|_| MailError::InvalidFile)?.len() > FILE_LIMIT {
         return Err(MailError::SizeLimit);
     }
@@ -170,6 +179,44 @@ pub fn inspect_mail(path: &Path) -> Result<MailInspection, MailError> {
         return Err(MailError::SizeLimit);
     }
 
+    Ok(Some(raw))
+}
+
+pub(crate) enum Separation {
+    File,
+    InlineImage,
+    Embedded,
+}
+
+fn separation(part: &MessagePart<'_>, container: bool) -> Separation {
+    if container {
+        return Separation::Embedded;
+    }
+    let disposition = part.content_disposition();
+    // Some mail programs give ordinary attachments a Content-ID too.
+    if disposition.as_ref().is_some_and(|d| d.is_attachment()) {
+        return Separation::File;
+    }
+    if part
+        .content_type()
+        .is_some_and(|ty| ty.ctype().eq_ignore_ascii_case("image"))
+        && (disposition.as_ref().is_some_and(|d| d.is_inline()) || part.content_id().is_some())
+    {
+        Separation::InlineImage
+    } else if part
+        .attachment_name()
+        .is_some_and(|name| !name.trim().is_empty())
+    {
+        Separation::File
+    } else {
+        Separation::Embedded
+    }
+}
+
+pub(crate) fn inspect_bytes(
+    raw: &[u8],
+    intake: &mut impl FnMut(&[usize], &[u8], Separation),
+) -> Result<MailInspection, MailError> {
     use HeaderName::{Cc, Date, From, MessageId, Subject, To};
     let mut parser = MessageParser::new()
         .max_parts(PART_LIMIT + 1)
@@ -178,7 +225,7 @@ pub fn inspect_mail(path: &Path) -> Result<MailInspection, MailError> {
     for name in [From, To, Cc, Subject, Date, MessageId] {
         parser = parser.header(name, HeaderForm::Text);
     }
-    let message = parser.parse(&raw).ok_or(MailError::NotMessage)?;
+    let message = parser.parse(raw).ok_or(MailError::NotMessage)?;
     // The parser uses one flag for both bounds. An extra slot lets us tell them apart.
     if message.parts().len() > PART_LIMIT {
         return Err(MailError::PartLimit);
@@ -203,7 +250,7 @@ pub fn inspect_mail(path: &Path) -> Result<MailInspection, MailError> {
         return Err(MailError::NotMessage);
     }
     let mut report = MailInspection {
-        file: MailBytes::of(&raw),
+        file: MailBytes::of(raw),
         headers: MailHeaders::default(),
         has_text_body: false,
         has_html_body: false,
@@ -222,7 +269,7 @@ pub fn inspect_mail(path: &Path) -> Result<MailInspection, MailError> {
         };
         values.push(field.value().as_text().unwrap_or_default().into());
     }
-    report.visit(message.root_part(), &mut vec![1], true, false);
+    report.visit(message.root_part(), &mut vec![1], true, false, intake);
     Ok(report)
 }
 
@@ -233,6 +280,7 @@ impl MailInspection {
         position: &mut Vec<usize>,
         outer: bool,
         uncertain: bool,
+        intake: &mut impl FnMut(&[usize], &[u8], Separation),
     ) {
         use MailProblemKind::*;
         let flags = part.flags();
@@ -292,10 +340,10 @@ impl MailInspection {
             decoded(&part, multipart).map_err(&mut problem).ok()
         };
         let name = part.attachment_name();
-        let attachment = part.is_attachment()
-            || part
-                .content_disposition()
-                .is_some_and(|d| d.ctype().eq_ignore_ascii_case("attachment"));
+        let marked_attachment = part
+            .content_disposition()
+            .is_some_and(|d| d.ctype().eq_ignore_ascii_case("attachment"));
+        let attachment = part.is_attachment() || marked_attachment;
         let inline = part.is_inline()
             || part
                 .content_disposition()
@@ -317,6 +365,12 @@ impl MailInspection {
             || name.is_some()
             || (!multipart && !text && !html)
         {
+            let certain = decoded
+                .as_deref()
+                .filter(|_| self.problems.len() == first_problem);
+            if let Some(bytes) = certain {
+                intake(position, bytes, separation(&part, multipart || forwarded));
+            }
             self.parts.push(MailPart {
                 position: position.clone(),
                 name: name.map(str::to_owned),
@@ -330,10 +384,7 @@ impl MailInspection {
                     MailDisposition::Attachment
                 },
                 content_id: part.content_id().map(str::to_owned),
-                decoded: decoded
-                    .as_ref()
-                    .filter(|_| self.problems.len() == first_problem)
-                    .map(|bytes| MailBytes::of(bytes)),
+                decoded: certain.map(MailBytes::of),
             });
         }
         if decoded.is_none() {
@@ -345,7 +396,13 @@ impl MailInspection {
             // Decoding gives the nested message a clean end, even if its source was cut.
             let cut = part.encoding() != Encoding::None && self.problems.len() > first_problem;
             position.push(1);
-            self.visit(nested.root_part(), position, false, uncertain || cut);
+            self.visit(
+                nested.root_part(),
+                position,
+                false,
+                uncertain || cut,
+                intake,
+            );
             position.pop();
             if self.problems.len() > first_problem && self.parts[entry].decoded.take().is_some() {
                 self.problems.insert(
@@ -364,6 +421,7 @@ impl MailInspection {
                 position,
                 outer && !attachment,
                 uncertain || bad_separator || flags.contains(PartFlags::FALLBACK_DELIMITER),
+                intake,
             );
             position.pop();
         }

@@ -14,6 +14,7 @@ pub mod associations;
 pub mod extraction;
 pub mod filing;
 pub mod intent;
+pub mod mail_intake;
 pub mod scan;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -60,6 +61,13 @@ pub enum IndexError {
     FilingCrossDevice,
     FilingRenameUnsupported,
     FilingIo,
+    Mail(crate::MailError),
+    MailInProgress,
+    MailConflict,
+    MailNameCollision,
+    MailPublished,
+    MailIo,
+    MailRenameUnsupported,
     ExtractionConflict,
     ExtractionUnavailable,
     ScanTooLarge,
@@ -102,6 +110,13 @@ impl IndexError {
             Self::FilingCrossDevice => "filing_cross_device",
             Self::FilingRenameUnsupported => "filing_rename_unsupported",
             Self::FilingIo => "filing_io_failed",
+            Self::Mail(e) => e.code(),
+            Self::MailInProgress => "mail_import_in_progress",
+            Self::MailConflict => "mail_import_conflict",
+            Self::MailNameCollision => "mail_name_collision",
+            Self::MailPublished => "mail_already_published",
+            Self::MailIo => "mail_io_failed",
+            Self::MailRenameUnsupported => "mail_rename_unsupported",
             Self::ExtractionConflict => "extraction_conflict",
             Self::ExtractionUnavailable => "extraction_unavailable",
             Self::Busy => "index_busy",
@@ -147,11 +162,23 @@ impl std::fmt::Display for IndexError {
             Self::FilingCrossDevice => f.write_str("Filing requires the files and both folders to be on the same filesystem."),
             Self::FilingRenameUnsupported => f.write_str("This filesystem does not support rename without replacement. If `milton filing list` shows the plan as interrupted, run `milton filing undo` to clear it."),
             Self::FilingIo => f.write_str("Could not move files or sync filing folders. See `milton filing list` before retrying."),
+            Self::Mail(error) => error.fmt(f),
+            Self::MailInProgress => f.write_str("A mail import is interrupted. See `milton mail list`, then retry `milton mail import` with the original message or run `milton mail cancel` before publication."),
+            Self::MailConflict => f.write_str("Mail import stopped: an archive location or file is occupied, changed or unsafe. Review the archive and `milton mail list` before retrying. `milton mail cancel` can end an unpublished import if its stage is safe. Do not remove unverified files."),
+            Self::MailNameCollision => f.write_str("The filesystem rejected a mail name as invalid or already in use. Nothing was published. Review `milton mail list` and run `milton mail cancel`."),
+            Self::MailPublished => f.write_str("The pending mail folder has been published. Run `milton mail import` to verify it and finish recording the import."),
+            Self::MailIo => f.write_str("Could not read, write or sync the mail archive. Check the storage and retry the import or cancellation."),
+            Self::MailRenameUnsupported => f.write_str("Mail import requires a same-filesystem rename without replacement. Check the storage or use `milton mail cancel` before publication."),
             _ => write!(f, "index operation failed: {}", self.code()),
         }
     }
 }
 impl std::error::Error for IndexError {}
+impl From<crate::MailError> for IndexError {
+    fn from(error: crate::MailError) -> Self {
+        Self::Mail(error)
+    }
+}
 impl From<std::io::Error> for IndexError {
     fn from(_: std::io::Error) -> Self {
         Self::State
@@ -471,7 +498,7 @@ fn with_checked_store<T>(
     expected.execute_batch(SCHEMA)?;
     match schema_version {
         1 => (),
-        2..=4 | 6..=9 => {
+        2..=4 | 6..=10 => {
             expected.execute_batch(MIGRATION)?;
             if schema_version >= 3 {
                 expected.execute_batch(associations::MIGRATION)?;
@@ -490,6 +517,9 @@ fn with_checked_store<T>(
             }
             if schema_version >= 9 {
                 expected.execute_batch(filing::EXECUTION_MIGRATION)?;
+            }
+            if schema_version >= 10 {
+                expected.execute_batch(mail_intake::MIGRATION)?;
             }
         }
         #[cfg(test)]
@@ -587,10 +617,24 @@ fn schema(db: &Connection) -> Result<Vec<SchemaEntry>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
+fn require_no_unfinished(db: &Connection, version: u32) -> Result<()> {
+    filing::require_no_unfinished(db, version)?;
+    mail_intake::require_no_pending(db, version)
+}
+
+fn commit_checkpoint(tx: rusqlite::Transaction<'_>, _stage: &str) -> Result<()> {
+    #[cfg(test)]
+    {
+        tx.cache_flush()?;
+        tests::checkpoint(_stage);
+    }
+    Ok(tx.commit()?)
+}
+
 /// Explicitly upgrade and publish a new search snapshot.
 pub fn refresh_index(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
     with_store(workspace, binding, state, true, |db, version, verified| {
-        filing::require_no_unfinished(db, version)?;
+        require_no_unfinished(db, version)?;
         let inventory =
             crate::inventory::verified_inventory(verified).map_err(|_| IndexError::Source)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -614,6 +658,9 @@ pub fn refresh_index(workspace: &Path, binding: &Path, state: &Path) -> Result<I
         }
         if matches!(version, 1..=4 | 6..=8) {
             tx.execute_batch(filing::EXECUTION_MIGRATION)?;
+        }
+        if matches!(version, 1..=4 | 6..=9) {
+            tx.execute_batch(mail_intake::MIGRATION)?;
         }
         publish_snapshot(tx, workspace, binding, verified, inventory)
     })

@@ -67,14 +67,39 @@ grep -Fxq "applied $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-outp
 grep -Fq '"path":"archive/invoice/nota.txt","sidecar":"archive/invoice/nota.txt.md"' "$tmp/filing-output"
 grep -Fxq "Undone plan: $plan" "$tmp/filing-output"
 grep -Fxq "undone $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-output"
-test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 9)."
-run_example 'Inspect a synthetic mail file' > "$tmp/mail-output"
+test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 10)."
+run_example 'Inspect and import a synthetic mail file' > "$tmp/mail-output"
 cat "$tmp/mail-output"
 grep -Fq '"subject":["Synthetic example"]' "$tmp/mail-output"
 grep -Fq '"has_text_body":true,"has_html_body":false' "$tmp/mail-output"
 grep -Fq '"name":"sample.bin"' "$tmp/mail-output"
 grep -Fq '"decoded":{"size":3,"sha256":"98ea6e4f216f2fb4b69fff9b3a44842c38686ca685f3f55dc48c5d3fb1107be4"}' "$tmp/mail-output"
 grep -Fq '"problems":[]' "$tmp/mail-output"
+grep -Eq '^Imported: [0-9a-f]{64}$' "$tmp/mail-output"
+grep -Fq '"status":"already_imported"' "$tmp/mail-output"
+plan=$(awk '/^Plan: / {print $2}' "$tmp/mail-output")
+grep -Fxq "Approved plan: $plan" "$tmp/mail-output"
+grep -Fxq "Applied plan: $plan" "$tmp/mail-output"
+grep -Fxq "Undone plan: $plan" "$tmp/mail-output"
+python3 -I -B -c '
+import json
+import sys
+
+with open(sys.argv[1]) as output:
+    rows = [json.loads(line) for line in output if line.startswith("{")]
+listing = rows[-1]
+original, forwarded = listing["messages"]
+message = "archive/" + original["folder"] + "/message.eml"
+part, = original["parts"]
+sample = "archive/" + part["path"]
+filed = "archive/invoice/sample.bin"
+applied, undone = ({doc["path"] for doc in row["documents"]} for row in rows if "documents" in row)
+assert {message, filed} <= applied and sample not in applied
+assert {message, sample} <= undone and filed not in undone
+reused, = (p for p in forwarded["parts"] if p["action"] == "reused")
+assert reused["path"] == part["path"]
+assert listing["attachments"] == [{"sha256": part["decoded"]["sha256"], "messages": [original["sha256"], forwarded["sha256"]]}]
+' "$tmp/mail-output"
 
 if scripts/demo.sh "$tmp" > "$tmp/demo-out" 2> "$tmp/demo-error"; then
     echo 'Demo failed to reject an existing path' >&2

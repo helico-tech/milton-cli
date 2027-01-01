@@ -15,7 +15,7 @@ Commands:
   docs      Inspect documents without changing them
   index     Manage a local index for verified synthetic storage
   filing    Plan, approve, apply and undo filing in a synthetic archive
-  mail      Inspect local mail without writing or accessing a mailbox
+  mail      Inspect or import local synthetic mail without accessing a mailbox
   rule      Evaluate owner-written filing rules without changing anything
   storage   Check existing storage without changing it
   init      Create milton.toml in an existing directory without overwriting it
@@ -423,12 +423,15 @@ Options:
 ## `milton mail --help`
 
 ```text
-Inspect local mail without writing or accessing a mailbox
+Inspect or import local synthetic mail without accessing a mailbox
 
 Usage: milton mail [OPTIONS] <COMMAND>
 
 Commands:
   inspect  Report headers, body types and attachments in one local EML file
+  import   Archive one local EML file or finish an interrupted import
+  list     List message records and the source of each attachment
+  cancel   Cancel an interrupted mail import that has not been published
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -449,6 +452,58 @@ Arguments:
 Options:
       --json  Print machine-readable results to stdout
   -h, --help  Print help
+```
+
+## `milton mail import --help`
+
+```text
+Archive one local EML file or finish an interrupted import
+
+Usage: milton mail import [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --file <FILE.EML> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --file <FILE.EML>                     Single-link EML file outside the archive
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton mail list --help`
+
+```text
+List message records and the source of each attachment
+
+Usage: milton mail list [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton mail cancel --help`
+
+```text
+Cancel an interrupted mail import that has not been published
+
+Usage: milton mail cancel [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
 ```
 
 ## `milton rule --help`

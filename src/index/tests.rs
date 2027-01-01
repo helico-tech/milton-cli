@@ -12,6 +12,8 @@ use std::{
 mod filing_tests;
 #[path = "../../tests/index/fixture.rs"]
 mod fixture;
+#[path = "tests/mail.rs"]
+mod mail_tests;
 #[path = "recovery.rs"]
 pub(super) mod recovery;
 use fixture::{Fixture, TIMEOUT, fixture, watched};
@@ -186,6 +188,10 @@ fn initialization_boundaries() {
             let result = assert_released(acquired, || recover_index(workspace, binding, state));
             assert!(matches!(result, Err(IndexError::Busy)));
             println!("CHECKED {stage}");
+            return;
+        }
+        if stage.starts_with("mail_") {
+            mail_tests::child_operation(&stage);
             return;
         }
         if stage == "filing_plan" {
@@ -511,7 +517,7 @@ fn only_refresh_adds_attempts_and_keeps_schema_four_intent() {
     ));
     assert_eq!(before, f.snapshot());
     for op in [refresh_index, rebuild_index, refresh_index] {
-        assert_eq!(op(w, b, s).unwrap().schema_version, 9);
+        assert_eq!(op(w, b, s).unwrap().schema_version, 10);
         assert!(
             crate::inspect_extraction_attempts(w, b, s)
                 .unwrap()
@@ -603,7 +609,7 @@ fn interrupted_recovery_can_be_repeated_after_sqlite_rolls_back() {
     });
     assert_eq!(output.status.signal(), Some(9));
     let report = recover_index(w, b, s).unwrap();
-    assert_eq!(report.schema_version, 9);
+    assert_eq!(report.schema_version, 10);
     assert!(!report.recovered);
     assert_eq!(f.snapshot(), before);
 }
@@ -658,7 +664,7 @@ fn interrupted_extraction_start_and_finish_can_be_retried() {
         assert_eq!(f.snapshot(), before);
         let report = recover_index(w, b, s).unwrap();
         assert!(report.recovered);
-        assert_eq!(report.schema_version, 9);
+        assert_eq!(report.schema_version, 10);
         let history = inspect_extraction_attempts(w, b, s).unwrap();
         assert_eq!(history[0], previous);
         if stage == "extraction_finish" {
@@ -784,7 +790,7 @@ fn interrupted_publication(stage: &str) {
     assert!(report.recovered);
     assert_eq!(
         report.schema_version,
-        if stage == "migration" { 4 } else { 9 }
+        if stage == "migration" { 4 } else { 10 }
     );
     assert_eq!(fs::read(&db).unwrap(), original);
     assert_eq!(
@@ -969,7 +975,7 @@ fn legacy_snapshots_remain_searchable_but_only_refresh_can_publish_a_generation(
         refresh_index(workspace, binding, state)
             .unwrap()
             .schema_version,
-        9
+        10
     );
     let view = crate::inspect_index(workspace, binding, state).unwrap();
     assert_eq!(view.occurrences[0].occurrence_id.0, id);
