@@ -425,12 +425,11 @@ fn print_mail_listing(out: &mut impl Write, report: milton::MailListing) -> io::
         )?;
     }
     for entry in report.attachments {
-        writeln!(
-            out,
-            "Attachment {}: sources {}",
-            entry.sha256,
-            entry.messages.join(", ")
-        )?;
+        write!(out, "Attachment {}", entry.sha256)?;
+        if let Some(path) = entry.path {
+            write!(out, " at {path:?}")?;
+        }
+        writeln!(out, ": sources {}", entry.messages.join(", "))?;
     }
     Ok(())
 }

@@ -3,7 +3,7 @@ use crate::{
     MailCancellation, MailImport, MailImportStatus, MailState, cancel_mail_import, import_mail,
     list_mail,
 };
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 
 const RAW: &str = "From: synthetic@example.test\nSubject: Recovery fixture\n\
     Content-Type: multipart/mixed; boundary=example\n\n--example\n\
@@ -247,7 +247,10 @@ fn retry_rewrites_expected_stage_bytes_but_needs_original_input_until_publicatio
     assert_eq!(f.snapshot(), before);
     fs::remove_file(eml(&f)).unwrap();
     let before = f.snapshot();
-    assert_eq!(import(&f).unwrap_err().code(), "mail_invalid_file");
+    let error = import(&f).unwrap_err();
+    assert_eq!(error.code(), "mail_import_in_progress");
+    let guidance = error.to_string();
+    assert!(guidance.contains("milton mail import") && guidance.contains("milton mail cancel"));
     assert_eq!(f.snapshot(), before);
     fs::write(eml(&f), RAW).unwrap();
     kill(&f, "mail_renamed");
@@ -267,6 +270,155 @@ fn retry_rewrites_expected_stage_bytes_but_needs_original_input_until_publicatio
         b"synthetic attachment bytes"
     );
     assert!(!eml(&f).exists());
+}
+
+#[test]
+fn published_retry_checks_explicit_input_before_finishing() {
+    let f = store();
+    let (w, b, s) = paths(&f);
+    kill(&f, "mail_renamed");
+    let other = eml(&f).with_file_name("other.eml");
+    fs::write(&other, RAW.replace("fixture", "other")).unwrap();
+    let archived = archive(&f).join("other.eml");
+    fs::copy(&other, &archived).unwrap();
+    let link = other.with_file_name("link.eml");
+    symlink(other.with_file_name("missing.eml"), &link).unwrap();
+    let dir_link = other.with_file_name("directory-link");
+    symlink(other.parent().unwrap(), &dir_link).unwrap();
+    let huge = other.with_file_name("large.eml");
+    File::create(&huge)
+        .unwrap()
+        .set_len(51 * 1024 * 1024)
+        .unwrap();
+    let unreadable = other.with_file_name("unreadable.eml");
+    fs::copy(&other, &unreadable).unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+    let snapshot = || (fixture::snapshot(w), fixture::snapshot(s));
+    let before = snapshot();
+    if rustix::process::geteuid().as_raw() != 0 {
+        assert_eq!(
+            import_mail(w, b, s, &unreadable).unwrap_err().code(),
+            "mail_invalid_file"
+        );
+        assert_eq!(snapshot(), before);
+    }
+    for (file, code) in [
+        (other, "mail_import_in_progress"),
+        (archived, "mail_invalid_file"),
+        (archive(&f).join("missing.eml"), "mail_invalid_file"),
+        (link, "mail_invalid_file"),
+        (dir_link.join("missing.eml"), "mail_invalid_file"),
+        (huge, "mail_size_limit"),
+    ] {
+        assert_eq!(
+            import_mail(w, b, s, &file).unwrap_err().code(),
+            code,
+            "{file:?}"
+        );
+        assert_eq!(snapshot(), before);
+        assert_eq!(
+            list_mail(w, b, s).unwrap().messages[0].state,
+            MailState::Published
+        );
+    }
+    assert_eq!(import(&f).unwrap().status, MailImportStatus::Imported);
+}
+
+#[test]
+fn mail_recovery_accepts_decomposed_recorded_names() {
+    let f = store();
+    let (w, b, s) = paths(&f);
+    fs::write(
+        eml(&f),
+        RAW.replace("Recovery fixture", "Réunion")
+            .replace("sample.bin", "été.bin"),
+    )
+    .unwrap();
+    kill(&f, "mail_files_written");
+    let staging = stage(&f);
+    let decomposed = "e\u{301}te\u{301}.bin";
+    fs::rename(staging.join("été.bin"), staging.join("temporary.bin")).unwrap();
+    fs::rename(staging.join("temporary.bin"), staging.join(decomposed)).unwrap();
+    // Some volumes do not allow both spellings to exist at once.
+    let alias = staging.join("été.bin");
+    if let Ok(duplicate) = File::create_new(&alias) {
+        drop(duplicate);
+        assert_eq!(
+            list_mail(w, b, s).unwrap().messages[0].state,
+            MailState::Conflict
+        );
+        assert_eq!(
+            cancel_mail_import(w, b, s).unwrap_err().code(),
+            "mail_import_conflict"
+        );
+        fs::remove_file(alias).unwrap();
+    }
+    assert_eq!(
+        list_mail(w, b, s).unwrap().messages[0].state,
+        MailState::Pending
+    );
+    kill(&f, "mail_renamed");
+    let path = archive(&f).join(&list_mail(w, b, s).unwrap().messages[0].message.folder);
+    let decomposed_folder = path.with_file_name(
+        path.file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace("é", "e\u{301}"),
+    );
+    fs::rename(&path, path.with_file_name("temporary")).unwrap();
+    fs::rename(path.with_file_name("temporary"), &decomposed_folder).unwrap();
+    if fs::create_dir(&path).is_ok() {
+        assert_eq!(
+            list_mail(w, b, s).unwrap().messages[0].state,
+            MailState::Conflict
+        );
+        assert_eq!(import(&f).unwrap_err().code(), "mail_import_conflict");
+        fs::remove_dir(&path).unwrap();
+    }
+    assert_eq!(
+        list_mail(w, b, s).unwrap().messages[0].state,
+        MailState::Published
+    );
+    fs::remove_file(eml(&f)).unwrap();
+    assert_eq!(import(&f).unwrap().status, MailImportStatus::Imported);
+    assert_eq!(
+        fs::read(decomposed_folder.join(decomposed)).unwrap(),
+        b"synthetic attachment bytes"
+    );
+}
+
+#[test]
+fn mail_stage_accepts_and_cancels_only_safe_appledouble_companions() {
+    let f = store();
+    let (w, b, s) = paths(&f);
+    kill(&f, "mail_files_written");
+    let staging = stage(&f);
+    let companion = staging.join("._sample.bin");
+    let unexpected = staging.join("._other.bin");
+    fs::write(&companion, b"synthetic side entry").unwrap();
+    fs::write(&unexpected, b"not ours").unwrap();
+    assert_eq!(
+        cancel_mail_import(w, b, s).unwrap_err().code(),
+        "mail_import_conflict"
+    );
+    assert_eq!(fs::read(&unexpected).unwrap(), b"not ours");
+    fs::remove_file(&unexpected).unwrap();
+    let external = eml(&f).with_file_name("outside.bin");
+    fs::hard_link(&companion, &external).unwrap();
+    assert_eq!(
+        cancel_mail_import(w, b, s).unwrap_err().code(),
+        "mail_import_conflict"
+    );
+    assert_eq!(fs::read(&external).unwrap(), b"synthetic side entry");
+    fs::remove_file(external).unwrap();
+    fs::write(staging.join("._message.eml"), b"synthetic metadata").unwrap();
+    kill(&f, "mail_stage_verified");
+    assert!(matches!(
+        cancel_mail_import(w, b, s).unwrap(),
+        MailCancellation::Cancelled { .. }
+    ));
+    assert!(!staging.exists());
 }
 
 fn reused_file(f: &Fixture) -> std::path::PathBuf {
@@ -334,7 +486,9 @@ fn drift_in_a_reused_file_blocks_publication_and_can_be_cancelled() {
     let folder = archive(&f).join(&listing.messages[0].message.folder);
     assert!(!folder.exists());
     let before = f.snapshot();
-    assert_eq!(import(&f).unwrap_err().code(), "mail_import_conflict");
+    let error = import(&f).unwrap_err();
+    assert_eq!(error.code(), "mail_import_conflict");
+    assert!(error.to_string().contains("milton mail cancel"));
     assert_eq!(f.snapshot(), before);
     assert!(matches!(
         cancel_mail_import(w, b, s).unwrap(),

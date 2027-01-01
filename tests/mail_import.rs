@@ -390,6 +390,96 @@ fn deduplicates_archive_bytes_but_not_empty_files_or_different_messages() {
 }
 
 #[test]
+fn never_reuses_root_staging_files_or_markdown_notes() {
+    let f = store();
+    let archive = f.workspace.join("archive");
+    fs::create_dir(archive.join(".milton-mail-unfinished")).unwrap();
+    fs::write(
+        archive.join(".milton-mail-unfinished/source.pdf"),
+        b"staged",
+    )
+    .unwrap();
+    fs::write(archive.join("file.pdf.md"), b"notes").unwrap();
+    fs::create_dir_all(archive.join("other/.milton-mail-example")).unwrap();
+    fs::write(
+        archive.join("other/.milton-mail-example/source.pdf"),
+        b"filed",
+    )
+    .unwrap();
+    let raw = message(
+        "Subject: Duplicates\n",
+        &[
+            &attachment("stage.pdf", "staged"),
+            &attachment("notes.pdf", "notes"),
+            &attachment("filed.pdf", "filed"),
+        ],
+    );
+    input(&f, "duplicates.eml", &raw);
+    let report = import(&f, "duplicates.eml");
+    let parts = report["message"]["parts"].as_array().unwrap();
+    for (part, bytes) in parts[..2].iter().zip([b"staged".as_slice(), b"notes"]) {
+        assert_eq!(part["action"], "saved");
+        assert_eq!(fs::read(archive.join(path(part, "path"))).unwrap(), bytes);
+    }
+    assert_eq!(parts[2]["action"], "reused");
+    assert_eq!(parts[2]["path"], "other/.milton-mail-example/source.pdf");
+}
+
+#[test]
+fn mail_list_keeps_each_empty_attachment_and_its_own_source() {
+    let f = store();
+    let inputs = [
+        (
+            "one.eml",
+            message(
+                "Subject: One\n",
+                &[&attachment("one.pdf", ""), &attachment("two.pdf", "")],
+            ),
+        ),
+        (
+            "two.eml",
+            message("Subject: Two\n", &[&attachment("three.docx", "")]),
+        ),
+    ];
+    let mut expected = Vec::new();
+    for (file, raw) in inputs {
+        input(&f, file, &raw);
+        let report = import(&f, file);
+        for part in report["message"]["parts"].as_array().unwrap() {
+            expected.push((part["path"].as_str().unwrap().to_owned(), hash(&raw)));
+        }
+    }
+    let listing = run(&f, "mail", "list", &[]);
+    let attachments = listing["attachments"].as_array().unwrap();
+    let text = mail_text(&f, "list", &[]);
+    assert_eq!(attachments.len(), expected.len());
+    for (path, source) in expected {
+        let entry = attachments.iter().find(|row| row["path"] == path).unwrap();
+        assert_eq!(entry["sha256"], hash([]));
+        assert_eq!(entry["messages"], serde_json::json!([source]));
+        assert!(
+            text.lines().any(
+                |line| line == format!("Attachment {} at {path:?}: sources {source}", hash([]))
+            )
+        );
+    }
+}
+
+#[test]
+fn mail_checks_reserved_names_after_shortening() {
+    let f = store();
+    let name = format!("CON{}x", " ".repeat(190));
+    let raw = message(
+        "Subject: Shortened\n",
+        &[&attachment(&name, "synthetic bytes")],
+    );
+    input(&f, "shortened.eml", &raw);
+    let report = import(&f, "shortened.eml");
+    let part = &report["message"]["parts"][0];
+    assert_eq!(path(part, "path").file_name().unwrap(), "_CON");
+}
+
+#[test]
 fn sanitizes_names_and_reports_damage_without_publishing_ambiguous_parts() {
     let f = store();
     let long = format!("{}.bin", "界".repeat(150));

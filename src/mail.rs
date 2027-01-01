@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 
-use crate::{baseline::hex, storage::explicit_file};
+use crate::{baseline::hex, storage::explicit_file_if_present};
 
 const FILE_LIMIT: u64 = 50 * 1024 * 1024;
 const PART_LIMIT: usize = 1024;
@@ -159,12 +159,15 @@ impl std::error::Error for MailError {}
 /// Reports metadata and byte evidence only. Positions are one-based from the
 /// root ([1]), including multipart containers and the root of each nested message.
 pub fn inspect_mail(path: &Path) -> Result<MailInspection, MailError> {
-    let raw = read_mail(path, None)?;
+    let raw = read_mail(path, None)?.ok_or(MailError::InvalidFile)?;
     inspect_bytes(&raw, &mut |_, _, _| {})
 }
 
-pub(crate) fn read_mail(path: &Path, exclude: Option<&File>) -> Result<Vec<u8>, MailError> {
-    let file = explicit_file(path, exclude).ok_or(MailError::InvalidFile)?;
+pub(crate) fn read_mail(path: &Path, exclude: Option<&File>) -> Result<Option<Vec<u8>>, MailError> {
+    let Some(file) = explicit_file_if_present(path, exclude).map_err(|_| MailError::InvalidFile)?
+    else {
+        return Ok(None);
+    };
     if file.metadata().map_err(|_| MailError::InvalidFile)?.len() > FILE_LIMIT {
         return Err(MailError::SizeLimit);
     }
@@ -176,7 +179,7 @@ pub(crate) fn read_mail(path: &Path, exclude: Option<&File>) -> Result<Vec<u8>, 
         return Err(MailError::SizeLimit);
     }
 
-    Ok(raw)
+    Ok(Some(raw))
 }
 
 pub(crate) enum Separation {

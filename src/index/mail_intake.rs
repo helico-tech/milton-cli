@@ -103,6 +103,9 @@ pub enum MailState {
 #[derive(Debug, Serialize)]
 pub struct MailSources {
     pub sha256: String,
+    /// Empty attachments are not deduplicated and are distinguished by path at import.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     /// Each source message SHA-256, once, in import order.
     pub messages: Vec<String>,
 }
@@ -204,7 +207,15 @@ pub fn import_mail(
     use MailImportStatus::*;
     writer(workspace, binding, state, |db, v, recheck| {
         let pending = pending(db)?;
+        let raw = mail::read_mail(file, Some(&v.archive))?;
+        let digest = raw.as_deref().map(MailBytes::of);
         if let Some(record) = &pending {
+            if digest
+                .as_ref()
+                .is_some_and(|digest| digest.sha256 != record.message.sha256)
+            {
+                return Err(MailInProgress);
+            }
             let locations = Locations::new(v, record)?;
             let expected = record.message.expected()?;
             if locations.published(&expected)? {
@@ -215,26 +226,25 @@ pub fn import_mail(
                 }
                 return complete(db, pending.unwrap());
             }
-        }
-        let raw = mail::read_mail(file, Some(&v.archive))?;
-        let digest = MailBytes::of(&raw);
-        if let Some(record) = &pending {
-            if digest.sha256 != record.message.sha256 {
-                return Err(MailInProgress);
+        } else {
+            let digest = digest.ok_or(mail::MailError::InvalidFile)?;
+            if let Some(record) = db
+                .query_one(
+                    &format!(
+                        "SELECT {ROW} FROM mail_imports WHERE sha256=? AND outcome='completed'"
+                    ),
+                    [&digest.sha256],
+                    row,
+                )
+                .optional()?
+            {
+                return Ok(MailImport {
+                    status: AlreadyImported,
+                    message: record.message,
+                });
             }
-        } else if let Some(record) = db
-            .query_one(
-                &format!("SELECT {ROW} FROM mail_imports WHERE sha256=? AND outcome='completed'"),
-                [&digest.sha256],
-                row,
-            )
-            .optional()?
-        {
-            return Ok(MailImport {
-                status: AlreadyImported,
-                message: record.message,
-            });
         }
+        let raw = raw.ok_or(MailInProgress)?;
 
         // A retry uses the recorded decision, even if the selection policy has changed.
         let prior_files = pending.as_ref().map(|record| {
@@ -317,16 +327,15 @@ pub fn list_mail(workspace: &Path, binding: &Path, state: &Path) -> Result<MailL
         require_mail(version)?;
         let mut stmt = db.prepare(&format!("SELECT {ROW} FROM mail_imports ORDER BY sequence"))?;
         let mut messages = Vec::new();
-        let mut sources = BTreeMap::<String, Vec<String>>::new();
+        let mut sources = BTreeMap::<_, Vec<String>>::new();
         for record in stmt.query_map([], row)? {
             let record = record?;
             let state = match record.outcome.as_str() {
                 "completed" => MailState::Imported,
                 "cancelled" => MailState::Cancelled,
                 "pending" => {
-                    match Locations::new(v, &record)?.published(&record.message.expected()?) {
-                        Ok(true) => MailState::Published,
-                        Ok(false) => MailState::Pending,
+                    match Locations::new(v, &record)?.pending_state(&record.message.expected()?) {
+                        Ok(state) => state,
                         Err(MailConflict) => MailState::Conflict,
                         Err(error) => return Err(error),
                     }
@@ -336,8 +345,13 @@ pub fn list_mail(workspace: &Path, binding: &Path, state: &Path) -> Result<MailL
             if matches!(state, MailState::Imported | MailState::Published) {
                 for part in &record.message.parts {
                     if matches!(part.action, MailPartAction::Saved | MailPartAction::Reused) {
-                        let key = part.decoded.as_ref().ok_or(Database)?.sha256.clone();
-                        let messages = sources.entry(key).or_default();
+                        let decoded = part.decoded.as_ref().ok_or(Database)?;
+                        let path = if decoded.size == 0 {
+                            Some(part.path.clone().ok_or(Database)?)
+                        } else {
+                            None
+                        };
+                        let messages = sources.entry((decoded.sha256.clone(), path)).or_default();
                         if messages.last() != Some(&record.message.sha256) {
                             messages.push(record.message.sha256.clone());
                         }
@@ -351,7 +365,11 @@ pub fn list_mail(workspace: &Path, binding: &Path, state: &Path) -> Result<MailL
         }
         let attachments = sources
             .into_iter()
-            .map(|(sha256, messages)| MailSources { sha256, messages })
+            .map(|((sha256, path), messages)| MailSources {
+                sha256,
+                path,
+                messages,
+            })
             .collect();
         Ok(MailListing {
             messages,
@@ -563,6 +581,13 @@ fn find_duplicates(
             .strip_prefix(&v.root)
             .and_then(|path| path.strip_prefix('/'))
             .ok_or(MailIo)?;
+        if path.ends_with(".md")
+            || path
+                .split_once('/')
+                .is_some_and(|(root, _)| root.starts_with(".milton-mail-"))
+        {
+            continue;
+        }
         let file = v.open_regular(path).ok_or(MailIo)?;
         let held = fstat(&file).map_err(|_| MailIo)?;
         if !baseline::unchanged(&stat, &held) {

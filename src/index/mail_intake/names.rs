@@ -101,6 +101,7 @@ fn safe(name: &str, fallback: &str) -> String {
     if name.is_empty() {
         return fallback.into();
     }
+    let mut name = fit(name, "", LIMIT);
     let base = name
         .split('.')
         .next()
@@ -117,9 +118,8 @@ fn safe(name: &str, fallback: &str) -> String {
                     "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
                 )
             });
-    let mut name = fit(name, "", LIMIT - usize::from(reserved));
     if reserved {
-        name.insert(0, '_');
+        name = format!("_{}", fit(&name, "", LIMIT - 1));
     }
     name
 }
