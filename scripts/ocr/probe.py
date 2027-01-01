@@ -214,7 +214,7 @@ def scan_images(root, expected, trace, mac, listing, seen, overlaps):
         elif mac:
             if 'dyld[' not in line:
                 continue
-            if index == len(rows) - 1 or line.count('dyld[') != 1 or re.search(r'[\x00-\x1f\x7f]', line):
+            if index == len(rows) - 1 or line.count('dyld[') != 1 or re.search(r'[^\x20-\x7e]', line):
                 raise TraceError('malformed-record', 'malformed dyld trace')
             match = re.fullmatch(r'dyld\[\d+\]:\s+(?:<[^>]+>\s+)?(/.+)', line)
             if not match:
@@ -380,9 +380,9 @@ def check_libraries(root, expected, trace, mac, *, listing=False, tool=None):
     except (ValueError, OSError, RuntimeError) as error:
         if listing and isinstance(error, UnicodeDecodeError):
             raise ValueError('invalid UTF-8 in loader listing') from None
-        if listing and isinstance(error, (OSError, RuntimeError)):
-            raise ValueError('loader path resolution failed') from None
         if not overlaps:
+            if isinstance(error, (OSError, RuntimeError)):
+                raise ValueError('loader path resolution failed') from None
             if mac and isinstance(error, UnicodeDecodeError):
                 raise ValueError('invalid UTF-8 in dyld trace') from None
             raise
@@ -523,6 +523,8 @@ def fixtures():
 
 
 def check_dyld(root, engine):
+    from unittest.mock import MagicMock, patch
+
     libs = [Path('lib/libtesseract.5.5.dylib'), Path('lib/libleptonica.6.dylib')]
     extra = Path('lib/libpng16.16.dylib')
     pins = {path: path.name for path in [*libs, extra]}
@@ -572,17 +574,25 @@ def check_dyld(root, engine):
             fallback + '; incomplete trace: missing-runtime' + unavailable)
 
     valid = ''.join(f'{prefix}{entry}\n' for entry in entries).encode()
-    require(check_libraries(root, pins, valid + b'engine progress\rcomplete\n', True) == baseline,
+    require(check_libraries(root, pins, valid + 'engine progress\rterminé\u2028\n'.encode(), True) == baseline,
             'ordinary engine stderr changed dyld evidence')
     delayed = b'dyld[7]: move loaded to delayed: Secret'
     image = b'dyld[7]: /usr/lib/libpng16.16.dylib'
-    for bad in (delayed, image, image + b'\r\n', image + b'\tSecret\n', image + b'\x7fSecret\n',
+    for bad in (*(image + (char + '\n').encode() for char in '\u2028\u2029\u0085é'),
+                delayed, image, image + b'\r\n', image + b'\tSecret\n', image + b'\x7fSecret\n',
                 image + b'\x00dyld[7]: /Private/Secret\n', image + b'dyld[7]: /Private/Secret\n',
                 b'warningdyld[7]: /tmp/Secret.dylib\n', b'progress\rdyld[7]: /tmp/Secret.dylib\n'):
         rejects(lambda: check_libraries(root, pins, valid + bad, True), 'malformed dyld trace')
         rejects(lambda: check_libraries(root, pins, valid + f'{prefix}{overlap}\n'.encode() + bad, True),
                 fallback + '; incomplete trace: malformed-record' + unavailable)
     rejects(lambda: check_libraries(root, pins, valid + delayed + b'\n\xff', True), 'invalid UTF-8 in dyld trace')
+
+    for error in (OSError, RuntimeError):
+        with patch.object(Path, 'resolve', side_effect=error('/private/image')):
+            rejects(lambda: parse(entries), 'loader path resolution failed')
+            rejects(lambda: check_libraries(root, pins, b'calling init: /private/image', False),
+                    'loader path resolution failed')
+            rejects(lambda: parse([overlap, *entries]), fallback + '; incomplete trace: path-resolution' + unavailable)
 
     other = Path('lib/libpng16.dylib')
     rejects(lambda: parse([overlap, *entries, root / other], {**pins, other: pins[extra]}),
@@ -676,7 +686,6 @@ def check_dyld(root, engine):
                 *(sample.replace(b'cmdsize 48', f'cmdsize {size}'.encode()) for size in (0, 40, 49))):
         check_main(bad, False)
 
-    from unittest.mock import MagicMock, patch
     for stdout, stderr, status in ((sample, b'', 0), (sample, b'private', 0), (sample, b'', 1),
                                    (sample + b' ' * MIB, b'', 0)):
         child = MagicMock()
