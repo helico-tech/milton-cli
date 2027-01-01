@@ -149,5 +149,5 @@ After interruption, compare each recorded step with observed state. Report unfin
 ## Integration constraints
 
 - Keep discovery read-only. Do not invoke a filing tool if even its preparation step can move duplicates or modify files. Evaluate future filing integrations against the requirement that the original folder tree and Markdown remain usable without Milton or an export step.
-- Keep mail access read-only. Distinguish provider accounts, aliases and administrative ownership. The [Himalaya](https://github.com/pimalaya/himalaya) integration is tested with synthetic mail only, using a stand-in and the real tool against a [local Maildir and IMAP server](../scripts/mail/README.md).
+- Keep mail access read-only. Distinguish provider accounts, aliases and administrative ownership. The [Himalaya](https://github.com/pimalaya/himalaya) integration is tested with synthetic mail only: a stand-in on Maildir-shaped data, and the real tool in a [hosted probe](../scripts/mail/README.md) on Maildir and, on Ubuntu, a local IMAP server.
 - [Rules and agents propose](adr/0003-proposals-not-plugins.md); Rust validates evidence, computes paths and retention dates, and applies only authorised operations. See [security](security.md) and the [roadmap](roadmap.md) for gates.
