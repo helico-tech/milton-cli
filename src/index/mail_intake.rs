@@ -151,37 +151,6 @@ fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Record> {
     })
 }
 
-fn stage_name(record: &Record) -> String {
-    format!(".milton-mail-{}-{}", record.message.sha256, record.token)
-}
-
-// A filesystem alias can point at the pending stage without using its reserved spelling.
-pub(super) fn check_evidence_path(
-    db: &Connection,
-    v: &storage::Verified,
-    path: &str,
-) -> Result<()> {
-    use rustix::{
-        fs::{AtFlags, statat},
-        io::Errno,
-    };
-    if let Some((top, _)) = path.split_once('/')
-        && let Some(record) = pending(db)?
-    {
-        let staged = match statat(&v.archive, stage_name(&record), AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
-            Err(Errno::NOENT) => return Ok(()),
-            Err(_) => return Err(MailInProgress),
-        };
-        let selected =
-            statat(&v.archive, top, AtFlags::SYMLINK_NOFOLLOW).map_err(|_| MailInProgress)?;
-        if (staged.st_dev, staged.st_ino) == (selected.st_dev, selected.st_ino) {
-            return Err(MailInProgress);
-        }
-    }
-    Ok(())
-}
-
 fn pending(db: &Connection) -> Result<Option<Record>> {
     Ok(db
         .query_one(

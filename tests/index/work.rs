@@ -1,6 +1,7 @@
 use super::*;
 use milton::{
-    DueDate, WorkChange, WorkEdit, WorkKind, WorkState, add_work, change_work, list_work, show_work,
+    DueDate, WorkChange, WorkDraft, WorkEdit, WorkEvent, WorkKind, WorkState, add_work,
+    change_work, list_work, show_work,
 };
 use serde_json::{Value, json};
 
@@ -157,16 +158,18 @@ fn case_is_a_versioned_name_with_exact_normalized_filtering() {
     );
     let list = |case| run(&f, "list", &["--case", case], false);
     assert!(list("Café").contains("(case: \"Café\")"));
-    assert_eq!(list("café"), "No work items.\n");
+    assert!(list("  Cafe\u{301}  ").contains("(case: \"Café\")"));
+    let empty = "No open work items in this case. Use --all to include done and dropped items.\n";
+    assert_eq!(list("café"), empty);
     assert_eq!(
         run(&f, "edit", &["1", "--case", "Café"], false),
         "Work #1 unchanged.\n"
     );
     run(&f, "edit", &["1", "--case", "Statements"], false);
-    assert_eq!(list("Café"), "No work items.\n");
+    assert_eq!(list("Café"), empty);
     assert!(list("Statements").contains("Review"));
     run(&f, "edit", &["1", "--clear-case"], false);
-    assert_eq!(list("Statements"), "No work items.\n");
+    assert_eq!(list("Statements"), empty);
     assert!(!run(&f, "list", &[], false).contains("case:"));
     let history = run(&f, "show", &["1"], false);
     assert!(
@@ -177,6 +180,10 @@ fn case_is_a_versioned_name_with_exact_normalized_filtering() {
         "{history}"
     );
     assert_eq!(history.lines().count(), 3);
+    run(&f, "edit", &["1", "--case", "Statements"], false);
+    run(&f, "done", &["1"], false);
+    assert_eq!(list("Statements"), empty);
+    assert!(run(&f, "list", &["--case", "Statements", "--all"], false).contains("done task"));
 }
 
 fn json_work(f: &Fixture, action: &str, args: &[&str]) -> Value {
@@ -197,7 +204,7 @@ fn evidence_follows_recorded_bytes_not_the_live_path() {
     let before = snapshot(&archive);
     let change = |action, path| json_work(&f, action, &["1", "--file", path])["changed"].clone();
     let show = || json_work(&f, "show", &["1"]);
-    assert_eq!(change("link", file.to_str().unwrap()), true);
+    assert_eq!(change("link", "statement.txt"), true);
     assert_eq!(change("link", "statement.txt"), false);
     assert_eq!(change("link", "copy.txt"), false);
     assert_eq!(snapshot(&archive), before);
@@ -248,6 +255,8 @@ fn evidence_follows_recorded_bytes_not_the_live_path() {
             "version", "linked", "unlinked", "version", "linked", "unlinked"
         ]
     );
+    assert_eq!(shown["history"][2]["path"], "statement.txt");
+    assert_eq!(shown["history"][5]["path"], "copy.txt");
     before.remove(std::ffi::OsStr::new("copy.txt"));
     let after = snapshot(&archive);
     assert_eq!(fixture::Snapshot::Directory(before), after);
@@ -280,10 +289,13 @@ fn a_later_note_is_kept_and_text_prints_as_typed() {
             &f.workspace,
             &f.binding,
             &f.state,
-            WorkKind::Task,
-            " \u{200b}\u{feff} ",
-            None,
-            None
+            WorkDraft {
+                kind: WorkKind::Task,
+                title: " \u{200b}\u{feff} ",
+                party: None,
+                due: None,
+                case: None
+            }
         ),
         Err(milton::IndexError::InvalidWorkText)
     ));
@@ -300,10 +312,13 @@ fn list_order_history_and_refresh_survival_through_library() {
             w,
             b,
             s,
-            WorkKind::Task,
-            title,
-            Some("Example"),
-            due.map(|d| d.parse().unwrap()),
+            WorkDraft {
+                kind: WorkKind::Task,
+                title,
+                party: Some("Example"),
+                due: due.map(|d| d.parse().unwrap()),
+                case: None,
+            },
         )
         .unwrap()
     };
@@ -344,7 +359,7 @@ fn list_order_history_and_refresh_survival_through_library() {
         }),
     );
     let order = |all| {
-        list_work(w, b, s, all)
+        list_work(w, b, s, all, None)
             .unwrap()
             .into_iter()
             .map(|item| item.number)
@@ -375,7 +390,15 @@ fn list_order_history_and_refresh_survival_through_library() {
     for action in ["rebuild", "refresh", "rebuild"] {
         f.success(action, &[]);
         assert_eq!(
-            show_work(w, b, s, 2).unwrap(),
+            show_work(w, b, s, 2)
+                .unwrap()
+                .history
+                .into_iter()
+                .map(|event| match event {
+                    WorkEvent::Version(item) => item,
+                    _ => panic!("unexpected evidence event"),
+                })
+                .collect::<Vec<_>>(),
             [
                 items[1].item.clone(),
                 clear.item.clone(),
@@ -396,7 +419,7 @@ fn invalid_work_input_does_not_change_archive_or_state() {
     f.valid("init");
     let before = f.snapshot();
     assert_eq!(
-        list_work(w, b, s, false).unwrap_err().code(),
+        list_work(w, b, s, false, None).unwrap_err().code(),
         "index_not_refreshed"
     );
     assert_eq!(f.snapshot(), before);
@@ -481,12 +504,23 @@ fn invalid_work_input_does_not_change_archive_or_state() {
         &"x".repeat(1025),
     ] {
         assert_eq!(
-            add_work(w, b, s, WorkKind::Task, text, None, None)
-                .unwrap_err()
-                .code(),
+            add_work(
+                w,
+                b,
+                s,
+                WorkDraft {
+                    kind: WorkKind::Task,
+                    title: text,
+                    party: None,
+                    due: None,
+                    case: None
+                }
+            )
+            .unwrap_err()
+            .code(),
             "invalid_work_text"
         );
     }
-    assert_eq!(show_work(w, b, s, 1).unwrap().len(), 1);
+    assert_eq!(show_work(w, b, s, 1).unwrap().history.len(), 1);
     assert_eq!(f.snapshot(), before);
 }

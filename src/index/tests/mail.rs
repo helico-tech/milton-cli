@@ -114,7 +114,7 @@ fn kill(f: &Fixture, stage: &str) {
 
 #[test]
 fn work_does_not_block_or_disturb_unfinished_mail() {
-    use crate::{WorkChange, WorkKind, WorkState, add_work, change_work, list_work, show_work};
+    use crate::{WorkChange, WorkState, change_work, list_work};
     let f = store();
     let (w, b, s) = paths(&f);
     kill(&f, "mail_stage_created");
@@ -125,11 +125,9 @@ fn work_does_not_block_or_disturb_unfinished_mail() {
     );
     let before = mail();
     let sources = fixture::snapshot(&archive(&f));
-    let item = add_work(w, b, s, WorkKind::Task, "Read later", None, None)
-        .unwrap()
-        .item;
+    let item = work_tests::add_task(w, b, s, "Read later").unwrap().item;
     assert_eq!(
-        list_work(w, b, s, false).unwrap(),
+        list_work(w, b, s, false, None).unwrap(),
         std::slice::from_ref(&item)
     );
     let done = change_work(
@@ -145,10 +143,11 @@ fn work_does_not_block_or_disturb_unfinished_mail() {
     .unwrap()
     .item;
     assert_eq!(
-        show_work(w, b, s, item.number).unwrap(),
+        work_tests::versions(w, b, s, item.number),
         [item, done.clone()]
     );
-    let staged = stage(&f).join("message.eml");
+    let stage = stage(&f);
+    let staged = Path::new(stage.file_name().unwrap()).join("message.eml");
     assert_eq!(
         crate::change_work_evidence(
             w,
@@ -164,12 +163,12 @@ fn work_does_not_block_or_disturb_unfinished_mail() {
     assert_eq!(mail(), before);
     assert_eq!(fixture::snapshot(&archive(&f)), sources);
     assert_eq!(import(&f).unwrap().status, MailImportStatus::Imported);
-    assert_eq!(list_work(w, b, s, true).unwrap(), [done]);
+    assert_eq!(list_work(w, b, s, true, None).unwrap(), [done]);
 }
 
 #[test]
 fn work_evidence_uses_only_completed_mail_imports() {
-    use crate::{WorkEvidenceChange::*, WorkKind, add_work, change_work_evidence, inspect_work};
+    use crate::{WorkEvidenceChange::*, change_work_evidence, show_work};
     let f = store();
     let (w, b, s) = paths(&f);
     fs::write(
@@ -177,7 +176,7 @@ fn work_evidence_uses_only_completed_mail_imports() {
         b"synthetic attachment bytes",
     )
     .unwrap();
-    add_work(w, b, s, WorkKind::Task, "Read later", None, None).unwrap();
+    work_tests::add_task(w, b, s, "Read later").unwrap();
     let file = Path::new("sample.bin");
     change_work_evidence(w, b, s, 1, Link(file)).unwrap();
     kill(&f, "mail_renamed");
@@ -186,7 +185,7 @@ fn work_evidence_uses_only_completed_mail_imports() {
         list_mail(w, b, s).unwrap().messages[0].state,
         MailState::Published
     );
-    let read = || inspect_work(w, b, s, 1).unwrap();
+    let read = || show_work(w, b, s, 1).unwrap();
     let shown = read();
     assert!(shown.evidence[0].messages.is_empty());
     assert!(

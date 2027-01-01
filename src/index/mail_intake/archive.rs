@@ -36,7 +36,7 @@ impl<'a> Locations<'a> {
         }
         Ok(Self {
             archive: &v.archive,
-            stage: super::stage_name(record),
+            stage: format!(".milton-mail-{}-{}", record.message.sha256, record.token),
             year,
             folder,
         })

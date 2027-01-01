@@ -279,32 +279,8 @@ fn insert(db: &Connection, mut item: WorkVersion) -> Result<WorkUpdate> {
     })
 }
 
-/// Record a new open item and assign its permanent number.
-pub fn add_work(
-    workspace: &Path,
-    binding: &Path,
-    state: &Path,
-    kind: WorkKind,
-    title: &str,
-    party: Option<&str>,
-    due: Option<DueDate>,
-) -> Result<WorkUpdate> {
-    record_work(
-        workspace,
-        binding,
-        state,
-        WorkDraft {
-            kind,
-            title,
-            party,
-            due,
-            case: None,
-        },
-    )
-}
-
 /// Record a new open item, optionally grouped in a named case.
-pub fn record_work(
+pub fn add_work(
     workspace: &Path,
     binding: &Path,
     state: &Path,
@@ -344,18 +320,8 @@ pub fn record_work(
     })
 }
 
-/// List current versions, with dated items first and number breaking date ties.
-pub fn list_work(
-    workspace: &Path,
-    binding: &Path,
-    state: &Path,
-    all: bool,
-) -> Result<Vec<WorkVersion>> {
-    list_work_in_case(workspace, binding, state, all, None)
-}
-
 /// List current versions, optionally restricted to an exact normalized case name.
-pub fn list_work_in_case(
+pub fn list_work(
     workspace: &Path,
     binding: &Path,
     state: &Path,
@@ -375,20 +341,6 @@ pub fn list_work_in_case(
         Ok(stmt
             .query_map((all, case.as_deref()), row)?
             .collect::<rusqlite::Result<_>>()?)
-    })
-}
-
-/// Read every version of one item in recording order, current version last.
-pub fn show_work(
-    workspace: &Path,
-    binding: &Path,
-    state: &Path,
-    number: u32,
-) -> Result<Vec<WorkVersion>> {
-    check_number(number)?;
-    with_store(workspace, binding, state, false, |db, version, _| {
-        ready(version)?;
-        history(db, number)
     })
 }
 

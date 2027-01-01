@@ -641,7 +641,7 @@ Options:
       --state <PRIVATE_EXTERNAL_DIRECTORY>
 
       --file <FILE>
-          Archive-relative file path, or absolute path inside the archive
+          File path from the archive root, without the archive folder name
       --json
           Print machine-readable results to stdout
   -h, --help
@@ -665,7 +665,7 @@ Options:
       --state <PRIVATE_EXTERNAL_DIRECTORY>
 
       --file <FILE>
-          Archive-relative file path, or absolute path inside the archive
+          File path from the archive root, without the archive folder name
       --sha256 <SHA256>
           Recorded SHA-256 from work show (use for changed or missing files)
       --json

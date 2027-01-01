@@ -192,7 +192,7 @@ impl std::fmt::Display for IndexError {
             Self::InvalidWorkText => f.write_str("Use nonempty, single-line work text (up to 1024 UTF-8 bytes after trimming and NFC), without control or bidirectional control characters."),
             Self::InvalidWorkDate => f.write_str("Supply an existing date as YYYY-MM-DD (years 0001–9999)."),
             Self::InvalidWorkNumber => f.write_str("Supply a positive work number from `milton work list --all`."),
-            Self::InvalidWorkFile => f.write_str("Choose a readable, single-link file in the archive, outside Milton's staging folders. Do not select the archive marker or traverse links. To unlink a changed or missing file, use --sha256 from `milton work show`."),
+            Self::InvalidWorkFile => f.write_str("Start the path at the archive root, without the archive folder name printed by index search. Choose a readable, single-link file, not the archive marker or a staging file, and do not traverse links. To unlink a changed or missing file, use --sha256 from `milton work show`."),
             Self::InvalidWorkDigest => f.write_str("Supply a lowercase SHA-256 from `milton work show` (64 hexadecimal digits)."),
             Self::WorkPartyRequired => f.write_str("An expectation or obligation needs a party. Supply or keep --party."),
             Self::WorkNotFound => f.write_str("No work item has that number. See `milton work list --all`."),

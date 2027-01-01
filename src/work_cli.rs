@@ -1,8 +1,8 @@
 use super::{Cli, IndexPaths, fail, json_error, print_evidence, terminal_json, write_report};
 use clap::Subcommand;
 use milton::{
-    DueDate, IndexError, WorkChange, WorkDraft, WorkEdit, WorkEvent, WorkEvidenceChange, WorkState,
-    WorkUpdate, WorkVersion,
+    DueDate, IndexError, WorkChange, WorkDraft, WorkEdit, WorkEvent, WorkEvidenceChange,
+    WorkEvidenceStatus, WorkState, WorkUpdate, WorkVersion,
 };
 use std::{
     io::{self, Write},
@@ -46,7 +46,7 @@ pub(super) enum Work {
     Link {
         #[command(flatten)]
         target: Number,
-        /// Archive-relative file path, or absolute path inside the archive.
+        /// File path from the archive root, without the archive folder name.
         #[arg(long)]
         file: PathBuf,
     },
@@ -54,7 +54,7 @@ pub(super) enum Work {
     Unlink {
         #[command(flatten)]
         target: Number,
-        /// Archive-relative file path, or absolute path inside the archive.
+        /// File path from the archive root, without the archive folder name.
         #[arg(long, required_unless_present = "sha256")]
         file: Option<PathBuf>,
         /// Recorded SHA-256 from work show (use for changed or missing files).
@@ -134,20 +134,15 @@ pub(super) fn run(cli: &Cli, command: &Work) -> anyhow::Result<()> {
         } => {
             return listing(
                 cli,
-                milton::list_work_in_case(
-                    &p.workspace,
-                    &p.binding,
-                    &p.state,
-                    *all,
-                    case.as_deref(),
-                ),
+                milton::list_work(&p.workspace, &p.binding, &p.state, *all, case.as_deref()),
+                !*all && case.is_some(),
             );
         }
         Work::Show(target) => {
             let p = &target.paths;
             let shown = target
                 .parse()
-                .and_then(|n| milton::inspect_work(&p.workspace, &p.binding, &p.state, n));
+                .and_then(|n| milton::show_work(&p.workspace, &p.binding, &p.state, n));
             return report(cli, shown, |out, shown| {
                 for event in shown.history {
                     let linked = matches!(event, WorkEvent::Linked(_));
@@ -192,12 +187,7 @@ pub(super) fn run(cli: &Cli, command: &Work) -> anyhow::Result<()> {
             });
         }
         Work::Link { target, file } => {
-            return evidence_change(
-                cli,
-                target,
-                WorkEvidenceChange::Link(file),
-                "Linked evidence",
-            );
+            return evidence_change(cli, target, WorkEvidenceChange::Link(file));
         }
         Work::Unlink {
             target,
@@ -209,7 +199,7 @@ pub(super) fn run(cli: &Cli, command: &Work) -> anyhow::Result<()> {
                 (_, Some(digest)) => WorkEvidenceChange::UnlinkSha256(digest),
                 _ => unreachable!("clap requires --file or --sha256"),
             };
-            return evidence_change(cli, target, change, "Unlinked evidence");
+            return evidence_change(cli, target, change);
         }
         Work::Add {
             paths: p,
@@ -219,7 +209,7 @@ pub(super) fn run(cli: &Cli, command: &Work) -> anyhow::Result<()> {
             case,
             due,
         } => kind.parse().and_then(|kind| {
-            milton::record_work(
+            milton::add_work(
                 &p.workspace,
                 &p.binding,
                 &p.state,
@@ -305,24 +295,57 @@ fn evidence_change(
     cli: &Cli,
     target: &Number,
     change: WorkEvidenceChange<'_>,
-    label: &str,
 ) -> anyhow::Result<()> {
     let p = &target.paths;
     let update = target
         .parse()
         .and_then(|n| milton::change_work_evidence(&p.workspace, &p.binding, &p.state, n, change));
     report(cli, update, |out, update| {
-        if update.changed {
-            writeln!(out, "{label} for work #{}.", update.number)
-        } else {
-            writeln!(out, "Evidence for work #{} unchanged.", update.number)
+        use WorkEvidenceStatus::*;
+        let number = update.number;
+        let sha256 = update.sha256;
+        let path = update.path.as_deref().map(path_text);
+        let recorded = path.as_deref().unwrap_or_default();
+        match update.status {
+            Linked => writeln!(
+                out,
+                "Linked evidence for work #{number}: {recorded} (SHA-256 {sha256})."
+            ),
+            Unlinked => writeln!(
+                out,
+                "Unlinked evidence for work #{number}: {recorded} (SHA-256 {sha256})."
+            ),
+            AlreadyLinked => writeln!(
+                out,
+                "Bytes already linked to work #{number} as {recorded} (SHA-256 {sha256})."
+            ),
+            NotLinked => {
+                write!(out, "Bytes")?;
+                if let Some(path) = path {
+                    write!(out, " from {path}")?;
+                }
+                writeln!(
+                    out,
+                    " (SHA-256 {sha256}) are not linked to work #{number}. Use --sha256 from `milton work show` to unlink recorded bytes."
+                )
+            }
         }
     })
 }
 
-fn listing(cli: &Cli, result: Result<Vec<WorkVersion>, IndexError>) -> anyhow::Result<()> {
+fn listing(
+    cli: &Cli,
+    result: Result<Vec<WorkVersion>, IndexError>,
+    filtered_open: bool,
+) -> anyhow::Result<()> {
     report(cli, result, |out, items| {
         if items.is_empty() {
+            if filtered_open {
+                return writeln!(
+                    out,
+                    "No open work items in this case. Use --all to include done and dropped items."
+                );
+            }
             return writeln!(out, "No work items.");
         }
         for item in items {

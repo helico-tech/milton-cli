@@ -425,8 +425,7 @@ fn unfinished_filing_blocks_other_writers_and_can_switch_to_undo() {
     );
     assert_eq!(f.snapshot(), before);
     let sources = fixture::snapshot(&w.join("archive"));
-    let item =
-        crate::add_work(w, b, s, crate::WorkKind::Task, "Review filing", None, None).unwrap();
+    let item = work_tests::add_task(w, b, s, "Review filing").unwrap();
     assert!(
         crate::change_work_evidence(
             w,
@@ -438,7 +437,7 @@ fn unfinished_filing_blocks_other_writers_and_can_switch_to_undo() {
         .unwrap()
         .changed
     );
-    assert_eq!(crate::list_work(w, b, s, false).unwrap(), [item.item]);
+    assert_eq!(crate::list_work(w, b, s, false, None).unwrap(), [item.item]);
     assert_eq!(fixture::snapshot(&w.join("archive")), sources);
     let before = f.snapshot();
 

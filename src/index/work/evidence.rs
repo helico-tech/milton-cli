@@ -68,13 +68,26 @@ pub enum WorkEvidenceChange<'a> {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkEvidenceStatus {
+    Linked,
+    Unlinked,
+    AlreadyLinked,
+    NotLinked,
+}
+
+#[derive(Debug, Serialize)]
 pub struct WorkEvidenceUpdate {
     pub number: u32,
     pub changed: bool,
+    pub status: WorkEvidenceStatus,
+    /// Path as linked, or the selected file if its bytes were not linked.
+    pub path: Option<String>,
+    pub sha256: String,
 }
 
 /// Show version and evidence events in recording order and resolve current sources from completed imports.
-pub fn inspect_work(
+pub fn show_work(
     workspace: &Path,
     binding: &Path,
     state: &Path,
@@ -177,7 +190,7 @@ pub fn change_work_evidence(
         let linking = matches!(change, WorkEvidenceChange::Link(_));
         let (path, size, digest) = match change {
             WorkEvidenceChange::Link(path) | WorkEvidenceChange::UnlinkFile(path) => {
-                let (path, size, digest) = observe(&tx, workspace, verified, path)?;
+                let (path, size, digest) = observe(verified, path)?;
                 (Some(path), Some(size), digest)
             }
             WorkEvidenceChange::UnlinkSha256(sha256) => {
@@ -195,28 +208,24 @@ pub fn change_work_evidence(
                                  AND newer.size=e.size AND newer.sequence>e.sequence)",
             (number, &digest, size), |r| Ok((r.get(0)?, r.get(1)?)),
         ).optional()?;
-        let target = match (linking, existing, path.zip(size)) {
-            (true, None, path) => path,
-            (false, existing, _) => existing,
-            _ => None,
+        use WorkEvidenceStatus::*;
+        let (status, path, record_size) = match (linking, existing) {
+            (true, None) => (Linked, path, size),
+            (true, Some((path, _))) => (AlreadyLinked, Some(path), None),
+            (false, Some((path, size))) => (Unlinked, Some(path), Some(size)),
+            (false, None) => (NotLinked, path, None),
         };
-        let changed = target.is_some();
-        if let Some((path, size)) = target {
+        if let Some(size) = record_size {
             tx.execute("INSERT INTO work_evidence(number,version,linked,path,size,sha256) VALUES (?,?,?,?,?,?)",
-                       (number, version, linking, path, size, digest))?;
+                       (number, version, linking, path.as_deref(), size, &digest))?;
             recheck()?;
             commit_checkpoint(tx, "work_evidence_commit")?;
         }
-        Ok(WorkEvidenceUpdate { number, changed })
+        Ok(WorkEvidenceUpdate { number, changed: record_size.is_some(), status, path, sha256: digest })
     }).map(|(value, _)| value)
 }
 
-fn observe(
-    db: &rusqlite::Connection,
-    workspace: &Path,
-    verified: &storage::Verified,
-    path: &Path,
-) -> Result<(String, i64, String)> {
+fn observe(verified: &storage::Verified, path: &Path) -> Result<(String, i64, String)> {
     let bad = IndexError::InvalidWorkFile;
     if !path
         .file_name()
@@ -226,15 +235,6 @@ fn observe(
     {
         return Err(bad);
     }
-    let path = if path.is_absolute() {
-        let root = std::path::absolute(workspace)
-            .map_err(|_| IndexError::InvalidWorkFile)?
-            .join(&verified.root);
-        path.strip_prefix(root)
-            .map_err(|_| IndexError::InvalidWorkFile)?
-    } else {
-        path
-    };
     let path = path.to_str().ok_or(IndexError::InvalidWorkFile)?;
     let top = path
         .split('/')
@@ -259,7 +259,6 @@ fn observe(
     if held.st_nlink != 1 || (held.st_dev, held.st_ino) == (marker.st_dev, marker.st_ino) {
         return Err(bad);
     }
-    mail_intake::check_evidence_path(db, verified, path)?;
     let sha256 = baseline::hash_file(&file, &held).ok_or(IndexError::InvalidWorkFile)?;
     let (now, _) = observe_entry().ok_or(IndexError::InvalidWorkFile)?;
     if !baseline::unchanged(&held, &now) {
