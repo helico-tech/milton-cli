@@ -411,6 +411,7 @@ def check_dyld(root, engine):
     rejects(lambda: parse(rest))
     rejects(lambda: parse(entries, {**pins, engine: digest(b'other')}))
     rejects(lambda: parse(entries[:-1]), 'missing runtime trace')
+    rejects(lambda: parse([main, paths[1]]), 'missing runtime trace')
     for bad, reason in (
         ('/usr/lib/libtesseract.5.5.dylib', 'system fallback'),
         ('/System/Library/libleptonica.6.dylib', 'system fallback'),
@@ -444,6 +445,8 @@ def check_dyld(root, engine):
     rejects(lambda: status('move delayed to loaded: libleptonica.6.dylib', entries[:-1]), 'missing runtime trace')
 
     valid = ''.join(f'{prefix}{entry}\n' for entry in entries).encode()
+    no_uuid = valid.replace(f'{prefix}{paths[0]}\n'.encode(), f'dyld[231]: {paths[0]}\n'.encode())
+    require(check_libraries(root, pins, no_uuid, True) == baseline, 'dyld library UUID required')
     require(check_libraries(root, pins, valid + 'engine progress\rterminé\u2028\n'.encode(), True) == baseline,
             'ordinary engine stderr changed dyld evidence')
     delayed = b'dyld[7]: move loaded to delayed: Secret'
@@ -484,6 +487,16 @@ def check_dyld(root, engine):
             run.reset_mock()
             require(invoke(root, pins, root, args, b'')[1] == overlap_libraries, 'dyld overlap rejected')
             run.assert_called_once()
+
+    (first, _), (second, _) = fixtures()
+    results = [('tesseract 5.5.5\n leptonica-1.87.0', baseline),
+               (first, baseline), (second, overlap_libraries), (first, baseline), (second, baseline)]
+    env = {'GITHUB_SHA': 'synthetic', 'GITHUB_OUTPUT': str(root / 'receipt')}
+    with (patch.multiple(__name__, runtime=lambda *_: pins, admit=lambda *_: None, controls=lambda *_: None),
+          patch(__name__ + '.invoke', side_effect=results) as run,
+          patch.object(os, 'environ', env), patch.object(sys, 'platform', 'darwin'), redirect_stdout(io.StringIO())):
+        rejects(lambda: recognize(root, 'aarch64-apple-darwin', 'synthetic'), 'recognition or linkage mismatch')
+        require(run.call_count == 3, 'continued after recognition linkage mismatch')
 
 
 def check_sizes(root):
@@ -601,6 +614,8 @@ def check_preflight(root, expected, listing, paths):
 
 
 def check():
+    from unittest.mock import patch
+
     require(len(list(fixtures())) == 2, 'missing image')
     for _, _, _, triple, _ in TARGETS.values():
         pins = list(inputs(triple))
@@ -633,6 +648,8 @@ def check():
         prefix = '  1: calling init: '
         trace = '\n'.join(prefix + str(root / path) for path in expected).encode()
         require(check_libraries(root, expected, trace, False) == paths, 'trace parser')
+        with patch(__name__ + '.run_native', return_value=(b'', trace)), patch.object(sys, 'platform', 'linux'):
+            require(invoke(root, expected, root, ['--version'], b'')[1] == paths, 'Linux live trace rejected')
         for bad in (b'/usr/lib/libtesseract.so.5', b'/tmp/unknown'):
             rejects(lambda: check_libraries(root, expected, trace + b'\n' + prefix.encode() + bad, False))
         rejects(lambda: check_libraries(root, expected, b'', False))
