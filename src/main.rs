@@ -40,6 +40,9 @@ enum Command {
     /// Plan, approve, apply and undo filing in a synthetic archive.
     #[command(subcommand)]
     Filing(Filing),
+    /// Inspect local mail without writing or accessing a mailbox.
+    #[command(subcommand)]
+    Mail(Mail),
     /// Evaluate owner-written filing rules without changing anything.
     #[command(subcommand)]
     Rule(Rule),
@@ -190,6 +193,15 @@ enum Rule {
 }
 
 #[derive(Subcommand)]
+enum Mail {
+    /// Report headers, body types and attachments in one local EML file.
+    Inspect {
+        #[arg(value_name = "FILE.EML")]
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum Docs {
     /// List originals, paired sidecars and possible orphans in the configured archive.
     Inventory { workspace: PathBuf },
@@ -228,6 +240,7 @@ fn main() -> Result<()> {
                 | "doctor"
                 | "rule"
                 | "filing"
+                | "mail"
                 | milton::RULE_CHILD_COMMAND),
             ) = command.as_ref().and_then(|arg| arg.to_str())
         {
@@ -301,6 +314,64 @@ fn print_evidence(cli: &Cli, report: impl serde::Serialize) -> Result<()> {
     };
     let text = terminal_json(&text);
     write_report(cli, |out| writeln!(out, "{text}"));
+    Ok(())
+}
+
+fn print_mail(cli: &Cli, report: milton::MailInspection) -> Result<()> {
+    if cli.json {
+        return print_evidence(cli, report);
+    }
+    let headers = report.headers;
+    write_report(cli, |out| {
+        writeln!(
+            out,
+            "File: {} bytes (SHA-256 {})",
+            report.file.size, report.file.sha256
+        )?;
+        for (name, values) in [
+            ("From", headers.from),
+            ("To", headers.to),
+            ("Cc", headers.cc),
+            ("Subject", headers.subject),
+            ("Date", headers.date),
+            ("Message-ID", headers.message_id),
+        ] {
+            writeln!(out, "{name}: {values:?}")?;
+        }
+        let yes_no = |has_body| if has_body { "yes" } else { "no" };
+        writeln!(
+            out,
+            "Body: plain text {}; HTML {}",
+            yes_no(report.has_text_body),
+            yes_no(report.has_html_body)
+        )?;
+        writeln!(out, "Parts: {}", report.parts.len())?;
+        for part in report.parts {
+            let disposition = match part.disposition {
+                milton::MailDisposition::Inline => "inline",
+                milton::MailDisposition::Attachment => "attachment",
+            };
+            write!(out, "  {:?} {disposition}", part.position)?;
+            for (label, value) in [
+                ("name", part.name),
+                ("type", part.content_type),
+                ("Content-ID", part.content_id),
+            ] {
+                if let Some(value) = value {
+                    write!(out, "; {label} {value:?}")?;
+                }
+            }
+            match part.decoded {
+                Some(bytes) => writeln!(out, "; {} bytes (SHA-256 {})", bytes.size, bytes.sha256)?,
+                None => writeln!(out, "; no decoded byte evidence")?,
+            }
+        }
+        writeln!(out, "Problems: {}", report.problems.len())?;
+        for problem in report.problems {
+            writeln!(out, "  {:?} {:?}", problem.position, problem.kind)?;
+        }
+        Ok(())
+    });
     Ok(())
 }
 
@@ -630,6 +701,17 @@ fn run(cli: &Cli) -> Result<()> {
                 Ok(())
             });
             return Ok(());
+        }
+        Command::Mail(Mail::Inspect { file }) => {
+            let report = match milton::inspect_mail(file) {
+                Err(error) if cli.json => json_error(error.code(), error.to_string(), 1),
+                Err(error) => fail(
+                    format_args!("Mail inspection failed ({}): {error}", error.code()),
+                    1,
+                ),
+                Ok(report) => report,
+            };
+            return print_mail(cli, report);
         }
         Command::Rule(Rule::Preview { input, rule }) => {
             let report = std::env::current_exe()

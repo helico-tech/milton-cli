@@ -22,6 +22,8 @@ pub use index::{
     index_status, init_index, rebuild_index, recover_index, refresh_index, search_index,
     search_index_with_extractions,
 };
+mod mail;
+pub use mail::*;
 mod preview;
 pub use preview::{CategoryProposal, Preview, PreviewError, preview_category};
 mod rules;

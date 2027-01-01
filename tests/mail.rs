@@ -1,0 +1,372 @@
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use milton::{MailError, inspect_mail};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tempfile::tempdir;
+
+fn evidence(bytes: &[u8]) -> Value {
+    use std::fmt::Write as _;
+    let sha256 = Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            write!(hex, "{byte:02x}").unwrap();
+            hex
+        });
+    json!({"size": bytes.len(), "sha256": sha256})
+}
+
+fn cli(path: &Path, json: bool) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_milton"));
+    command
+        .current_dir(path.parent().unwrap())
+        .args(["mail", "inspect"]);
+    if json {
+        command.arg("--json");
+    }
+    command.arg(path.file_name().unwrap()).output().unwrap()
+}
+
+fn report(path: &Path, raw: &[u8]) -> Value {
+    fs::write(path, raw).unwrap();
+    let library = inspect_mail(path).unwrap();
+    let output = cli(path, true);
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert!(output.stderr.is_empty());
+    let cli: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(cli, serde_json::to_value(library).unwrap());
+    assert_eq!(cli["file"], evidence(raw));
+    cli
+}
+
+fn multipart(subtype: &str, boundary: &str, parts: &[&str]) -> String {
+    let mut raw = format!("Content-Type: multipart/{subtype}; boundary={boundary}\n\n");
+    for part in parts {
+        raw.push_str(&format!("--{boundary}\n{part}\n"));
+    }
+    raw.push_str(&format!("--{boundary}--\n"));
+    raw
+}
+
+#[test]
+fn plain_mail_preserves_repeated_and_missing_headers_and_does_not_write() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let lf = concat!(
+        "From: =?ISO-8859-1?Q?Andr=E9?= <sender@example.test>\n",
+        "To: recipient@example.test\nCc:\nCc: copy@example.test\n",
+        "Subject: =?UTF-8?B?44GT44KT44Gr44Gh44Gv?=\n",
+        "Subject: another\nDate: Fri, 1 Jan 2027 00:00:00 -0000\nMessage-ID: <sample@example.test>\n\n",
+        "Private body text.\n"
+    );
+    for raw in [lf.to_owned(), lf.replace('\n', "\r\n")] {
+        let result = report(&path, raw.as_bytes());
+        assert_eq!(
+            result["headers"],
+            json!({
+                "from": ["André <sender@example.test>"], "to": ["recipient@example.test"],
+                "cc": ["", "copy@example.test"], "subject": ["こんにちは", "another"],
+                "date": ["Fri, 1 Jan 2027 00:00:00 -0000"], "message_id": ["<sample@example.test>"]
+            })
+        );
+        assert_eq!(result["has_text_body"], true);
+        assert_eq!(result["has_html_body"], false);
+        assert_eq!(result["parts"], json!([]));
+        assert_eq!(result["problems"], json!([]));
+        let output = cli(&path, false);
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("Subject: [\"こんにちは\", \"another\"]"));
+        assert!(text.contains("Body: plain text yes; HTML no"));
+        assert!(!text.contains("Private body text"));
+        assert_eq!(fs::read(&path).unwrap(), raw.as_bytes());
+        assert_eq!(
+            fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>(),
+            std::slice::from_ref(&path)
+        );
+    }
+}
+
+#[test]
+fn decoded_parts_are_in_wire_order_and_keep_binary_bytes() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let alternatives = multipart(
+        "alternative",
+        "alt",
+        &[
+            "Content-Type: text/plain\n\nPlain text",
+            "Content-Type: text/html\n\n<p>HTML text</p>",
+        ],
+    );
+    let related = multipart(
+        "related",
+        "related",
+        &[
+            &alternatives,
+            "Content-Type: image/png\nContent-Transfer-Encoding: base64\nContent-ID: <image@example.test>\n\nAP\n8K",
+        ],
+    );
+    let raw = multipart(
+        "mixed",
+        "mixed",
+        &[
+            &related,
+            concat!(
+                "Content-Type: text/plain; charset=iso-8859-1\n",
+                "Content-Disposition: attachment; filename*0*=utf-8''%C3%A9; filename*1*=t%C3%A9.txt\n",
+                "Content-Transfer-Encoding: quoted-printable\n\n=00=E9=0D=0A=FF"
+            ),
+            "Content-Type: application/octet-stream\nContent-Disposition: attachment\n\n",
+        ],
+    );
+    let result = report(&path, raw.replace('\n', "\r\n").as_bytes());
+    assert_eq!(result["headers"]["date"], json!([]));
+    assert_eq!(result["has_text_body"], true);
+    assert_eq!(result["has_html_body"], true);
+    assert_eq!(result["problems"], json!([]));
+    assert_eq!(
+        result["parts"],
+        json!([
+            {"position": [1,1,2], "name": null, "content_type": "image/png", "disposition": "inline", "content_id": "image@example.test", "decoded": evidence(&[0, 255, 10])},
+            {"position": [1,2], "name": "été.txt", "content_type": "text/plain", "disposition": "attachment", "content_id": null, "decoded": evidence(&[0, 233, 13, 10, 255])},
+            {"position": [1,3], "name": null, "content_type": "application/octet-stream", "disposition": "attachment", "content_id": null, "decoded": evidence(b"")}
+        ])
+    );
+}
+
+#[test]
+fn legacy_multibyte_names_and_subjects_are_decoded() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let raw = concat!(
+        "Subject: =?ISO-2022-JP?B?GyRCRnxLXDhsGyhC?=\n",
+        "Content-Disposition: attachment; filename*=Shift_JIS''%93%FA%96%7B%8C%EA.txt\n\n",
+        "bytes"
+    );
+    let result = report(&path, raw.as_bytes());
+    assert_eq!(result["headers"]["subject"], json!(["日本語"]));
+    assert_eq!(result["parts"][0]["name"], "日本語.txt");
+}
+
+#[test]
+fn forwarded_message_has_its_own_digest_and_descendants() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let original = multipart(
+        "mixed",
+        "inner",
+        &[
+            "Content-Type: text/html\n\n<p>Only HTML</p>",
+            "Content-Type: application/octet-stream\nContent-Disposition: attachment\nContent-Transfer-Encoding: base64\n\nAP8K",
+        ],
+    );
+    let standalone = report(&path, original.as_bytes());
+    assert_eq!(standalone["has_html_body"], true);
+    assert_eq!(standalone["has_text_body"], false);
+    for forwarded_part in [
+        format!("Content-Type: message/rfc822\n\n{original}"),
+        format!(
+            "Content-Type: message/rfc822\nContent-Transfer-Encoding: quoted-printable\n\n{}",
+            original.replace('=', "=3D")
+        ),
+    ] {
+        let forwarded = multipart("mixed", "outer", &["\nOnly plain", &forwarded_part]);
+        let result = report(&path, forwarded.as_bytes());
+        assert_eq!(result["has_text_body"], true);
+        assert_eq!(result["has_html_body"], false);
+        assert_eq!(result["problems"], json!([]));
+        let parts = result["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0]["content_type"], "message/rfc822");
+        assert_eq!(parts[0]["position"], json!([1, 2]));
+        assert_eq!(parts[0]["decoded"], evidence(original.as_bytes()));
+        assert_eq!(parts[1]["position"], json!([1, 2, 1, 2]));
+        assert_eq!(parts[1]["decoded"], standalone["parts"][0]["decoded"]);
+    }
+}
+
+#[test]
+fn odd_names_are_data_and_terminal_output_is_escaped() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let raw = concat!(
+        "Subject: =?UTF-8?Q?S=1B=E2=80=AE=E2=80=8B?=\n",
+        "Content-Disposition: attachment; filename=\"=?UTF-8?Q?../=1B=E2=80=AE=E2=80=8B.txt?=\"\n\n",
+        "bytes"
+    );
+    let result = report(&path, raw.as_bytes());
+    let name = "../\u{1b}\u{202e}\u{200b}.txt";
+    assert_eq!(result["parts"][0]["name"], name);
+    assert_eq!(result["parts"][0]["content_type"], Value::Null);
+    assert_eq!(result["parts"][0]["decoded"], evidence(b"bytes"));
+    for json in [true, false] {
+        let output = cli(&path, json);
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        for (c, escaped) in [
+            ('\u{1b}', "001b"),
+            ('\u{202e}', "202e"),
+            ('\u{200b}', "200b"),
+        ] {
+            assert!(!text.contains(c));
+            let escape = if json {
+                format!("\\u{escaped}")
+            } else {
+                format!("\\u{{{}}}", escaped.trim_start_matches('0'))
+            };
+            assert!(text.contains(&escape));
+        }
+        assert!(text.contains("../"));
+    }
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn damaged_transfer_encoding_is_not_a_decoded_digest() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    for (encoding, bytes) in [
+        ("base64", "AP!8K"),
+        ("base64", "YQ"),
+        ("base64", "YQ==Yg=="),
+        ("base64", "YR=="),
+        ("quoted-printable", "bad=GG"),
+        ("quoted-printable", "end="),
+        ("quoted-printable", "end=\r\n"),
+    ] {
+        let raw = format!(
+            "Content-Disposition: attachment\nContent-Transfer-Encoding: {encoding}\n\n{bytes}"
+        );
+        let result = report(&path, raw.as_bytes());
+        assert_eq!(
+            result["problems"],
+            json!([{"position": [1], "kind": "malformed_transfer_encoding"}]),
+            "{encoding}: {bytes:?}"
+        );
+        assert_eq!(result["parts"][0]["decoded"], Value::Null);
+    }
+    let raw = b"Subject: damaged body\nContent-Transfer-Encoding: base64\n\na?";
+    let result = report(&path, raw);
+    assert_eq!(result["parts"], json!([]));
+    assert_eq!(result["problems"][0]["kind"], "malformed_transfer_encoding");
+}
+
+#[test]
+fn truncated_multipart_marks_both_container_and_last_part() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let raw = multipart(
+        "mixed",
+        "cut",
+        &["Content-Disposition: attachment\n\nlast bytes"],
+    );
+    let cut = raw.strip_suffix("--cut--\n").unwrap();
+    let result = report(&path, cut.as_bytes());
+    assert_eq!(
+        result["problems"],
+        json!([
+            {"position": [1], "kind": "unterminated_multipart"},
+            {"position": [1,1], "kind": "missing_delimiter"}
+        ])
+    );
+    assert_eq!(result["parts"][0]["decoded"], evidence(b"last bytes\n"));
+    let before_open = cut.split("--cut\n").next().unwrap();
+    let result = report(&path, before_open.as_bytes());
+    assert_eq!(result["problems"][0]["kind"], "unterminated_multipart");
+}
+
+fn refused(path: &Path, error: MailError, code: &str) {
+    assert_eq!(inspect_mail(path).unwrap_err(), error);
+    let result = cli(path, true);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    let json: Value = serde_json::from_slice(&result.stderr).unwrap();
+    assert_eq!(json["error"]["code"], code);
+    assert_eq!(json["error"]["message"], error.to_string());
+    assert!(
+        !String::from_utf8(result.stderr)
+            .unwrap()
+            .contains("private")
+    );
+}
+
+#[test]
+fn limits_refuse_instead_of_returning_partial_evidence() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("private.eml");
+    let file = fs::File::create(&path).unwrap();
+    file.set_len(50 * 1024 * 1024 + 1).unwrap();
+    refused(&path, MailError::SizeLimit, "mail_size_limit");
+    drop(file);
+    let parts = multipart("mixed", "many", &vec!["\nx"; 1024]);
+    fs::write(&path, parts).unwrap();
+    refused(&path, MailError::PartLimit, "mail_part_limit");
+    report(
+        &path,
+        multipart("mixed", "fits", &vec!["\nx"; 1023]).as_bytes(),
+    );
+    let mut nested = "\nx".to_owned();
+    for level in 0..16 {
+        nested = multipart("mixed", &format!("b{level}"), &[&nested]);
+    }
+    fs::write(&path, nested).unwrap();
+    refused(&path, MailError::DepthLimit, "mail_depth_limit");
+    let mut encoded = "Subject: innermost\n\nbody".to_owned();
+    for _ in 0..5 {
+        encoded = format!(
+            "Content-Type: message/rfc822\nContent-Transfer-Encoding: base64\n\n{}",
+            encodify::base64::STANDARD.encode(encoded)
+        );
+    }
+    fs::write(&path, encoded).unwrap();
+    refused(&path, MailError::DepthLimit, "mail_depth_limit");
+    fs::write(&path, format!("Subject: {}\n\n", "x".repeat(1024 * 1024))).unwrap();
+    refused(&path, MailError::HeaderLimit, "mail_header_limit");
+}
+
+#[test]
+fn refuses_non_messages_and_non_regular_inputs_privately() {
+    let folder = tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    let path = root.join("private.eml");
+    for raw in [
+        b"".as_slice(),
+        b"private text\n\nmore",
+        b"not a header\nSubject: private\n\n",
+    ] {
+        fs::write(&path, raw).unwrap();
+        refused(&path, MailError::NotMessage, "not_mail_message");
+    }
+    let link = root.join("private-link.eml");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    refused(&link, MailError::InvalidFile, "mail_invalid_file");
+    let dir = root.join("private-dir.eml");
+    fs::create_dir(&dir).unwrap();
+    refused(&dir, MailError::InvalidFile, "mail_invalid_file");
+}
+
+#[test]
+fn deterministic_cuts_and_mutations_never_panic() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let raw = multipart("mixed", "alter", &[
+        "\nbody",
+        "Content-Type: message/rfc822\n\nSubject: nested\n\nforward",
+        "Content-Disposition: attachment; filename=test\nContent-Transfer-Encoding: base64\n\nAP8K",
+    ]).into_bytes();
+    let mut mutated = raw.clone();
+    for (i, &byte) in raw.iter().enumerate() {
+        fs::write(&path, &raw[..i]).unwrap();
+        let _ = inspect_mail(&path);
+        mutated[i] = byte ^ 0xff;
+        fs::write(&path, &mutated).unwrap();
+        let _ = inspect_mail(&path);
+        mutated[i] = byte;
+    }
+}

@@ -20,6 +20,10 @@ Since schema 3, Milton publishes a random generation with each successful refres
 
 Schema 4 adds one pending synthetic sidecar append, independent of generations, assertions and search. The 0.4.0 library's `prepare_sidecar_append` holds the exclusive store guard and an immediate transaction through strict baseline observation, pair and revision checks, recording and the final binding recheck. The record retains exact prior bytes and literal suffix, not an instruction to run. `inspect_pending_append` reports expectations without opening the pair or exposing its text. Neither function is exposed by the CLI. No released operation stages, publishes or compensates a sidecar append or records its completion.
 
+### Local mail inspection
+
+`mail inspect` calls the library's `inspect_mail` on one explicit EML file, independent of workspaces and the index. It hashes the file as read and walks the bounded MIME tree from `mail-parser` in message order, including forwarded messages. It reports decoded header occurrences and hashes the transfer-decoded attachment and inline bytes before any charset conversion. Structural damage is reported at its position; an untrustworthy transfer decode gets no digest. Inspection keeps no state and does not import, store or fetch mail.
+
 ### Synthetic scan input
 
 The library’s `verify_scan` takes a current generation and occurrence from inspection and a trusted SHA-256 for that original, not a path. Refresh does not hash original bytes. Under shared store guards, verification checks the live original role by strict archive traversal, reads only the selected single-link file and rechecks its open descriptor, directory entry and storage binding. It accepts one canonical `P5\n<width> <height>\n255\n` image with positive decimal dimensions up to 8192, exactly one byte per pixel and at most 8 MiB including the header. The first raster byte is data even if it is whitespace or `#`.

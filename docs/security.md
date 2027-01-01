@@ -36,6 +36,10 @@ Document assertions record what a caller stated about one published generation. 
 
 [Synthetic extraction](architecture.md#extraction-history) stores sensitive derived text in plaintext even after refresh. Protect the search terms, queries, match provenance, journals and backups as well. Retiring a match does not erase the underlying data. Protect the caller's input digest, approved executable, model, their pins and parent directories independently. Keep the installation separate from the workspace and private state. A [configured qualification binary](architecture.md#fixed-native-profile) embeds trusted installation metadata; protect its build inputs and artifacts. Ordinary builds can inspect history but cannot launch extraction. The OCR child runs with the caller's privileges: require an offline direct child with no descendants or archive access. Neither its output nor the document supplies paths, configuration, commands or approval.
 
+## Local mail inspection
+
+Use only explicit, synthetic EML files. Inspection opens a single-link regular file without following symlinks at any component and refuses over 50 MiB, over 1024 MIME parts, or nesting past 16 containers (including the root message) or four transfer-encoded messages. It also refuses if the parser's header limits are reached. Keep the file still during the read; access times may change. It neither renders bodies nor interprets names or headers as paths or instructions, and it makes no writes or network calls. Both output modes escape terminal controls and invisible characters; reports still contain headers, names and digests, so keep them private. Error messages contain no paths or mail data. A parse and digest do not authenticate a message or attest that it is complete.
+
 ## Data and access
 
 Develop and test only with synthetic data, temporary workspaces and isolated test mailboxes. Never point development commands at a real archive or mailbox. Keep private documents, identities, credentials and rules out of Git. Diagnostics are local and opt-in; share only synthetic reproductions, never private traces. No telemetry or automatic uploads.
