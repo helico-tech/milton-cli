@@ -20,7 +20,7 @@ mod intent;
 mod rebuild;
 #[path = "index/scan.rs"]
 mod scan;
-use fixture::{Fixture, fixture, snapshot, watched};
+use fixture::{Fixture, fixture, snapshot, watched, watched_for};
 
 impl Fixture {
     fn cli(&self, action: &str) -> Command {
@@ -526,10 +526,28 @@ fn recovery_leaves_stale_journal_if_integrity_check_fails() {
         .unwrap()
         .execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE ownership SET id=2")
         .unwrap();
-    f.write_journal(&[]);
-    let before = f.snapshot();
-    error(f.cli("recover").output().unwrap(), "invalid_index_database");
-    assert_eq!(f.snapshot(), before);
+    let journal = f.write_journal(&[]);
+    for _ in 0..2 {
+        let before = f.snapshot();
+        error(f.cli("recover").output().unwrap(), "invalid_index_database");
+        assert_eq!(f.snapshot(), before);
+        // The same damage must not pass once the journal is gone.
+        let _ = fs::remove_file(&journal);
+    }
+}
+
+#[test]
+fn a_relative_state_path_is_never_read_as_a_uri() {
+    let mut f = fixture();
+    let parent = f.state.parent().unwrap().to_owned();
+    f.state = parent.join("file:private");
+    fs::rename(parent.join("private"), &f.state).unwrap();
+    for action in ["init", "refresh", "recover", "status"] {
+        let mut command = f.cli_at(action, Path::new("file:private"));
+        let output = command.current_dir(&parent).output().unwrap();
+        assert!(output.status.success(), "{action}: {output:?}");
+    }
+    assert!(!parent.join("private").exists());
 }
 
 fn error(output: std::process::Output, expected: &str) {

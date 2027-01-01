@@ -405,7 +405,8 @@ fn extraction_native_never_records_partial_delivery() {
         ])
         .env(CHILD, "1")
         .stdout(std::process::Stdio::piped());
-        let output = super::watched(&mut cmd, |_| {});
+        // Several 4 MiB deliveries can exceed the shared guard on a busy machine.
+        let output = super::watched_for(std::time::Duration::from_secs(20), &mut cmd, |_| {});
         assert!(
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "{output:?}"

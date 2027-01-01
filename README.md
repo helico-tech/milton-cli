@@ -100,7 +100,7 @@ With `--json`, errors use the storage verification envelope and codes above, plu
 
 ### Recover an interrupted commit
 
-A leftover rollback journal stops other index commands with `interrupted_commit` without changing the store. Run:
+A leftover rollback journal stops every other index command that reaches the store with `interrupted_commit`, without changing anything. Invalid arguments and `extraction_unavailable` are reported first. Run:
 
 ```sh
 milton index recover "$workspace" --binding "$binding" --state "$state" --json
@@ -108,7 +108,9 @@ milton index recover "$workspace" --binding "$binding" --state "$state" --json
 
 SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":7,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
 
-If verification fails, Milton stops. An interrupted initialisation holds no history; preserve that state and initialise a new store in an empty private directory. SQLite discards a journal with a damaged header without replay; if the damage was not from an interrupted commit, integrity checks cannot catch every resulting error, and a verified backup is the way back.
+If verification fails, Milton stops. An interrupted initialisation holds no history; preserve that state and initialise a new store in an empty private directory. SQLite may discard a damaged or incomplete journal, or replay only part of it. If the damage was not from an interrupted commit, integrity checks cannot catch every resulting error, and a verified backup is the way back.
+
+**Restore a backup only into an empty state directory. Never put a journal beside another copy of the store:** SQLite cannot tell them apart, and recovery can then mix two states and still report success.
 
 ### Refresh, search and rebuild
 

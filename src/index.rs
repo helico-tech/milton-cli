@@ -128,6 +128,8 @@ fn owner(binding: &[u8; 72], witness: &[u8; 32]) -> [u8; 32] {
 }
 
 fn open(path: &Path, mode: OpenFlags) -> Result<Connection> {
+    // SQLite reads a relative path that starts with `file:` as a URI for another file.
+    let path = std::path::absolute(path)?;
     let db = Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     db.busy_timeout(Duration::ZERO)?;
     db.execute_batch(
@@ -386,10 +388,11 @@ fn with_checked_store<T>(
             return Err(IndexError::Database);
         }
     }
-    let flags = if mode == StoreMode::Write || journal {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-    } else {
+    // Recovery always opens for writing: SQLite checks no CHECK constraints when read-only.
+    let flags = if mode == StoreMode::Read {
         OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
     };
     let mut db = open(&state.join(STORE), flags)?;
     let schema_version = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
