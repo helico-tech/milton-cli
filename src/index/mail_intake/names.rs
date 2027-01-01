@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 const LIMIT: usize = 180;
+const SAFE_PUNCTUATION: &str = " .-_()[],'+&!#$%@=;€~{}§°‘’‚‛“”„‟‹›«»‐‑‒–—―−";
 
 pub(super) fn layout(mail: &MailInspection) -> String {
     let subject = safe(
@@ -85,7 +86,7 @@ fn safe(name: &str, fallback: &str) -> String {
             | '\u{fe00}'..='\u{fe0f}'
             | '\u{ffa0}'
             | '\u{e0100}'..='\u{e01ef}' => None,
-            c if c.is_alphanumeric() || is_combining_mark(c) || " .-_()[],'+&".contains(c) => {
+            c if c.is_alphanumeric() || is_combining_mark(c) || SAFE_PUNCTUATION.contains(c) => {
                 Some(c)
             }
             c if c.is_whitespace() => Some(' '),

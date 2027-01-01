@@ -467,6 +467,27 @@ fn sanitizes_names_and_reports_damage_without_publishing_ambiguous_parts() {
 }
 
 #[test]
+fn preserves_safe_ordinary_and_typographic_punctuation_in_mail_names() {
+    let f = store();
+    let title = "#1 25% @Office = yes! ; $ € ~ {A} § ° ‘draft’ “final” «copy» ‐‑‒–—―";
+    let filename = format!("{title}.PDF");
+    let raw = message(
+        &format!("Subject: {title}\n"),
+        &[&attachment(&filename, "Synthetic document")],
+    );
+    input(&f, "punctuation.eml", &raw);
+    let result = import(&f, "punctuation.eml");
+    let expected_folder = format!("mail/undated/{title} ({})", &hash(&raw)[..8]);
+    assert_eq!(result["message"]["folder"], expected_folder);
+    let file = f
+        .workspace
+        .join("archive")
+        .join(expected_folder)
+        .join(filename);
+    assert_eq!(fs::read(file).unwrap(), b"Synthetic document");
+}
+
+#[test]
 fn text_mail_reports_results_sources_problems_and_escaped_paths() {
     let f = store();
     let raw = message(
