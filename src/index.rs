@@ -50,6 +50,7 @@ pub enum IndexError {
     DestinationConflict,
     InvalidCategories,
     FilingInProgress,
+    FilingUndoInProgress,
     PlanNotApproved,
     PlanNotApplied,
     PlanAlreadyApplied,
@@ -91,7 +92,7 @@ impl IndexError {
             Self::AlreadyFiled => "already_filed",
             Self::DestinationConflict => "destination_conflict",
             Self::InvalidCategories => "invalid_input",
-            Self::FilingInProgress => "filing_in_progress",
+            Self::FilingInProgress | Self::FilingUndoInProgress => "filing_in_progress",
             Self::PlanNotApproved => "plan_not_approved",
             Self::PlanNotApplied => "plan_not_applied",
             Self::PlanAlreadyApplied => "plan_already_applied",
@@ -133,6 +134,9 @@ impl std::fmt::Display for IndexError {
             ),
             Self::FilingInProgress => f.write_str(
                 "A filing operation is interrupted. See `milton filing list`. Continue applying with `milton filing apply`, or start or continue undoing with `milton filing undo`.",
+            ),
+            Self::FilingUndoInProgress => f.write_str(
+                "A filing undo is interrupted. Continue with `milton filing undo`.",
             ),
             Self::PlanNotApproved => f.write_str("Approve this plan with `milton filing approve` first."),
             Self::PlanNotApplied => f.write_str("This plan has not been applied. There is nothing to undo."),

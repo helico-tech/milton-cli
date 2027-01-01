@@ -16,19 +16,28 @@ pub(in crate::index) const EXECUTION_MIGRATION: &str = "
     CREATE UNIQUE INDEX filing_one_pending ON filing_operations (outcome) WHERE outcome='pending';
     PRAGMA user_version=9;";
 
-fn unfinished(db: &Connection) -> Result<Option<String>> {
+fn unfinished(db: &Connection) -> Result<Option<(String, IndexError)>> {
     Ok(db
         .query_one(
-            "SELECT plan_id FROM filing_operations WHERE outcome='pending'",
+            "SELECT plan_id, undo FROM filing_operations WHERE outcome='pending'",
             [],
-            |r| r.get(0),
+            |r| {
+                let error = if r.get(1)? {
+                    IndexError::FilingUndoInProgress
+                } else {
+                    IndexError::FilingInProgress
+                };
+                Ok((r.get(0)?, error))
+            },
         )
         .optional()?)
 }
 
 pub(in crate::index) fn require_no_unfinished(db: &Connection, version: u32) -> Result<()> {
-    if version >= 9 && unfinished(db)?.is_some() {
-        return Err(IndexError::FilingInProgress);
+    if version >= 9
+        && let Some((_, error)) = unfinished(db)?
+    {
+        return Err(error);
     }
     Ok(())
 }
@@ -118,8 +127,10 @@ fn execute(
             if version < 9 {
                 return Err(IndexError::NotRefreshed);
             }
-            if unfinished(db)?.is_some_and(|id| id != plan_id) {
-                return Err(IndexError::FilingInProgress);
+            if let Some((id, error)) = unfinished(db)?
+                && id != plan_id
+            {
+                return Err(error);
             }
             let plan = load_plan(db, plan_id)?;
             if !db
@@ -133,7 +144,7 @@ fn execute(
             let resume = match last.as_ref().map(|op| (op.undo, op.outcome.as_str())) {
                 None if undo => return Err(IndexError::PlanNotApplied),
                 Some((true, "completed")) => return Err(IndexError::PlanUndone),
-                Some((true, "pending")) if !undo => return Err(IndexError::FilingInProgress),
+                Some((true, "pending")) if !undo => return Err(IndexError::FilingUndoInProgress),
                 Some((false, "completed")) if !undo => return Err(IndexError::PlanAlreadyApplied),
                 Some((was_undo, "pending")) => was_undo == undo,
                 Some((false, "completed")) | None => false,
