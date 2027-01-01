@@ -24,7 +24,8 @@ mod preview;
 pub use preview::{CategoryProposal, Preview, PreviewError, preview_category};
 mod rules;
 pub use rules::{
-    RULE_CHILD_COMMAND, RuleError, RulePreview, preview_rule, preview_rule_files, run_rule_child,
+    RULE_CHILD_COMMAND, RuleChange, RuleDiff, RuleDiffError, RuleError, RulePreview,
+    diff_rule_files, preview_rule, preview_rule_files, run_rule_child,
 };
 mod storage;
 pub use storage::{VerificationError, verify_storage};

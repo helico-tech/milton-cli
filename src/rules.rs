@@ -1,11 +1,11 @@
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::Command;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use mlua::chunk::ChunkMode;
 use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Value};
-use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -23,6 +23,55 @@ pub struct RulePreview {
     #[serde(flatten)]
     pub preview: Preview,
 }
+
+impl RulePreview {
+    pub fn category(&self) -> Option<&str> {
+        self.preview.proposal.as_ref().map(|p| p.category.as_str())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct RuleDiff {
+    pub kind: RuleChange,
+    pub from: RulePreview,
+    pub to: RulePreview,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleChange {
+    Unchanged,
+    Added,
+    Removed,
+    Changed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleDiffError {
+    Input(RuleError),
+    Old(RuleError),
+    New(RuleError),
+}
+
+impl RuleDiffError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Input(error) | Self::Old(error) | Self::New(error) => error.code(),
+        }
+    }
+}
+
+impl std::fmt::Display for RuleDiffError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Input(error) => write!(f, "{error}"),
+            Self::Old(error) => write!(f, "Old rule failed. {error}"),
+            Self::New(error) => write!(f, "New rule failed. {error}"),
+        }
+    }
+}
+
+impl std::error::Error for RuleDiffError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -65,7 +114,7 @@ impl std::fmt::Display for RuleError {
 impl std::error::Error for RuleError {}
 
 // Update this by hand when the bundled Lua, offered functions or limits change.
-const RUNTIME_REVISION: &str = "lua-5.5.1-rules-1";
+const RUNTIME_REVISION: &str = "lua-5.5.1-rules-2";
 const RULE_LIMIT: usize = 32 * 1024;
 const MEMORY_LIMIT: usize = 4 * 1024 * 1024;
 const INSTRUCTION_LIMIT: u32 = 5_000_000;
@@ -86,10 +135,43 @@ pub fn preview_rule_files(
     input: &Path,
     rule: &Path,
 ) -> Result<RulePreview, RuleError> {
-    let input = read_file(input, INPUT_LIMIT, InvalidInput)?;
-    let input = std::str::from_utf8(&input).map_err(|_| InvalidInput)?;
+    preview_rule_file(executable, &read_context(input)?, rule)
+}
+
+/// Compare two explicit owner-written rules for one observation. Each evaluation
+/// uses a fresh child of the same absolute, trusted Milton executable.
+/// On any error, return no previews and do not retry.
+pub fn diff_rule_files(
+    executable: &Path,
+    input: &Path,
+    from: &Path,
+    to: &Path,
+) -> Result<RuleDiff, RuleDiffError> {
+    let context = read_context(input).map_err(RuleDiffError::Input)?;
+    let from = preview_rule_file(executable, &context, from).map_err(RuleDiffError::Old)?;
+    let to = preview_rule_file(executable, &context, to).map_err(RuleDiffError::New)?;
+    let kind = match (from.category(), to.category()) {
+        (old, new) if old == new => RuleChange::Unchanged,
+        (None, Some(_)) => RuleChange::Added,
+        (Some(_), None) => RuleChange::Removed,
+        _ => RuleChange::Changed,
+    };
+    Ok(RuleDiff { kind, from, to })
+}
+
+fn read_context(path: &Path) -> Result<Context, RuleError> {
+    let bytes = read_file(path, INPUT_LIMIT, InvalidInput)?;
+    let input = std::str::from_utf8(&bytes).map_err(|_| InvalidInput)?;
+    parse_context(input).map_err(|_| InvalidInput)
+}
+
+fn preview_rule_file(
+    executable: &Path,
+    context: &Context,
+    rule: &Path,
+) -> Result<RulePreview, RuleError> {
     let source = read_file(rule, RULE_LIMIT, InvalidRule)?;
-    preview_rule(executable, input, &source)
+    evaluate_rule(executable, context, &source)
 }
 
 fn read_file(path: &Path, limit: usize, invalid: RuleError) -> Result<Vec<u8>, RuleError> {
@@ -116,11 +198,19 @@ pub fn preview_rule(executable: &Path, input: &str, rule: &[u8]) -> Result<RuleP
         return Err(LimitExceeded);
     }
     let context = parse_context(input).map_err(|_| InvalidInput)?;
+    evaluate_rule(executable, &context, rule)
+}
+
+fn evaluate_rule(
+    executable: &Path,
+    context: &Context,
+    rule: &[u8],
+) -> Result<RulePreview, RuleError> {
     if !executable.is_absolute() {
         return Err(RuleFailed);
     }
     // Canonical JSON escapes newlines; everything after the first LF is source.
-    let mut payload = serde_json::to_vec(&context).map_err(|_| InvalidInput)?;
+    let mut payload = serde_json::to_vec(context).map_err(|_| InvalidInput)?;
     payload.push(b'\n');
     payload.extend_from_slice(rule);
     let mut command = Command::new(executable);
@@ -144,24 +234,20 @@ pub fn preview_rule(executable: &Path, input: &str, rule: &[u8]) -> Result<RuleP
     })
 }
 
-/// Only call in the rule child: this lowers the calling process's CPU limit.
+unsafe extern "C" {
+    fn _exit(status: std::ffi::c_int) -> !;
+}
+
+/// Only call in the rule child: its watchdog can terminate the calling process.
 #[doc(hidden)]
 pub fn run_rule_child(input: impl Read, mut output: impl Write) -> io::Result<()> {
     // Stop native work even if the parent is no longer there to enforce its deadline.
-    let seconds = CHILD_LIMITS.time.as_secs() + 1;
-    let cap = Some(
-        getrlimit(Resource::Cpu)
-            .current
-            .unwrap_or(seconds)
-            .min(seconds),
-    );
-    setrlimit(
-        Resource::Cpu,
-        Rlimit {
-            current: cap,
-            maximum: cap,
-        },
-    )?;
+    let deadline = Instant::now() + CHILD_LIMITS.time + Duration::from_secs(1);
+    thread::Builder::new().spawn(move || {
+        thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        // SAFETY: POSIX _exit terminates all threads without flushing buffers or running handlers.
+        unsafe { _exit(1) }
+    })?;
     let result = read_up_to(input, CHILD_LIMITS.input, InvalidInput).and_then(|bytes| {
         let split = bytes.iter().position(|&b| b == b'\n').ok_or(InvalidInput)?;
         let input = std::str::from_utf8(&bytes[..split]).map_err(|_| InvalidInput)?;

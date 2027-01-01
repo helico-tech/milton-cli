@@ -159,7 +159,7 @@ The report distinguishes unfinished starts, sanitized failures and successes. It
 
 ## Preview a filing rule
 
-Preview a rule you wrote yourself against two explicit synthetic files. Milton reads only the observation JSON and Lua source; it needs no workspace or index and writes nothing. From the repository root:
+Preview a rule you wrote yourself, then compare it with a new version on the same synthetic observation. Milton reads only the explicit observation JSON and Lua sources; it needs no workspace or index and writes nothing. From the repository root:
 
 ```sh
 (
@@ -170,15 +170,20 @@ Preview a rule you wrote yourself against two explicit synthetic files. Milton r
   printf '%s\n' '{"version":2,"name":"sample.txt","text":"synthetic invoice","generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","occurrence_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","categories":["invoice","statement"]}' > "$demo/input.json"
   printf '%s\n' 'if input.text:find("invoice", 1, true) then return "invoice" end' > "$demo/rule.lua"
   cargo run --quiet --locked -- rule preview --input "$demo/input.json" --rule "$demo/rule.lua"
+  printf '%s\n' 'if input.text:find("invoice", 1, true) then return "statement" end' > "$demo/new.lua"
+  cargo run --quiet --locked -- rule diff --input "$demo/input.json" --from "$demo/rule.lua" --to "$demo/new.lua"
 )
 ```
 
 ```text
 Suggested category: invoice
 Evidence: generation aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, occurrence bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, SHA-256 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+Changed: invoice -> statement
 ```
 
 Return one allowed category name as a string, or return nothing (including `nil`). Milton attaches evidence from the observation. Add `--json` for `proposal` (or `null`), input, rule and runtime revisions, and the proposal's own revision when present. The evidence is caller-supplied, not independently verified. Suggestions do not confer approval. See [rule limits and trust assumptions](docs/security.md#pure-filing-rules) before running a rule.
+
+`rule diff --json` reports `kind` (`unchanged`, `added`, `removed` or `changed`) and two complete previews, `from` and `to`. Equal suggestions or two abstentions are unchanged. If either rule fails, there is no comparison output.
 
 The rule can use these Lua functions:
 
