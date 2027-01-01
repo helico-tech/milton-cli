@@ -17,6 +17,8 @@ pub struct MailFetchRequest<'a> {
     pub account: &'a str,
     pub mailbox: Option<&'a str>,
     pub limit: u8,
+    /// Longest time for each run of the program: one listing or one message.
+    pub timeout: Duration,
 }
 
 #[derive(Debug, Serialize)]
@@ -74,13 +76,13 @@ impl MailFetchError {
 }
 
 const LIST_COMMAND: &str = "\"$program\" --config=\"$config\" --account=\"$account\" envelope list --mailbox=\"$mailbox\" --page=1 --page-size=\"$limit\" --json";
-const READ_ERROR: &str = "Himalaya did not finish reading the message. To diagnose, run `\"$program\" --config=\"$config\" --account=\"$account\" message read --mailbox=\"$mailbox\" --raw -- \"$id\" >/dev/null` with your own values.";
+const READ_ERROR: &str = "Himalaya did not finish reading the message. Use `--timeout` to allow more time. To diagnose, run `\"$program\" --config=\"$config\" --account=\"$account\" message read --mailbox=\"$mailbox\" --raw -- \"$id\" >/dev/null` with your own values.";
 
 impl fmt::Display for MailFetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidRequest => f.write_str("Use absolute program and config paths, nonempty account and mailbox names, and a limit from 1 to 100."),
-            Self::ListFailed => write!(f, "Himalaya could not list the mailbox. To diagnose, run `{LIST_COMMAND}` with your own values."),
+            Self::InvalidRequest => f.write_str("Use absolute program and config paths, nonempty account and mailbox names, and a limit from 1 to 100 and a timeout above zero."),
+            Self::ListFailed => write!(f, "Himalaya could not list the mailbox. Use `--timeout` to allow more time. To diagnose, run `{LIST_COMMAND}` with your own values."),
             Self::InvalidListing => write!(f, "Himalaya returned an invalid mailbox listing. To diagnose, run `{LIST_COMMAND}` with your own values."),
             Self::Index(error) => error.fmt(f),
         }
@@ -169,7 +171,7 @@ impl MailFetchRequest<'_> {
             input: 0,
             stdout,
             stderr: 64 * 1024,
-            time: Duration::from_secs(5),
+            time: self.timeout,
         };
         adapter::run_bounded_bytes(cmd, &[], &limits, &mut false, true)
     }
@@ -241,7 +243,8 @@ pub fn fetch_mail(
         && request
             .mailbox
             .is_none_or(|name| !name.is_empty() && !name.contains('\0'))
-        && (1..=100).contains(&request.limit))
+        && (1..=100).contains(&request.limit)
+        && !request.timeout.is_zero())
     {
         return Err(MailFetchError::InvalidRequest);
     }

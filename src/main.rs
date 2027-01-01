@@ -226,6 +226,9 @@ enum Mail {
         /// Maximum messages to fetch, from 1 to 100.
         #[arg(long, default_value_t = 25, value_parser = clap::value_parser!(u8).range(1..=100))]
         limit: u8,
+        /// Seconds allowed for the listing and for each message, from 1 to 3600.
+        #[arg(long, value_name = "SECONDS", default_value_t = 120, value_parser = clap::value_parser!(u16).range(1..=3600))]
+        timeout: u16,
     },
     /// List message records and the source of each attachment.
     List(IndexPaths),
@@ -902,6 +905,7 @@ fn run(cli: &Cli) -> Result<()> {
             account,
             mailbox,
             limit,
+            timeout,
         }) => {
             let request = milton::MailFetchRequest {
                 program,
@@ -909,6 +913,7 @@ fn run(cli: &Cli) -> Result<()> {
                 account,
                 mailbox: mailbox.as_deref(),
                 limit: *limit,
+                timeout: std::time::Duration::from_secs((*timeout).into()),
             };
             let report = match milton::fetch_mail(&p.workspace, &p.binding, &p.state, &request) {
                 Ok(report) => report,

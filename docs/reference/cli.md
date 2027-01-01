@@ -485,14 +485,25 @@ Arguments:
 
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>
+
       --state <PRIVATE_EXTERNAL_DIRECTORY>
-      --program <PROGRAM>                   Absolute path to an owner-trusted Himalaya executable
-      --config <CONFIG>                     Absolute path to its trusted configuration
-      --account <ACCOUNT>                   Account name in the Himalaya configuration
-      --mailbox <MAILBOX>                   Mailbox name or alias (defaults to the account's inbox)
-      --limit <LIMIT>                       Maximum messages to fetch, from 1 to 100 [default: 25]
-      --json                                Print machine-readable results to stdout
-  -h, --help                                Print help
+
+      --program <PROGRAM>
+          Absolute path to an owner-trusted Himalaya executable
+      --config <CONFIG>
+          Absolute path to its trusted configuration
+      --account <ACCOUNT>
+          Account name in the Himalaya configuration
+      --mailbox <MAILBOX>
+          Mailbox name or alias (defaults to the account's inbox)
+      --limit <LIMIT>
+          Maximum messages to fetch, from 1 to 100 [default: 25]
+      --timeout <SECONDS>
+          Seconds allowed for the listing and for each message, from 1 to 3600 [default: 120]
+      --json
+          Print machine-readable results to stdout
+  -h, --help
+          Print help
 ```
 
 ## `milton mail list --help`

@@ -363,7 +363,7 @@ fn malformed_listings_and_bad_tools_stop_before_import() {
     for fault in ["fail", "large", "hang"] {
         m.faults(json!({"list":fault}));
         failed(
-            m.fetch().arg("--json").output().unwrap(),
+            m.fetch().args(["--timeout=5", "--json"]).output().unwrap(),
             "mail_fetch_list_failed",
         );
     }
