@@ -707,18 +707,20 @@ def check_dyld(root, engine):
             if stall == 'wait':
                 writer.close()
                 child.wait.side_effect = subprocess.TimeoutExpired('private', 1)
-            # Leave only a fraction of the two-second budget after launch.
-            remaining = 1 / 64
-            with patch.object(time, 'monotonic', side_effect=[0] + [2 - remaining] * 3), \
+            # Leave three ticks after launch: read the sample, poll again, then wait on EOF.
+            tick = 1 / 64
+            clock = [0, 2 - 3 * tick, 2 - 2 * tick, 2 - tick]
+            with patch.object(time, 'monotonic', side_effect=clock), \
                     patch.object(select, 'select', wraps=select.select) as poll:
                 rejects(lambda: parse(collisions, tool=lambda p: otool(p, launch) if p == main else synthetic(p)),
                         reason + '; declared=libleptonica.6.dylib->rpath:liblzma.5.dylib; incomplete declarations')
-            require(poll.call_args.args[-1] == remaining, 'tool read deadline reset')
+            require([call.args[-1] for call in poll.call_args_list] == [3 * tick, 2 * tick],
+                    'tool read deadline reset')
             child.kill.assert_called_once_with()
             if stall == 'read':
                 child.wait.assert_not_called()
             else:
-                child.wait.assert_called_once_with(timeout=remaining)
+                child.wait.assert_called_once_with(timeout=tick)
 
     for bad in (b'', b'private\xff', sample[:-12], sample + sample, sample.replace(b'offset 24', b'offset 42'),
                 sample.replace(b'LC_LOAD_DYLIB', b'LC_ID_DYLIB'), sample + b' ' * MIB):
