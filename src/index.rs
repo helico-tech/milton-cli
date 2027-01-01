@@ -48,6 +48,17 @@ pub enum IndexError {
     PlanNotFound,
     AlreadyFiled,
     DestinationConflict,
+    InvalidCategories,
+    FilingInProgress,
+    PlanNotApproved,
+    PlanNotApplied,
+    PlanAlreadyApplied,
+    PlanUndone,
+    FilingNeedsRefresh,
+    FilingConflict,
+    FilingCrossDevice,
+    FilingRenameUnsupported,
+    FilingIo,
     ExtractionConflict,
     ExtractionUnavailable,
     ScanTooLarge,
@@ -79,6 +90,17 @@ impl IndexError {
             Self::PlanNotFound => "plan_not_found",
             Self::AlreadyFiled => "already_filed",
             Self::DestinationConflict => "destination_conflict",
+            Self::InvalidCategories => "invalid_input",
+            Self::FilingInProgress => "filing_in_progress",
+            Self::PlanNotApproved => "plan_not_approved",
+            Self::PlanNotApplied => "plan_not_applied",
+            Self::PlanAlreadyApplied => "plan_already_applied",
+            Self::PlanUndone => "plan_undone",
+            Self::FilingNeedsRefresh => "filing_needs_refresh",
+            Self::FilingConflict => "filing_conflict",
+            Self::FilingCrossDevice => "filing_cross_device",
+            Self::FilingRenameUnsupported => "filing_rename_unsupported",
+            Self::FilingIo => "filing_io_failed",
             Self::ExtractionConflict => "extraction_conflict",
             Self::ExtractionUnavailable => "extraction_unavailable",
             Self::Busy => "index_busy",
@@ -106,6 +128,21 @@ impl std::fmt::Display for IndexError {
             Self::DestinationConflict => f.write_str(
                 "The filing destination is occupied, unsafe or would change document pairing.",
             ),
+            Self::InvalidCategories => f.write_str(
+                "Supply 1–8 distinct categories of 1–32 lowercase ASCII letters each.",
+            ),
+            Self::FilingInProgress => f.write_str(
+                "A filing operation is interrupted. See `milton filing list`. Continue applying with `milton filing apply`, or start or continue undoing with `milton filing undo`.",
+            ),
+            Self::PlanNotApproved => f.write_str("Approve this plan with `milton filing approve` first."),
+            Self::PlanNotApplied => f.write_str("This plan has not been applied."),
+            Self::PlanAlreadyApplied => f.write_str("This plan has already been applied."),
+            Self::PlanUndone => f.write_str("This plan has been undone. Refresh the index and make a new plan to file again."),
+            Self::FilingNeedsRefresh => f.write_str("Filing was undone for this occurrence. Run `milton index refresh` and make a new plan."),
+            Self::FilingConflict => f.write_str("The recorded files or their locations no longer match, or the move would change document pairing."),
+            Self::FilingCrossDevice => f.write_str("Filing requires the files and both folders to be on the same filesystem."),
+            Self::FilingRenameUnsupported => f.write_str("This filesystem does not support rename without replacement."),
+            Self::FilingIo => f.write_str("Could not move files or sync filing folders. See `milton filing list` before retrying."),
             _ => write!(f, "index operation failed: {}", self.code()),
         }
     }
@@ -430,7 +467,7 @@ fn with_checked_store<T>(
     expected.execute_batch(SCHEMA)?;
     match schema_version {
         1 => (),
-        2..=4 | 6..=8 => {
+        2..=4 | 6..=9 => {
             expected.execute_batch(MIGRATION)?;
             if schema_version >= 3 {
                 expected.execute_batch(associations::MIGRATION)?;
@@ -446,6 +483,9 @@ fn with_checked_store<T>(
             }
             if schema_version >= 8 {
                 expected.execute_batch(filing::MIGRATION)?;
+            }
+            if schema_version >= 9 {
+                expected.execute_batch(filing::EXECUTION_MIGRATION)?;
             }
         }
         #[cfg(test)]
@@ -546,6 +586,7 @@ fn schema(db: &Connection) -> Result<Vec<SchemaEntry>> {
 /// Explicitly upgrade and publish a new search snapshot.
 pub fn refresh_index(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
     with_store(workspace, binding, state, true, |db, version, verified| {
+        filing::require_no_unfinished(db, version)?;
         let inventory =
             crate::inventory::verified_inventory(verified).map_err(|_| IndexError::Source)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -566,6 +607,9 @@ pub fn refresh_index(workspace: &Path, binding: &Path, state: &Path) -> Result<I
         }
         if matches!(version, 1..=4 | 6..=7) {
             tx.execute_batch(filing::MIGRATION)?;
+        }
+        if matches!(version, 1..=4 | 6..=8) {
+            tx.execute_batch(filing::EXECUTION_MIGRATION)?;
         }
         publish_snapshot(tx, workspace, binding, verified, inventory)
     })

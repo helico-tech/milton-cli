@@ -56,15 +56,28 @@ if ! grep -Fxq '{"documents":[{"path":"Privé/Archief/nota.txt","sidecar":null}]
     exit 1
 fi
 
-run_example 'Plan and approve synthetic filing' > "$tmp/filing-output"
+run_example 'Plan, approve and try synthetic filing' > "$tmp/filing-output"
 cat "$tmp/filing-output"
 plan=$(awk '/^Plan: / {print $2}' "$tmp/filing-output")
 grep -Eq '^Plan: [0-9a-f]{64}$' "$tmp/filing-output"
 grep -Fxq "Approved plan: $plan" "$tmp/filing-output"
 grep -Fxq "approved $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-output"
+grep -Fxq "Applied plan: $plan" "$tmp/filing-output"
+grep -Fxq "applied $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-output"
+grep -Fq '"path":"archive/invoice/nota.txt","sidecar":"archive/invoice/nota.txt.md"' "$tmp/filing-output"
+grep -Fxq "Undone plan: $plan" "$tmp/filing-output"
+grep -Fxq "undone $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-output"
+test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 9)."
 if scripts/demo.sh "$tmp" > "$tmp/demo-out" 2> "$tmp/demo-error"; then
     echo 'Demo failed to reject an existing path' >&2
     exit 1
 fi
 test ! -s "$tmp/demo-out"
 grep -Fq 'Refusing an existing demo path.' "$tmp/demo-error"
+if scripts/demo.sh "$tmp/missing/demo" > "$tmp/demo-out" 2> "$tmp/demo-error"; then
+    echo 'Demo failed to reject a missing parent directory' >&2
+    exit 1
+fi
+test ! -s "$tmp/demo-out"
+grep -Fq 'Could not create the demo directory.' "$tmp/demo-error"
+! grep -Fq 'Traceback' "$tmp/demo-error"

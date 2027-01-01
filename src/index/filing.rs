@@ -22,6 +22,10 @@ pub(super) const MIGRATION: &str = "
     ) STRICT;
     PRAGMA user_version=8;";
 
+mod execution;
+pub(super) use execution::{EXECUTION_MIGRATION, require_no_unfinished};
+pub use execution::{FilingResult, apply_filing, undo_filing};
+
 pub struct FilingRequest<'a> {
     pub generation: &'a Generation,
     pub occurrence_id: &'a OccurrenceId,
@@ -72,6 +76,9 @@ pub struct FilingApproval {
 pub enum FilingState {
     Proposed,
     Approved,
+    Interrupted,
+    Applied,
+    Undone,
     Stale,
 }
 
@@ -112,51 +119,67 @@ pub fn plan_filing(
     state: &Path,
     request: &FilingRequest<'_>,
 ) -> Result<Option<FilingPlan>> {
-    write_filing(workspace, binding, state, |db, verified, recheck| {
-        let version_before_rule = super::data_version(db)?;
-        let mut categories = request.categories.to_vec();
-        categories.sort_unstable();
-        let source = Source::read(
-            db,
-            verified,
-            request.generation,
-            request.occurrence_id,
-            categories,
-        )?;
-        let preview = rules::preview_rule_file(request.executable, &source.context, request.rule)
-            .map_err(IndexError::Rule)?;
-        let Some(proposal) = preview.preview.proposal else {
+    write_filing(
+        workspace,
+        binding,
+        state,
+        |db, version, verified, recheck| {
+            let version_before_rule = super::data_version(db)?;
+            let mut categories = request.categories.to_vec();
+            categories.sort_unstable();
+            if !preview::valid_categories(&categories) {
+                return Err(IndexError::InvalidCategories);
+            }
+            let source = Source::read(
+                db,
+                verified,
+                request.generation,
+                request.occurrence_id,
+                categories,
+            )?;
+            execution::require_fresh_after_undo(
+                db,
+                version,
+                request.generation,
+                request.occurrence_id,
+            )?;
+            let preview =
+                rules::preview_rule_file(request.executable, &source.context, request.rule)
+                    .map_err(IndexError::Rule)?;
+            let Some(proposal) = preview.preview.proposal else {
+                recheck()?;
+                source.recheck(verified, None)?;
+                return Ok(None);
+            };
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if generation(&tx)? != proposal.generation {
+                return Err(IndexError::StaleGeneration);
+            }
+            if super::data_version(&tx)? != version_before_rule {
+                return Err(IndexError::State);
+            }
+            let (create_category, original, sidecar) =
+                source.moves(verified, &proposal.category)?;
+            let evidence = FilingEvidence {
+                generation: proposal.generation,
+                occurrence_id: proposal.occurrence_id,
+                category: proposal.category,
+                categories: source.context.categories.clone(),
+                create_category,
+                original,
+                sidecar,
+                rule_revision: preview.rule_revision,
+                runtime_revision: preview.runtime_revision,
+                input_revision: preview.preview.input_revision,
+            };
+            let (plan_id, body) = encode(&evidence)?;
+            tx.execute("INSERT INTO filing_plans(plan_id,evidence) VALUES (?,?) ON CONFLICT(plan_id) DO NOTHING", (&plan_id, &body))?;
             recheck()?;
-            source.recheck(verified, None)?;
-            return Ok(None);
-        };
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if generation(&tx)? != proposal.generation {
-            return Err(IndexError::StaleGeneration);
-        }
-        if super::data_version(&tx)? != version_before_rule {
-            return Err(IndexError::State);
-        }
-        let (create_category, original, sidecar) = source.moves(verified, &proposal.category)?;
-        let evidence = FilingEvidence {
-            generation: proposal.generation,
-            occurrence_id: proposal.occurrence_id,
-            category: proposal.category,
-            categories: source.context.categories.clone(),
-            create_category,
-            original,
-            sidecar,
-            rule_revision: preview.rule_revision,
-            runtime_revision: preview.runtime_revision,
-            input_revision: preview.preview.input_revision,
-        };
-        let (plan_id, body) = encode(&evidence)?;
-        tx.execute("INSERT INTO filing_plans(plan_id,evidence) VALUES (?,?) ON CONFLICT(plan_id) DO NOTHING", (&plan_id, &body))?;
-        recheck()?;
-        source.recheck(verified, Some(&evidence.category))?;
-        commit(tx, "filing_plan")?;
-        Ok(Some(FilingPlan { plan_id, evidence }))
-    })
+            source.recheck(verified, Some(&evidence.category))?;
+            commit(tx, "filing_plan")?;
+            Ok(Some(FilingPlan { plan_id, evidence }))
+        },
+    )
 }
 
 /// Explicitly approve one recorded revision, after checking the same live inputs
@@ -170,55 +193,76 @@ pub fn approve_filing(
     if !preview::lower_hex(plan_id, 64) {
         return Err(IndexError::PlanNotFound);
     }
-    write_filing(workspace, binding, state, |db, verified, recheck| {
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let body: String = tx
-            .query_row(
-                "SELECT evidence FROM filing_plans WHERE plan_id=?",
+    write_filing(
+        workspace,
+        binding,
+        state,
+        |db, version, verified, recheck| {
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let plan = load_plan(&tx, plan_id)?;
+            let e = &plan.evidence;
+            let source = approved_inputs(&tx, verified, e)?;
+            execution::require_fresh_after_undo(&tx, version, &e.generation, &e.occurrence_id)?;
+            tx.execute(
+                "INSERT INTO filing_approvals(plan_id) VALUES (?) ON CONFLICT(plan_id) DO NOTHING",
                 [plan_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .ok_or(IndexError::PlanNotFound)?;
-        let plan = decode(plan_id.into(), &body)?;
-        let e = &plan.evidence;
-        let source = Source::read(
-            &tx,
-            verified,
-            &e.generation,
-            &e.occurrence_id,
-            e.categories.clone(),
-        )
-        .map_err(stale)?;
-        if !source.context.categories.contains(&e.category) {
-            return Err(IndexError::Database);
-        }
-        let (_, original, sidecar) = source.moves(verified, &e.category).map_err(stale)?;
-        let revision = source
-            .context
-            .revision()
-            .map_err(|_| IndexError::Database)?;
-        if original != e.original || sidecar != e.sidecar || revision != e.input_revision {
-            return Err(IndexError::StalePlan);
-        }
-        tx.execute(
-            "INSERT INTO filing_approvals(plan_id) VALUES (?) ON CONFLICT(plan_id) DO NOTHING",
+            )?;
+            recheck()?;
+            source
+                .recheck(verified, Some(&plan.evidence.category))
+                .map_err(stale)?;
+            commit(tx, "filing_approval")?;
+            Ok(FilingApproval {
+                plan_id: plan.plan_id,
+            })
+        },
+    )
+}
+
+fn load_plan(db: &Connection, plan_id: &str) -> Result<FilingPlan> {
+    let body: String = db
+        .query_row(
+            "SELECT evidence FROM filing_plans WHERE plan_id=?",
             [plan_id],
-        )?;
-        recheck()?;
-        source.recheck(verified, Some(&e.category)).map_err(stale)?;
-        commit(tx, "filing_approval")?;
-        Ok(FilingApproval {
-            plan_id: plan.plan_id,
-        })
-    })
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or(IndexError::PlanNotFound)?;
+    decode(plan_id.into(), &body)
+}
+
+fn approved_inputs(
+    db: &Connection,
+    verified: &storage::Verified,
+    e: &FilingEvidence,
+) -> Result<Source> {
+    let source = Source::read(
+        db,
+        verified,
+        &e.generation,
+        &e.occurrence_id,
+        e.categories.clone(),
+    )
+    .map_err(stale)?;
+    if !source.context.categories.contains(&e.category) {
+        return Err(IndexError::Database);
+    }
+    let (_, original, sidecar) = source.moves(verified, &e.category).map_err(stale)?;
+    let revision = source
+        .context
+        .revision()
+        .map_err(|_| IndexError::Database)?;
+    if original != e.original || sidecar != e.sidecar || revision != e.input_revision {
+        return Err(IndexError::StalePlan);
+    }
+    Ok(source)
 }
 
 fn write_filing<T>(
     workspace: &Path,
     binding: &Path,
     state: &Path,
-    op: impl FnOnce(&mut Connection, &storage::Verified, &dyn Fn() -> Result<()>) -> Result<T>,
+    op: impl FnOnce(&mut Connection, u32, &storage::Verified, &dyn Fn() -> Result<()>) -> Result<T>,
 ) -> Result<T> {
     with_checked_store(
         workspace,
@@ -227,7 +271,8 @@ fn write_filing<T>(
         StoreMode::Write,
         |db, version, verified, recheck| {
             require_filing(version)?;
-            op(db, verified, recheck)
+            require_no_unfinished(db, version)?;
+            op(db, version, verified, recheck)
         },
     )
     .map(|(result, _)| result)
@@ -263,10 +308,19 @@ pub fn list_filing(
     with_store(workspace, binding, state, false, |db, version, _| {
         require_filing(version)?;
         let current = generation(db)?;
-        let mut stmt = db.prepare(
-            "SELECT p.plan_id, evidence, a.plan_id IS NOT NULL FROM filing_plans p
-            LEFT JOIN filing_approvals a USING(plan_id) ORDER BY sequence",
-        )?;
+        let (operation, join) = if version >= 9 {
+            (
+                "o.undo, o.outcome",
+                "LEFT JOIN filing_operations o ON o.sequence=(
+                SELECT max(sequence) FROM filing_operations WHERE plan_id=p.plan_id)",
+            )
+        } else {
+            ("NULL, NULL", "")
+        };
+        let mut stmt = db.prepare(&format!(
+            "SELECT p.plan_id, evidence, a.plan_id IS NOT NULL, {operation} FROM filing_plans p
+             LEFT JOIN filing_approvals a USING(plan_id) {join} ORDER BY p.sequence"
+        ))?;
         let mut rows = stmt.query([])?;
         let mut plans = Vec::new();
         while let Some(row) = rows.next()? {
@@ -274,12 +328,19 @@ pub fn list_filing(
                 row.get(0)?,
                 row.get_ref(1)?.as_str().map_err(|_| IndexError::Database)?,
             )?;
-            let state = if plan.evidence.generation != current {
-                FilingState::Stale
-            } else if row.get(2)? {
-                FilingState::Approved
-            } else {
-                FilingState::Proposed
+            let state = match (
+                row.get::<_, Option<bool>>(3)?,
+                row.get_ref(4)?
+                    .as_str_or_null()
+                    .map_err(|_| IndexError::Database)?,
+            ) {
+                (Some(_), Some("pending")) => FilingState::Interrupted,
+                (Some(false), Some("completed")) => FilingState::Applied,
+                (Some(true), Some("completed")) => FilingState::Undone,
+                (None, None) if plan.evidence.generation != current => FilingState::Stale,
+                (None, None) if row.get(2)? => FilingState::Approved,
+                (None, None) => FilingState::Proposed,
+                _ => return Err(IndexError::Database),
             };
             plans.push(ListedFilingPlan { state, plan });
         }
@@ -345,8 +406,17 @@ fn check_pairing(
     notes: Option<&str>,
     to: Option<&str>,
 ) -> Result<()> {
-    let mut paths =
+    let paths =
         inventory::verified_paths(verified, None).map_err(|_| IndexError::DocumentChanged)?;
+    check_pairing_paths(paths, from, notes, to)
+}
+
+fn check_pairing_paths(
+    mut paths: Vec<String>,
+    from: &str,
+    notes: Option<&str>,
+    to: Option<&str>,
+) -> Result<()> {
     let pairings = |paths| {
         inventory::pair_sidecars(paths)
             .documents
@@ -447,6 +517,11 @@ impl Source {
 
     fn recheck(&self, verified: &storage::Verified, category: Option<&str>) -> Result<()> {
         use IndexError::DocumentChanged as InvalidSource;
+        if let Some(category) = category {
+            self.destination(verified, category)?;
+        } else {
+            self.check_pairing(verified, None)?;
+        }
         let dir = parent(verified, &self.relative).ok_or(InvalidSource)?;
         let file_matches = |name, expected| {
             named_file(&dir, name).is_some_and(|(_, stat)| baseline::unchanged(expected, &stat))
@@ -460,11 +535,6 @@ impl Source {
                 .is_some_and(|(stat, _)| !file_matches(&notes, stat))
         {
             return Err(InvalidSource);
-        }
-        if let Some(category) = category {
-            self.destination(verified, category)?;
-        } else {
-            self.check_pairing(verified, None)?;
         }
         Ok(())
     }
