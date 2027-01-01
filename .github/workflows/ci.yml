@@ -45,6 +45,8 @@ jobs:
           print('SQLite FTS5 contentless_delete supported.')
           "
       - run: cargo build --locked
+      - name: Check synthetic Maildir fetch
+        run: python3 -IB scripts/mail/probe.py check
       - name: Check interrupted recovery with compiled CLI
         env:
           MILTON_RECOVERY_CLI: ${{ github.workspace }}/target/debug/milton
