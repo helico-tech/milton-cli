@@ -419,15 +419,18 @@ def binding_status(row, address):
                          row) or
             re.fullmatch(rf'(?:dyld cache function variant patch: \*|cache patch: ){address} = {address}', row) or
             re.fullmatch(rf'mprotect {address}->{address} to read-(?:only|write) \(.+\)', row) or
-            row.startswith(("looking for weak-def symbol '", "  using '", "  using non-weak '",
-                            "  found ", "  did not find unhidden '")))
+            re.fullmatch(r"looking for weak-def symbol '[^' ]+':|  using (?:non-weak )?'[^' ]+' in /.+|"
+                         r"  found [^' ]+ in map, using impl from /.+|"
+                         r"  did not find unhidden '[^' ]+', trying self \([^/]+\)|"
+                         r"  found use of '[^' ]+' in cache, need to override: /.+", row))
 
 
-def binding_targets(trace, images, names):
+def binding_targets(trace, images, names, aliases):
     ranges = []
     binds = []
     unrecognized = 0
-    mapped = defaultdict(set)
+    mapped = defaultdict(list)
+    alias_seen = False
     page_in = False
     image = None
     address = r'0x[0-9a-fA-F]{1,16}'
@@ -443,30 +446,31 @@ def binding_targets(trace, images, names):
             # Page-in linking lists subranges again, not new mappings.
             page_in = header[1].startswith('Setting up')
             image = None if page_in else header[2]
-            if page_in:
-                continue
-            paths = mapped[image.rsplit('/', 1)[-1]]
+            segments = set()
             if image in images:
-                require_binding(image not in paths, 'repeated mapping')
                 require_binding(header[1] != 'Kernel mapped' and
                                 (header[1] == 'Mapping' or images[image][1] == 'system'), 'invalid mapping')
-                segments = set()
-            paths.add(image)
             continue
         match = segment.fullmatch(row)
         if match and (image or page_in):
             start, end = int(match[2], 16), int(match[3], 16)
             require_binding(page_in == bool(match[4]) and start <= end, 'invalid mapping')
+            # Mapping headers precede mmap; only a segment confirms the attempt.
+            if image and not segments:
+                paths = mapped[image.rsplit('/', 1)[-1]]
+                require_binding(image not in images or image not in paths, 'repeated mapping')
+                paths.append(image)
             if image in images:
                 require_binding(match[1] not in segments, 'repeated mapping')
-                segments.add(match[1])
                 if start < end and match[1] not in ('__PAGEZERO', '__LINKEDIT'):
                     ranges.append((start, end, image))
+            segments.add(match[1])
             continue
         image = None
         page_in = False
         match = bind.fullmatch(row)
         if match:
+            alias_seen |= match[3] in aliases
             if match[3] in names:
                 binds.append((match[1], match[3], int(match[2], 16)))
             continue
@@ -476,7 +480,7 @@ def binding_targets(trace, images, names):
     ranges.sort()
     for previous, current in zip(ranges, ranges[1:]):
         require_binding(previous[1] <= current[0], 'overlapping ranges')
-    return ranges, binds, mapped, unrecognized
+    return ranges, binds, mapped, unrecognized, alias_seen or not aliases.isdisjoint(mapped)
 
 
 def binding_summary(ranges, binds, images, sources, ambiguous, pairs, incomplete):
@@ -517,13 +521,12 @@ def providers(root, expected, seen, overlaps, pairs, incomplete, diagnostic):
             verify_image(root, expected, path)
             if path.name in names:
                 images[str(path)] = (path.name, 'packaged')
-        ranges, binds, mapped, unrecognized = binding_targets(trace, images, names)
-        # A diagnostic-only alias would drop binds logged under that other leaf.
         pins = {expected.get(Path('lib') / name) for name in names}
-        incomplete |= any(p.parent == Path('lib') and sha in pins and p.name not in names and
-                          str(root / p) in mapped.get(p.name, ()) for p, sha in expected.items())
+        aliases = {p.name for p, sha in expected.items() if p.parent == Path('lib') and sha in pins} - names
+        ranges, binds, mapped, unrecognized, alias_seen = binding_targets(trace, images, names, aliases)
+        incomplete |= alias_seen
         sources = {p.name: 'main' if p == root / 'bin/tesseract' else p.name
-                   for p in seen if mapped[p.name] == {str(p)}}
+                   for p in seen if mapped[p.name] == [str(p)]}
         ambiguous = names | {p.name for p in seen if len(mapped[p.name]) > 1}
         summary = binding_summary(ranges, binds, images, sources, ambiguous, pairs, incomplete or bool(unrecognized))
         return summary + (f'; unrecognized={unrecognized}' if unrecognized else '')
@@ -1053,10 +1056,10 @@ def check_providers(root, pins, collisions, tool, dylib, rejection):
     lept = root / 'lib/libleptonica.6.dylib'
     source = rows(f'Mapping {lept}', '        __TEXT (r.x) 0x000000006000->0x000000007000')
     foreign = source.replace(str(lept).encode(), b'/unexpected/libleptonica.6.dylib')
-    main_text = '        __TEXT (r.x) 0x000000000800->0x000000001000 '
+    main_text = '        __TEXT (r.x) 0x000000000800->0x000000000C00 '
     blocks = rows(f'Kernel mapped {main}',
-                  '    __PAGEZERO (...) 0x000000000100->0x000000000900 ',
-                  main_text,
+                  '    __PAGEZERO (...) 0x000000000000->0x000000000800 ',
+                  main_text, '        __DATA (rw.) 0x000000000C00->0x000000001000 ',
                   f'Mapping {z} (slice offset=0x4000)',
                   '        __TEXT (r.x) 0x000000001000->0x000000002000',
                   f'Mapping {xz}', '        __TEXT (r.x) 0x000000002000->0x000000003000',
@@ -1068,11 +1071,11 @@ def check_providers(root, pins, collisions, tool, dylib, rejection):
     trace_ok = startup + blocks + binds + rows(
         '<tesseract/bind#1> -> 0x1000', '<tesseract/bind#2> -> missing-weak-bind',
         '<libleptonica.6.dylib/bind#0> -> 0x2010 (liblzma.5.dylib/_private)',
-        'fixup: *0x000000001100 = 0x000000001000 <tesseract/bind#0>')
+        'fixup: *0x000000000D00 = 0x000000001000 <tesseract/bind#0>')
     surprise = rows('private 0x1000 /private _private')
     orphan = rows('        __DATA (rw.) 0x000000002000->0x000000003000')
     before_xz = rows(f'Mapping {xz}')
-    empty = rows('        __DATA (rw.) 0x000000004100->0x000000004100 ')
+    empty = rows('  __DATA_CONST (rw.) 0x000000004100->0x000000004100 ')
     packaged = ('libleptonica.6.dylib->liblzma.5.dylib packaged=1 system=0 unknown=0,'
                 'main->libz.1.dylib packaged=1 system=0 unknown=0')
     complete = packaged + '; complete bindings'
@@ -1095,7 +1098,11 @@ def check_providers(root, pins, collisions, tool, dylib, rejection):
     alias_pins = {**pins, alias.relative_to(root): pins[z.relative_to(root)]}
     alias_map = rows(f'Mapping {alias}', '        __TEXT (r.x) 0x000000007000->0x000000008000')
     both = trace_ok.replace(source, source + alias_map)
-    check_incomplete(rejection, expected=alias_pins, trace=both)
+    for spelling in (b'/lib/', b'/lib/./', b'/lib//'):
+        check_incomplete(rejection, expected=alias_pins,
+                         trace=both.replace(b'/lib/libz.1.3.1', spelling + b'libz.1.3.1'))
+    check_incomplete(rejection, expected=alias_pins,
+                     trace=trace_ok + rows('<tesseract/bind#3> -> 0x1000 (libz.1.3.1.dylib/_private)'))
     check_incomplete(rejection, expected=alias_pins, first=libraries + f'dyld[7]: {alias}\n'.encode())
     original, alternate = str(z).encode(), str(alias).encode()
     alias_only = trace_ok.replace(original, alternate).replace(b'0x1000 (libz', b'0x4001 (libz')
@@ -1123,10 +1130,23 @@ def check_providers(root, pins, collisions, tool, dylib, rejection):
             (trace_ok, 0, complete),
             *((trace_ok.replace(source, replacement), 0,
                packaged.split(',')[1] + ',' + packaged.split(',')[0].replace(lept.name, 'other:1') + incomplete)
-              for replacement in (b'', foreign)),
-            (trace_ok.replace(source, source + foreign), 0, 'ambiguous:' + packaged + incomplete),
+              for replacement in (b'', foreign, rows(f'Mapping {lept}'))),
+            *((trace_ok.replace(source, source + repeat), 0, 'ambiguous:' + packaged + incomplete)
+              for repeat in (source, foreign)),
+            (trace_ok.replace(source, rows('Mapping /unexpected/libleptonica.6.dylib') + source), 0, complete),
+            (trace_ok.replace(before_xz, before_xz * 2), 0, complete),
+            (trace_ok.replace(rows('        __TEXT (r.x) 0x000000002000->0x000000003000'), b''), 0,
+             'unavailable: missing mapping'),
+            (trace_ok.replace(b'0x000000000000->0x000000000800', b'0x000000000100->0x000000000900'), 0, complete),
             (trace_ok, LookupError('private'), 'unavailable: internal'),
-            (trace_ok + rows("  did not find unhidden 'x" + "', trying self (" * 4096), 0, complete),
+            (trace_ok + rows("  did not find unhidden 'x" + "', trying self (" * 4096), 0,
+             packaged + incomplete + '; unrecognized=1'),
+            (trace_ok + rows('  found completely unfamiliar record', "looking for weak-def symbol '"), 0,
+             packaged + incomplete + '; unrecognized=2'),
+            (trace_ok + rows("looking for weak-def symbol '_x':", "  using '_x' in /private",
+                             "  using non-weak '_x' in /private", '  found _x in map, using impl from /private',
+                             "  did not find unhidden '_x', trying self (libz.1.dylib)",
+                             "  found use of '_x' in cache, need to override: /private"), 0, complete),
             (trace_ok + rows('set vm.footprint_suspend=1', 'looking for weak-def symbol _private',
                              '  using _private from libc++.dylib'), 0, packaged + incomplete + '; unrecognized=3'),
             (trace_ok.replace(b'0x2010', b'0x3000'), 0,
