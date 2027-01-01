@@ -433,10 +433,15 @@ fn unfinished_filing_blocks_other_writers_and_can_switch_to_undo() {
     );
     assert_eq!(f.snapshot(), before);
     kill_filing(&f, &first, "filing_intent_recorded", true);
-    assert_eq!(
-        apply_filing(w, b, s, &first.plan_id).unwrap_err().code(),
-        "filing_in_progress"
-    );
+    for error in [
+        apply_filing(w, b, s, &first.plan_id).unwrap_err(),
+        apply_filing(w, b, s, &second.plan_id).unwrap_err(),
+        refresh_index(w, b, s).unwrap_err(),
+    ] {
+        assert_eq!(error.code(), "filing_in_progress");
+        let message = error.to_string();
+        assert!(message.contains("milton filing undo") && !message.contains("milton filing apply"));
+    }
     assert_eq!(undo_filing(w, b, s, &first.plan_id).unwrap().moves.len(), 1);
     assert_eq!(list_filing(w, b, s).unwrap()[0].state, FilingState::Undone);
     let before_new_plan = f.snapshot();

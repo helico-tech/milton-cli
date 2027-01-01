@@ -15,6 +15,7 @@ Commands:
   docs      Inspect documents without changing them
   index     Manage a local index for verified synthetic storage
   filing    Plan, approve, apply and undo filing in a synthetic archive
+  mail      Inspect local mail without writing or accessing a mailbox
   rule      Evaluate owner-written filing rules without changing anything
   storage   Check existing storage without changing it
   init      Create milton.toml in an existing directory without overwriting it
@@ -417,6 +418,37 @@ Options:
       --state <PRIVATE_EXTERNAL_DIRECTORY>
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
+```
+
+## `milton mail --help`
+
+```text
+Inspect local mail without writing or accessing a mailbox
+
+Usage: milton mail [OPTIONS] <COMMAND>
+
+Commands:
+  inspect  Report headers, body types and attachments in one local EML file
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  Print machine-readable results to stdout
+  -h, --help  Print help
+```
+
+## `milton mail inspect --help`
+
+```text
+Report headers, body types and attachments in one local EML file
+
+Usage: milton mail inspect [OPTIONS] <FILE.EML>
+
+Arguments:
+  <FILE.EML>
+
+Options:
+      --json  Print machine-readable results to stdout
+  -h, --help  Print help
 ```
 
 ## `milton rule --help`

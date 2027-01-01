@@ -68,6 +68,14 @@ grep -Fq '"path":"archive/invoice/nota.txt","sidecar":"archive/invoice/nota.txt.
 grep -Fxq "Undone plan: $plan" "$tmp/filing-output"
 grep -Fxq "undone $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-output"
 test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 9)."
+run_example 'Inspect a synthetic mail file' > "$tmp/mail-output"
+cat "$tmp/mail-output"
+grep -Fq '"subject":["Synthetic example"]' "$tmp/mail-output"
+grep -Fq '"has_text_body":true,"has_html_body":false' "$tmp/mail-output"
+grep -Fq '"name":"sample.bin"' "$tmp/mail-output"
+grep -Fq '"decoded":{"size":3,"sha256":"98ea6e4f216f2fb4b69fff9b3a44842c38686ca685f3f55dc48c5d3fb1107be4"}' "$tmp/mail-output"
+grep -Fq '"problems":[]' "$tmp/mail-output"
+
 if scripts/demo.sh "$tmp" > "$tmp/demo-out" 2> "$tmp/demo-error"; then
     echo 'Demo failed to reject an existing path' >&2
     exit 1

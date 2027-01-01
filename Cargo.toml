@@ -10,7 +10,9 @@ repository = "https://github.com/helico-tech/milton-cli"
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+encodify = { version = "1.0.4", default-features = false }
 getrandom = "0.4"
+mail-parser = { version = "=1.1.2", default-features = false, features = ["full_encoding"] }
 mlua = { version = "0.12.3", default-features = false, features = ["lua55", "vendored"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustix = { version = "1", features = ["fs", "process"] }

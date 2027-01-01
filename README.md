@@ -257,6 +257,24 @@ List prints one line per plan in recording order (`[{"state":"proposed","plan":{
 
 Apply and undo do not refresh search. Apply other approved plans from the same generation before running `milton index refresh` to publish the new locations. The `<category>/<file name>` layout can still change in a later version. Keep access to the CLI and its store private and use only quiescent synthetic storage. Milton does not protect against hostile changes during an operation or promise recovery from power loss beyond its sync calls. Undo is not a backup. See [filing limits](docs/security.md#proposal-and-approval).
 
+## Inspect a synthetic mail file
+
+`milton mail inspect <file.eml> [--json]` reports the exact file's size and SHA-256, decoded headers, body types (not body text), and attachment and inline-part evidence. It does not need a workspace or access a mailbox. Try it with a generated message:
+
+```sh
+demo=$(mktemp -d)
+demo=$(cd "$demo" && pwd -P)
+trap 'rm -rf "$demo"' EXIT
+printf '%s\n' 'Subject: Synthetic example' 'Content-Type: multipart/mixed; boundary=example' \
+  '' '--example' 'Content-Type: text/plain' '' 'A synthetic message.' \
+  '--example' 'Content-Type: application/octet-stream' \
+  'Content-Disposition: attachment; filename=sample.bin' \
+  'Content-Transfer-Encoding: base64' '' 'aGkK' '--example--' > "$demo/example.eml"
+cargo run --quiet --locked -- mail inspect "$demo/example.eml" --json
+```
+
+Each header is an array in occurrence order: missing is `[]`, and an empty field is `[""]`. Part positions start at `[1]` for the root and append one-based child numbers, including a forwarded message's own root. Hashes of parts cover transfer-decoded bytes, with no charset conversion. A body part of another type, such as a calendar invitation, is listed among the parts. Problems have a position too: a damaged listed part has `decoded: null`, and a damaged body may have only a problem entry. A report with problems still exits 0 and is not evidence that the mail was complete. Refusals (including non-mail input and limits) exit nonzero; with `--json` their fixed error codes are on stderr. See [mail inspection limits](docs/security.md#local-mail-inspection).
+
 ## Development
 
 ```sh
@@ -266,7 +284,7 @@ cargo test --locked
 scripts/docs.sh
 ```
 
-The docs check runs the quickstart and the synthetic filing example in temporary storage and compares two renders of CLI help, including nested commands, with the committed reference. Regenerate it with `scripts/docs.sh --write`.
+The docs check runs the quickstart, synthetic filing and synthetic mail examples in temporary storage and compares two renders of CLI help, including nested commands, with the committed reference. Regenerate it with `scripts/docs.sh --write`.
 
 CI uses the ordinary compiled CLI only to observe the test-only recovery in both directions. The test captures an external `baseline` before append intent and a second one before compensation on the same generated fixture. It runs `doctor` twice after each killed writer and after each retry. Intent alone yields no differences, the synced stage appears as an added file, and publication changes the sidecar relative to that direction's baseline. After compensation, `doctor` must also report a clean result against the original baseline. This is read-only byte and path evidence. Separately, the rehearsal checks publication provenance and holds the original open from the first baseline to verify that an identical-byte replacement cannot pass as preservation. It also verifies that ordinary `index status` and `index inspect` reject rehearsal schema 5.
 
