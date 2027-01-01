@@ -284,12 +284,19 @@ fn import_bytes(
         Some(record) => record,
         None => {
             let message = plan(v, inspection, &payloads, &inline_images)?;
-            if db
-                .prepare("SELECT 1 FROM mail_imports WHERE folder=? AND outcome<>'cancelled'")?
-                .exists([&message.folder])?
+            // Folder names end in these eight digits, so only equal ones can clash.
+            let mut folders = db.prepare(
+                "SELECT folder FROM mail_imports \
+                 WHERE substr(sha256,1,8)=? AND outcome<>'cancelled'",
+            )?;
+            for folder in
+                folders.query_map([&message.sha256[..8]], |row| row.get::<_, String>(0))?
             {
-                return Err(MailNameCollision);
+                if names::key(&folder?) == names::key(&message.folder) {
+                    return Err(MailNameCollision);
+                }
             }
+            drop(folders);
             start(db, v, message, recheck)?
         }
     };

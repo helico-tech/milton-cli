@@ -347,7 +347,7 @@ pub fn fetch_mail(
         })
         .collect();
     match stopped {
-        Some(error) if messages.is_empty() => Err(error.into()),
+        Some(error) if messages.is_empty() && listing_errors == 0 => Err(error.into()),
         stopped => Ok(MailFetch {
             messages,
             listing_errors,

@@ -343,23 +343,29 @@ fn per_message_failures_and_partial_listings_still_report_the_other_imports() {
 
 #[test]
 fn a_message_that_cannot_be_imported_does_not_hold_back_older_mail() {
-    let m = Mailbox::new();
-    // The SHA-256 values of these two start with the same eight digits, so they share a folder name.
-    for n in [10141, 40413] {
-        let raw = format!("Subject: Same day\r\nDate: 3 Jan 2027 00:00:00 +0000\r\n\r\n{n}\r\n");
-        m.put(&format!("new/{n}"), raw.as_bytes());
-    }
-    m.put("new/old", &simple("Old", 1));
-    for expected in [
-        ["imported", "failed", "imported"],
-        ["already_imported", "failed", "already_imported"],
+    // The SHA-256 values in each pair start with the same eight digits, so their folders clash.
+    for pair in [
+        [("Same day", 10141), ("Same day", 40413)],
+        [("INVOICE", 106852), ("Invoice", 30090)],
     ] {
-        let out = m.fetch().arg("--json").output().unwrap();
-        assert_eq!(out.status.code(), Some(1));
-        let report = parse(&out.stdout);
-        assert_eq!(statuses(&report), expected);
-        assert_eq!(report["messages"][1]["code"], "mail_name_collision");
-        success(m.cli("index", "refresh").output().unwrap());
+        let m = Mailbox::new();
+        for (subject, n) in pair {
+            let raw =
+                format!("Subject: {subject}\r\nDate: 3 Jan 2027 00:00:00 +0000\r\n\r\n{n}\r\n");
+            m.put(&format!("new/{n}"), raw.as_bytes());
+        }
+        m.put("new/old", &simple("Old", 1));
+        for expected in [
+            ["imported", "failed", "imported"],
+            ["already_imported", "failed", "already_imported"],
+        ] {
+            let out = m.fetch().arg("--json").output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            let report = parse(&out.stdout);
+            assert_eq!(statuses(&report), expected);
+            assert_eq!(report["messages"][1]["code"], "mail_name_collision");
+            success(m.cli("index", "refresh").output().unwrap());
+        }
     }
 
     // Filesystems that ignore case can treat these names as equal.
@@ -367,13 +373,19 @@ fn a_message_that_cannot_be_imported_does_not_hold_back_older_mail() {
         --x\r\nContent-Disposition: attachment; filename*=utf-8''stra%C3%9Fe.pdf\r\n\r\none\r\n\
         --x\r\nContent-Disposition: attachment; filename*=utf-8''STRA%E1%BA%9EE.pdf\r\n\r\ntwo\r\n\
         --x\r\nContent-Disposition: attachment; filename=strasse.pdf\r\n\r\nthree\r\n--x--\r\n";
+    let m = Mailbox::new();
     m.put("new/names", raw.as_bytes());
-    let report = parse(&m.fetch().arg("--json").output().unwrap().stdout);
-    assert_eq!(report["messages"][2]["status"], "imported");
-    let parts = report["messages"][2]["message"]["parts"]
+    let report = m.json_fetch();
+    assert_eq!(statuses(&report), ["imported"]);
+    let parts = report["messages"][0]["message"]["parts"]
         .as_array()
         .unwrap();
     assert!(parts.iter().all(|part| part["action"] == "saved"));
+    let names: Vec<_> = parts
+        .iter()
+        .map(|part| part["path"].as_str().unwrap().rsplit_once('/').unwrap().1)
+        .collect();
+    assert_eq!(names, ["straße.pdf", "STRAẞE (2).pdf", "strasse (3).pdf"]);
 }
 
 #[test]
@@ -580,6 +592,21 @@ fn retry_finishes_the_pending_message_before_a_newer_message() {
             .unwrap()
             .contains("same message in the listed page")
     );
+    // Listing errors are reported even if the fetch stops before handling any message.
+    m.faults(json!({"list":"partial"}));
+    m.list_output(&json!({"envelopes":[],"nextPage":null,"total":null,
+        "errors":[{"id":null,"code":null,"error":"synthetic","sources":[]}]}));
+    let out = m.fetch().arg("--json").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        parse(&out.stderr)["error"]["code"],
+        "mail_import_in_progress"
+    );
+    let report = parse(&out.stdout);
+    assert_eq!(report["listing_errors"], 1);
+    assert_eq!(report["stopped"], "mail_import_in_progress");
+    m.faults(json!({}));
+    fs::remove_file(m.root().join("list.json")).unwrap();
     assert_eq!(m.listing(), listed);
     assert_eq!(fs::read(path).unwrap(), raw);
     m.clear_calls();
