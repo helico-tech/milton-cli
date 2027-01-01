@@ -171,7 +171,11 @@ impl<'a> Locations<'a> {
             recheck()?;
             checkpoint("mail_cancel_verified");
             for name in entries.into_values() {
-                unlinkat(&stage, name, AtFlags::empty()).map_err(|_| MailIo)?;
+                match unlinkat(&stage, name, AtFlags::empty()) {
+                    // Removing a file can also remove its `._` companion.
+                    Ok(()) | Err(Errno::NOENT) => (),
+                    Err(_) => return Err(MailIo),
+                }
                 checkpoint("mail_cancel_unlinked");
             }
             sync(&stage)?;
