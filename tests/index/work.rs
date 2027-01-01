@@ -105,7 +105,7 @@ fn each_work_command_in_text_and_json() {
                 json!({"history": history.iter().cloned().map(|mut item| {
                     item["event"] = json!("version");
                     item
-                }).collect::<Vec<_>>(), "evidence": []})
+                }).collect::<Vec<_>>(), "evidence": [], "replies": []})
             );
             assert_eq!(serde_json::from_str::<Value>(&open).unwrap(), json!([]));
             assert_eq!(

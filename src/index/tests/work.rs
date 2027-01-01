@@ -65,7 +65,7 @@ fn schema_eleven_work_versions_survive_migration_without_a_case() {
     refresh_index(w, b, s).unwrap();
     {
         let db = Connection::open(s.join(STORE)).unwrap();
-        db.execute_batch("DROP TABLE work_evidence; DROP TABLE work_versions;")
+        db.execute_batch("DROP TABLE reply_sent; DROP TABLE reply_approvals; DROP TABLE reply_drafts; DROP TABLE work_evidence; DROP TABLE work_versions;")
             .unwrap();
         db.execute_batch(work::MIGRATION).unwrap();
         db.execute_batch(
@@ -82,7 +82,7 @@ fn schema_eleven_work_versions_survive_migration_without_a_case() {
         show_work(w, b, s, 1).unwrap_err().code(),
         "index_not_refreshed"
     );
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 12);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 13);
     let history = versions(w, b, s, 1);
     assert_eq!(history.len(), 2);
     assert!(history.iter().all(|version| version.case.is_none()));
@@ -140,7 +140,7 @@ fn killed_work_commit_keeps_prior_version_after_recovery() {
     assert!(list_work(w, b, s, false, None).unwrap().is_empty());
 }
 
-fn recover_work_commit(w: &Path, b: &Path, s: &Path) {
+pub(super) fn recover_work_commit(w: &Path, b: &Path, s: &Path) {
     if let Some(cli) = std::env::var_os("MILTON_RECOVERY_CLI") {
         let cli = Path::new(&cli);
         assert!(cli.is_absolute());
@@ -156,7 +156,7 @@ fn recover_work_commit(w: &Path, b: &Path, s: &Path) {
         assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
-            serde_json::json!({"schema_version":12,"recovered":true})
+            serde_json::json!({"schema_version":13,"recovered":true})
         );
     } else {
         assert!(recover_index(w, b, s).unwrap().recovered);
@@ -231,7 +231,7 @@ fn refresh_from_schema_ten_preserves_operational_records() {
         "index_not_refreshed"
     );
     assert_eq!(f.snapshot(), before);
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 12);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 13);
     assert_eq!(fixture::snapshot(&archive), sources);
     let current = crate::inspect_index(w, b, s).unwrap();
     assert_ne!(current.generation, old.generation);

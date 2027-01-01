@@ -67,7 +67,7 @@ grep -Fxq "applied $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-outp
 grep -Fq '"path":"archive/invoice/nota.txt","sidecar":"archive/invoice/nota.txt.md"' "$tmp/filing-output"
 grep -Fxq "Undone plan: $plan" "$tmp/filing-output"
 grep -Fxq "undone $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-output"
-test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 12)."
+test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 13)."
 run_example 'Inspect and import a synthetic mail file' > "$tmp/mail-output"
 cat "$tmp/mail-output"
 grep -Fq '"subject":["Synthetic example"]' "$tmp/mail-output"
@@ -117,6 +117,16 @@ test "$(grep -Ec '^  "mail/undated/Statement delivery \([0-9a-f]{8}\)/second.txt
 for subject in 'Please send two statements' 'Statement delivery' 'Statement redelivery'; do
     grep -Eq "^    imported message \"mail/undated/$subject \([0-9a-f]{8}\)/message.eml\" \(SHA-256 [0-9a-f]{64}\)$" "$tmp/work-output"
 done
+
+for state in draft approved sent; do
+    grep -Fxq "Reply #1 for work #1: $state (newest) — \"Both statements\"" "$tmp/work-output"
+done
+grep -Eq '^Drafted: .+Z$' "$tmp/work-output"
+grep -Eq '^Approved: .+Z$' "$tmp/work-output"
+grep -Eq '^Sent recorded: .+Z$' "$tmp/work-output"
+grep -Fxq '  Documents and recipients match; text matches.' "$tmp/work-output"
+grep -Fxq '  From (as stated): ["owner@example.test"]' "$tmp/work-output"
+grep -Fxq '  Date (as stated): "Fri, 01 Jan 2027 00:00:00 +0000"' "$tmp/work-output"
 
 if scripts/demo.sh "$tmp" > "$tmp/demo-out" 2> "$tmp/demo-error"; then
     echo 'Demo failed to reject an existing path' >&2

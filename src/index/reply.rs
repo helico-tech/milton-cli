@@ -1,0 +1,591 @@
+use super::{
+    IndexError, Result, StoreMode, commit_checkpoint, mail_intake, with_checked_store, with_store,
+    work,
+};
+use crate::{MailBytes, MailPartAction, mail, storage};
+use mail_parser::{HeaderForm, HeaderName};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, io::Read, path::Path};
+
+pub(super) const MIGRATION: &str = "
+    CREATE TABLE reply_drafts (
+        number INTEGER PRIMARY KEY CHECK(number BETWEEN 1 AND 4294967295),
+        work_number INTEGER NOT NULL,
+        work_version INTEGER NOT NULL,
+        content TEXT NOT NULL,
+        recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+        FOREIGN KEY (work_number,work_version) REFERENCES work_versions(number,version)
+    ) STRICT;
+    CREATE INDEX reply_work ON reply_drafts(work_number,number);
+    CREATE TABLE reply_approvals (
+        number INTEGER PRIMARY KEY REFERENCES reply_drafts(number),
+        recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    ) STRICT;
+    CREATE TABLE reply_sent (
+        number INTEGER PRIMARY KEY REFERENCES reply_approvals(number),
+        import_sequence INTEGER NOT NULL UNIQUE REFERENCES mail_imports(sequence),
+        evidence TEXT NOT NULL,
+        recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+    ) STRICT;
+    PRAGMA user_version=13;";
+
+const REPLY_TEXT_LIMIT: usize = 64 * 1024;
+const COUNT_LIMIT: usize = 32;
+
+pub struct ReplyDraft<'a> {
+    pub recipients: &'a [String],
+    pub subject: &'a str,
+    pub text: &'a str,
+    pub files: &'a [&'a Path],
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ReplyContent {
+    pub recipients: Vec<String>,
+    pub subject: String,
+    pub text: String,
+    pub documents: Vec<ReplyDocument>,
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReplyDocument {
+    pub path: String,
+    pub size: i64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyState {
+    Draft,
+    Approved,
+    Sent,
+}
+
+impl ReplyState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Draft => "draft",
+            Self::Approved => "approved",
+            Self::Sent => "sent",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyTextCheck {
+    Matched,
+    HtmlOnly,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ReplyMessage {
+    pub path: String,
+    pub bytes: MailBytes,
+    pub subjects: Vec<String>,
+    /// From and Date are claims in the message, not verified identities or times.
+    pub from: Vec<String>,
+    pub date: Option<String>,
+    pub text_check: ReplyTextCheck,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SentReply {
+    #[serde(flatten)]
+    pub message: ReplyMessage,
+    pub recorded_at: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReplyReport {
+    pub number: u32,
+    pub work_number: u32,
+    pub newest: bool,
+    pub state: ReplyState,
+    #[serde(flatten)]
+    pub content: ReplyContent,
+    pub drafted_at: String,
+    pub approved_at: Option<String>,
+    pub sent: Option<SentReply>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ReplySummary {
+    pub number: u32,
+    pub work_number: u32,
+    pub newest: bool,
+    pub state: ReplyState,
+    pub subject: String,
+    pub text_check: Option<ReplyTextCheck>,
+}
+
+#[derive(Debug)]
+pub struct ReplyMismatch {
+    pub documents_differ: bool,
+    pub recipients_differ: bool,
+    pub text_differs: bool,
+    pub html_only: bool,
+    pub approved_subject: String,
+    pub message_subjects: Vec<String>,
+}
+
+impl std::fmt::Display for ReplyMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let fields = [
+            (self.documents_differ, "documents"),
+            (self.recipients_differ, "recipients"),
+            (self.text_differs, "text"),
+        ];
+        let differences: Vec<_> = fields
+            .into_iter()
+            .filter_map(|(differs, field)| differs.then_some(field))
+            .collect();
+        write!(
+            f,
+            "Message does not match the approved reply: {}.",
+            differences.join(", ")
+        )?;
+        if self.message_subjects != [self.approved_subject.as_str()] {
+            write!(
+                f,
+                " Approved subject: {:?}; message subjects: {:?}.",
+                self.approved_subject, self.message_subjects
+            )?;
+        }
+        if self.html_only {
+            f.write_str(" Text was not compared (HTML only).")?;
+        }
+        f.write_str(" You can still keep the message as evidence with `milton work link`.")
+    }
+}
+
+const SELECT: &str = "SELECT d.number, d.work_number, d.content, d.recorded_at,
+    NOT EXISTS (SELECT 1 FROM reply_drafts newer WHERE newer.work_number=d.work_number AND newer.number>d.number),
+    a.recorded_at, s.evidence, s.recorded_at
+    FROM reply_drafts d LEFT JOIN reply_approvals a USING(number) LEFT JOIN reply_sent s USING(number)";
+
+fn decode<T: serde::de::DeserializeOwned>(row: &Row<'_>, column: usize) -> rusqlite::Result<T> {
+    serde_json::from_str(row.get_ref(column)?.as_str()?).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            column,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
+fn row(r: &Row<'_>) -> rusqlite::Result<ReplyReport> {
+    let approved_at: Option<String> = r.get(5)?;
+    let sent = match r.get(7)? {
+        Some(recorded_at) => Some(SentReply {
+            message: decode(r, 6)?,
+            recorded_at,
+        }),
+        None => None,
+    };
+    let state = match (&approved_at, &sent) {
+        (_, Some(_)) => ReplyState::Sent,
+        (Some(_), None) => ReplyState::Approved,
+        _ => ReplyState::Draft,
+    };
+    Ok(ReplyReport {
+        number: r.get(0)?,
+        work_number: r.get(1)?,
+        content: decode(r, 2)?,
+        drafted_at: r.get(3)?,
+        newest: r.get(4)?,
+        approved_at,
+        sent,
+        state,
+    })
+}
+
+fn load(db: &Connection, number: u32) -> Result<ReplyReport> {
+    db.query_row(&format!("{SELECT} WHERE d.number=?"), [number], row)
+        .optional()?
+        .ok_or(IndexError::ReplyNotFound)
+}
+
+fn ready(schema: u32) -> Result<()> {
+    (schema >= 13).then_some(()).ok_or(IndexError::NotRefreshed)
+}
+
+fn write(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    checkpoint: &str,
+    change: impl FnOnce(&Connection, &storage::Verified) -> Result<(u32, bool)>,
+) -> Result<ReplyReport> {
+    with_checked_store(
+        workspace,
+        binding,
+        state,
+        StoreMode::Write,
+        |db, schema, verified, recheck| {
+            ready(schema)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let (number, changed) = change(&tx, verified)?;
+            let report = load(&tx, number)?;
+            if changed {
+                recheck()?;
+                commit_checkpoint(tx, checkpoint)?;
+            }
+            Ok(report)
+        },
+    )
+    .map(|(report, _)| report)
+}
+
+fn valid_address(address: &str) -> bool {
+    address.len() <= 254
+        && address.split_once('@').is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty() && !domain.contains('@'))
+        && !address.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | ';' | ':' | '(' | ')' | '"' | '\\' | '\u{061c}' | '\u{200e}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+}
+
+fn observe(verified: &storage::Verified, path: &Path) -> Result<ReplyDocument> {
+    let (path, size, sha256) = work::observe(verified, path)?;
+    Ok(ReplyDocument { path, size, sha256 })
+}
+
+/// Read one explicit UTF-8 reply body without following links.
+pub fn read_reply_text(path: &Path) -> Result<String> {
+    let file = storage::explicit_file(path, None).ok_or(IndexError::InvalidReplyTextFile)?;
+    let mut text = String::new();
+    file.take(REPLY_TEXT_LIMIT as u64 + 1)
+        .read_to_string(&mut text)
+        .map_err(|_| IndexError::InvalidReplyTextFile)?;
+    if text.len() > REPLY_TEXT_LIMIT {
+        return Err(IndexError::InvalidReplyTextFile);
+    }
+    Ok(text)
+}
+
+/// Record a proposed reply to a work item, reading the selected archive files (if any).
+pub fn draft_reply(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    work_number: u32,
+    draft: ReplyDraft<'_>,
+) -> Result<ReplyReport> {
+    if !(1..=COUNT_LIMIT).contains(&draft.recipients.len())
+        || draft.files.len() > COUNT_LIMIT
+        || draft
+            .recipients
+            .iter()
+            .any(|address| !valid_address(address))
+        || draft.subject.trim().is_empty()
+        || draft.subject.len() > 1024
+        || draft.subject.contains(['\n', '\r', '\0'])
+        || draft.text.len() > REPLY_TEXT_LIMIT
+        || draft.text.trim().is_empty()
+    {
+        return Err(IndexError::InvalidReplyDraft);
+    }
+    write(
+        workspace,
+        binding,
+        state,
+        "reply_draft_commit",
+        |db, verified| {
+            let version: u32 = db.query_row("SELECT version FROM work_versions WHERE number=? ORDER BY version DESC LIMIT 1", [work_number], |r| r.get(0)).optional()?.ok_or(IndexError::WorkNotFound)?;
+            let content = ReplyContent {
+                recipients: draft.recipients.to_vec(),
+                subject: draft.subject.into(),
+                text: draft.text.into(),
+                documents: draft
+                    .files
+                    .iter()
+                    .map(|path| observe(verified, path))
+                    .collect::<Result<_>>()?,
+            };
+            let content = serde_json::to_string(&content).map_err(|_| IndexError::Database)?;
+            let number = db.query_one("INSERT INTO reply_drafts(work_number,work_version,content) VALUES (?,?,?) RETURNING number", (work_number, version, content), |r| r.get(0))?;
+            Ok((number, true))
+        },
+    )
+}
+
+/// Approve the newest draft only, after reading its exact document bytes again.
+pub fn approve_reply(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    number: u32,
+) -> Result<ReplyReport> {
+    write(
+        workspace,
+        binding,
+        state,
+        "reply_approve_commit",
+        |db, verified| {
+            let reply = load(db, number)?;
+            if reply.approved_at.is_some() {
+                return Ok((number, false));
+            }
+            if !reply.newest {
+                return Err(IndexError::OlderReplyDraft);
+            }
+            for document in &reply.content.documents {
+                let live = observe(verified, Path::new(&document.path))
+                    .map_err(|_| IndexError::ReplyDocumentChanged)?;
+                if live != *document {
+                    return Err(IndexError::ReplyDocumentChanged);
+                }
+            }
+            db.execute("INSERT INTO reply_approvals(number) VALUES (?)", [number])?;
+            Ok((number, true))
+        },
+    )
+}
+
+fn same_addresses(expected: &[String], actual: &[String]) -> bool {
+    let fold = |addresses: &[String]| {
+        addresses
+            .iter()
+            .map(|address| address.to_lowercase())
+            .collect::<BTreeSet<_>>()
+    };
+    fold(expected) == fold(actual)
+}
+
+fn normalized_text(text: &str) -> String {
+    let mut normalized = String::new();
+    for word in text.split_whitespace() {
+        if !normalized.is_empty() {
+            normalized.push(' ');
+        }
+        normalized.push_str(word);
+    }
+    normalized
+}
+
+fn compare(
+    raw: &[u8],
+    reply: &ReplyContent,
+    imported: &mail_intake::ImportedMessage,
+    path: String,
+    bytes: MailBytes,
+) -> Result<ReplyMessage> {
+    let message = mail::parse(raw)?;
+    let mut subjects = Vec::new();
+    let mut to = Vec::new();
+    let mut from = Vec::new();
+    let mut date = None;
+    let mut bad_recipients = false;
+    for header in message.headers().iter() {
+        match header.name() {
+            HeaderName::Subject => {
+                subjects.push(header.value().as_text().unwrap_or_default().into())
+            }
+            HeaderName::To | HeaderName::Cc | HeaderName::From => {
+                let sender = header.name() == HeaderName::From;
+                let parsed = header.parse_as(HeaderForm::Addresses);
+                if let Some(addresses) = parsed.value().as_address() {
+                    for mailbox in addresses.mailboxes() {
+                        if let Some(address) = mailbox.address().filter(|address| {
+                            if sender {
+                                !address.is_empty()
+                            } else {
+                                valid_address(address)
+                            }
+                        }) {
+                            (if sender { &mut from } else { &mut to }).push(address.to_owned());
+                        } else if !sender {
+                            bad_recipients = true;
+                        }
+                    }
+                } else if !sender {
+                    bad_recipients = true;
+                }
+            }
+            HeaderName::Date
+                if date.is_none()
+                    && header
+                        .parse_as(HeaderForm::Date)
+                        .value()
+                        .as_datetime()
+                        .is_some_and(|date| date.is_valid()) =>
+            {
+                date = header.value().as_text().map(str::to_owned);
+            }
+            _ => (),
+        }
+    }
+    let mut expected = reply
+        .documents
+        .iter()
+        .map(|doc| (doc.size, doc.sha256.as_str()))
+        .collect::<Vec<_>>();
+    let mut actual = Vec::new();
+    for part in &imported.parts {
+        if matches!(part.action, MailPartAction::Saved | MailPartAction::Reused) {
+            let bytes = part.decoded.as_ref().ok_or(IndexError::Database)?;
+            actual.push((bytes.size as i64, bytes.sha256.as_str()));
+        }
+    }
+    expected.sort_unstable();
+    actual.sort_unstable();
+    let normalized = normalized_text(&reply.text);
+    let mut matched = false;
+    let (plain, html) = mail::reply_bodies(&message, |body| {
+        matched = matched || normalized_text(body).contains(&normalized);
+    });
+    let html_only = !plain && html;
+    // An incomplete MIME tree cannot establish that no attachments are missing or extra.
+    let documents_differ = actual != expected || !imported.problems.is_empty();
+    let recipients_differ = bad_recipients || !same_addresses(&reply.recipients, &to);
+    let text_differs = !matched && !html_only;
+    if documents_differ || recipients_differ || text_differs {
+        return Err(IndexError::ReplyMismatch(ReplyMismatch {
+            documents_differ,
+            recipients_differ,
+            text_differs,
+            html_only,
+            approved_subject: reply.subject.clone(),
+            message_subjects: subjects,
+        }));
+    }
+    let text_check = if html_only {
+        ReplyTextCheck::HtmlOnly
+    } else {
+        ReplyTextCheck::Matched
+    };
+    Ok(ReplyMessage {
+        path,
+        bytes,
+        subjects,
+        from,
+        date,
+        text_check,
+    })
+}
+
+/// Record the selected completed import only if its live EML matches this approved reply.
+pub fn mark_reply_sent(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    number: u32,
+    path: &Path,
+) -> Result<ReplyReport> {
+    write(
+        workspace,
+        binding,
+        state,
+        "reply_sent_commit",
+        |db, verified| {
+            let reply = load(db, number)?;
+            if reply.approved_at.is_none() {
+                return Err(IndexError::ReplyNotApproved);
+            }
+            let (sequence, imported) =
+                mail_intake::completed_at(db, path)?.ok_or(IndexError::ReplyImportNotFound)?;
+            let (path, _, raw) = work::observe_file(verified, path, |file, stat| {
+                if stat.st_size != imported.size as i64 || imported.size > mail::FILE_LIMIT {
+                    return None;
+                }
+                let mut raw = Vec::new();
+                file.take(imported.size as u64 + 1)
+                    .read_to_end(&mut raw)
+                    .ok()?;
+                Some(raw)
+            })
+            .map_err(|_| IndexError::ReplyMessageChanged)?;
+            let bytes = MailBytes::of(&raw);
+            if bytes.size != imported.size || bytes.sha256 != imported.sha256 {
+                return Err(IndexError::ReplyMessageChanged);
+            }
+            let previous: Option<i64> = db
+                .query_row(
+                    "SELECT import_sequence FROM reply_sent WHERE number=?",
+                    [number],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(previous) = previous {
+                return if previous == sequence {
+                    Ok((number, false))
+                } else {
+                    Err(IndexError::ReplyAlreadySent)
+                };
+            }
+            if db
+                .prepare("SELECT 1 FROM reply_sent WHERE import_sequence=?")?
+                .exists([sequence])?
+            {
+                return Err(IndexError::ReplyMessageUsed);
+            }
+            let message = compare(&raw, &reply.content, &imported, path, bytes)?;
+            let evidence = serde_json::to_string(&message).map_err(|_| IndexError::Database)?;
+            db.execute(
+                "INSERT INTO reply_sent(number,import_sequence,evidence) VALUES (?,?,?)",
+                (number, sequence, evidence),
+            )?;
+            Ok((number, true))
+        },
+    )
+}
+
+/// Show the complete proposed reply, its approval and any matching sent evidence.
+pub fn show_reply(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    number: u32,
+) -> Result<ReplyReport> {
+    with_store(workspace, binding, state, false, |db, schema, _| {
+        ready(schema)?;
+        load(db, number)
+    })
+}
+
+/// List replies in recording order, optionally matching a literal case-insensitive substring.
+pub fn list_replies(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    find: Option<&str>,
+) -> Result<Vec<ReplySummary>> {
+    with_store(workspace, binding, state, false, |db, schema, _| {
+        ready(schema)?;
+        summaries(db, None, find)
+    })
+}
+
+pub(super) fn summaries(
+    db: &Connection,
+    work_number: Option<u32>,
+    find: Option<&str>,
+) -> Result<Vec<ReplySummary>> {
+    let find = find.map(str::to_lowercase);
+    let mut stmt = db.prepare(&format!(
+        "{SELECT} WHERE (?1 IS NULL OR d.work_number=?1) ORDER BY d.number"
+    ))?;
+    let mut replies = Vec::new();
+    for reply in stmt.query_map([work_number], row)? {
+        let reply = reply?;
+        let c = reply.content;
+        if let Some(find) = &find
+            && ![c.subject.as_str(), &c.text]
+                .into_iter()
+                .chain(c.recipients.iter().map(String::as_str))
+                .chain(c.documents.iter().map(|doc| doc.path.as_str()))
+                .any(|value| value.to_lowercase().contains(find))
+        {
+            continue;
+        }
+        replies.push(ReplySummary {
+            number: reply.number,
+            work_number: reply.work_number,
+            newest: reply.newest,
+            state: reply.state,
+            subject: c.subject,
+            text_check: reply.sent.map(|sent| sent.message.text_check),
+        });
+    }
+    Ok(replies)
+}

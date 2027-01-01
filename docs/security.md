@@ -78,6 +78,12 @@ Retry or undo checks both recorded locations and requires the recorded identity 
 
 Before delegation, enforce OS-level restrictions on filesystem, credentials, processes and network. An agent with an unrestricted shell can bypass CLI policy. Deny delegation where isolation cannot be enforced. Restrict each grant to explicit operations, resources and limits; revocation must prevent further execution. External orchestrators never acquire approval authority by scheduling a command.
 
+## Reply approval and sent evidence
+
+Keep access to reply approval and the private index restricted to the owner. Drafts retain addresses, subjects and text in the database and backups. Approval binds the exact proposal and checks each document path against the recorded size and SHA-256. A changed, missing or unsafe file requires a new draft. Draft and sent evidence follow the archive read checks for work; concurrent changes can escape these checks, so use quiescent storage. Reply commands never send, write the archive or change a work item.
+
+The owner selects a completed import and Milton checks the live EML against its recorded bytes. Milton compares decoded attachments as classified by import (an incomplete MIME inspection cannot establish an exact attachment set), To and Cc addresses and decoded plain text, or explicitly reports that an HTML-only body was not compared. Output escapes terminal controls and bidirectional characters in untrusted fields. `sent` is matching evidence, not proof of sending, direction or delivery. From and Date are claims in the message, not authentication or a clock reading by Milton. Even a received message can match if it has the same recipients, documents and text; Milton does not know the owner’s address. There is no override for differences that fail the match.
+
 ## Pure filing rules
 
 Run only rules you wrote yourself, against disposable synthetic data. `rule preview` and `rule diff` open only the explicitly named observation and Lua source files, which must be single-link regular files without symlink components. Neither command consults a workspace or state or writes anything. Keep those files and their paths trusted and unchanged during reads; reads can update access times. A rule sees the supplied document text and file name as data, together with the allowed categories and observation evidence. It can return one allowed category name (1–32 lowercase ASCII letters) or nothing, never choose a final path, perform a change or approve one. Milton attaches the evidence; the rule cannot supply or override it.

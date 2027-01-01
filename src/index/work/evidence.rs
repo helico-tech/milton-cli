@@ -1,11 +1,11 @@
 use super::{IndexError, Result, WorkVersion, check_number, history, ready};
 use crate::{
     baseline,
-    index::{StoreMode, commit_checkpoint, mail_intake, with_checked_store, with_store},
+    index::{StoreMode, commit_checkpoint, mail_intake, reply, with_checked_store, with_store},
     storage,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior};
-use rustix::fs::fstat;
+use rustix::fs::{Stat, fstat};
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
 
@@ -59,6 +59,7 @@ pub struct LinkedEvidence {
 pub struct WorkReport {
     pub history: Vec<WorkEvent>,
     pub evidence: Vec<LinkedEvidence>,
+    pub replies: Vec<reply::ReplySummary>,
 }
 
 pub enum WorkEvidenceChange<'a> {
@@ -167,6 +168,11 @@ pub fn show_work(
         Ok(WorkReport {
             history: events.into_iter().map(|(_, event)| event).collect(),
             evidence: evidence.into_iter().map(|(_, file)| file).collect(),
+            replies: if schema >= 13 {
+                reply::summaries(db, Some(number), None)?
+            } else {
+                Vec::new()
+            },
         })
     })
 }
@@ -225,7 +231,15 @@ pub fn change_work_evidence(
     }).map(|(value, _)| value)
 }
 
-fn observe(verified: &storage::Verified, path: &Path) -> Result<(String, i64, String)> {
+pub(crate) fn observe(verified: &storage::Verified, path: &Path) -> Result<(String, i64, String)> {
+    observe_file(verified, path, baseline::hash_file)
+}
+
+pub(crate) fn observe_file<T>(
+    verified: &storage::Verified,
+    path: &Path,
+    read: impl FnOnce(&std::fs::File, &Stat) -> Option<T>,
+) -> Result<(String, i64, T)> {
     let bad = IndexError::InvalidWorkFile;
     if !path
         .file_name()
@@ -259,10 +273,16 @@ fn observe(verified: &storage::Verified, path: &Path) -> Result<(String, i64, St
     if held.st_nlink != 1 || (held.st_dev, held.st_ino) == (marker.st_dev, marker.st_ino) {
         return Err(bad);
     }
-    let sha256 = baseline::hash_file(&file, &held).ok_or(IndexError::InvalidWorkFile)?;
+    let value = read(&file, &held).ok_or(IndexError::InvalidWorkFile)?;
+    if !baseline::unchanged(
+        &held,
+        &fstat(&file).map_err(|_| IndexError::InvalidWorkFile)?,
+    ) {
+        return Err(bad);
+    }
     let (now, _) = observe_entry().ok_or(IndexError::InvalidWorkFile)?;
     if !baseline::unchanged(&held, &now) {
         return Err(bad);
     }
-    Ok((path.to_owned(), held.st_size, sha256))
+    Ok((path.to_owned(), held.st_size, value))
 }

@@ -17,6 +17,7 @@ Commands:
   filing    Plan, approve, apply and undo filing in a synthetic archive
   mail      Inspect or import synthetic mail without changing a mailbox
   work      Track administrative work and inspect its history
+  reply     Draft, approve and verify replies without sending mail
   rule      Evaluate owner-written filing rules without changing anything
   storage   Check existing storage without changing it
   init      Create milton.toml in an existing directory without overwriting it
@@ -754,6 +755,139 @@ Options:
       --note <NOTE>
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
+```
+
+## `milton reply --help`
+
+```text
+Draft, approve and verify replies without sending mail
+
+Usage: milton reply [OPTIONS] <COMMAND>
+
+Commands:
+  draft    Record an immutable proposed reply for a work item
+  show     Show the exact proposed reply and any approval and sent evidence
+  approve  Approve the newest draft after rechecking its documents; do not send it
+  sent     Record a matching imported message as sent evidence
+  list     List replies and their states in recording order
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  Print machine-readable results to stdout
+  -h, --help  Print help
+```
+
+## `milton reply draft --help`
+
+```text
+Record an immutable proposed reply for a work item
+
+Usage: milton reply draft [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --to <TO> --subject <SUBJECT> --text <TEXT> <WORKSPACE> <WORK_NUMBER>
+
+Arguments:
+  <WORKSPACE>
+  <WORK_NUMBER>  Work number from work add or work list
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+
+      --to <TO>
+          Recipient address (repeat for additional addresses)
+      --subject <SUBJECT>
+
+      --text <TEXT>
+          Local UTF-8 file containing the proposed text
+      --file <FILE>
+          Document path from the archive root (repeat for additional documents)
+      --json
+          Print machine-readable results to stdout
+  -h, --help
+          Print help
+```
+
+## `milton reply show --help`
+
+```text
+Show the exact proposed reply and any approval and sent evidence
+
+Usage: milton reply show [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+
+Arguments:
+  <WORKSPACE>
+  <NUMBER>     Reply number from reply draft or reply list
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton reply approve --help`
+
+```text
+Approve the newest draft after rechecking its documents; do not send it
+
+Usage: milton reply approve [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+
+Arguments:
+  <WORKSPACE>
+  <NUMBER>     Reply number from reply draft or reply list
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton reply sent --help`
+
+```text
+Record a matching imported message as sent evidence
+
+Usage: milton reply sent [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --message <MESSAGE> <WORKSPACE> <NUMBER>
+
+Arguments:
+  <WORKSPACE>
+  <NUMBER>     Reply number from reply draft or reply list
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+
+      --message <MESSAGE>
+          Archive-relative message.eml path of the completed import
+      --json
+          Print machine-readable results to stdout
+  -h, --help
+          Print help
+```
+
+## `milton reply list --help`
+
+```text
+List replies and their states in recording order
+
+Usage: milton reply list [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+
+      --find <FIND>
+          Find text in recipients, subjects, bodies or document paths (case-insensitive)
+      --json
+          Print machine-readable results to stdout
+  -h, --help
+          Print help
 ```
 
 ## `milton rule --help`

@@ -78,6 +78,9 @@ A suggested action with supporting evidence, not permission or proof of completi
 **Filing Plan**:
 A **Proposal** to move an archived **File** and any paired **Sidecar** into a category folder.
 
+**Reply**:
+A proposed message for a work item, with fixed recipients, text and exact **Document** bytes. Its **Approval** and a matching **Mail Import** are distinct from the proposal and do not establish delivery.
+
 **Approval**:
 An authorised decision permitting a particular revision of a **Proposal** against particular inputs.
 

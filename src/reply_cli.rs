@@ -1,0 +1,242 @@
+use super::{
+    Cli, IndexPaths, fail, json_error, print_evidence, terminal_json, work_cli::path_text,
+    write_report,
+};
+use clap::Subcommand;
+use milton::{IndexError, ReplyReport, ReplySummary, ReplyTextCheck};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+};
+
+#[derive(Subcommand)]
+pub(super) enum Reply {
+    /// Record an immutable proposed reply for a work item.
+    Draft {
+        #[command(flatten)]
+        paths: IndexPaths,
+        /// Work number from work add or work list.
+        work_number: u32,
+        /// Recipient address (repeat for additional addresses).
+        #[arg(long, required = true)]
+        to: Vec<String>,
+        #[arg(long)]
+        subject: String,
+        /// Local UTF-8 file containing the proposed text.
+        #[arg(long)]
+        text: PathBuf,
+        /// Document path from the archive root (repeat for additional documents).
+        #[arg(long)]
+        file: Vec<PathBuf>,
+    },
+    /// Show the exact proposed reply and any approval and sent evidence.
+    Show(Number),
+    /// Approve the newest draft after rechecking its documents; do not send it.
+    Approve(Number),
+    /// Record a matching imported message as sent evidence.
+    Sent {
+        #[command(flatten)]
+        target: Number,
+        /// Archive-relative message.eml path of the completed import.
+        #[arg(long)]
+        message: PathBuf,
+    },
+    /// List replies and their states in recording order.
+    List {
+        #[command(flatten)]
+        paths: IndexPaths,
+        /// Find text in recipients, subjects, bodies or document paths (case-insensitive).
+        #[arg(long)]
+        find: Option<String>,
+    },
+}
+
+#[derive(clap::Args)]
+pub(super) struct Number {
+    #[command(flatten)]
+    paths: IndexPaths,
+    /// Reply number from reply draft or reply list.
+    number: u32,
+}
+
+pub(super) fn run(cli: &Cli, command: &Reply) -> anyhow::Result<()> {
+    let result = match command {
+        Reply::Draft {
+            paths: p,
+            work_number,
+            to,
+            subject,
+            text,
+            file,
+        } => milton::read_reply_text(text).and_then(|text| {
+            milton::draft_reply(
+                &p.workspace,
+                &p.binding,
+                &p.state,
+                *work_number,
+                milton::ReplyDraft {
+                    recipients: to,
+                    subject,
+                    text: &text,
+                    files: &file.iter().map(|file| file.as_path()).collect::<Vec<_>>(),
+                },
+            )
+        }),
+        Reply::Show(Number { paths: p, number }) => {
+            milton::show_reply(&p.workspace, &p.binding, &p.state, *number)
+        }
+        Reply::Approve(Number { paths: p, number }) => {
+            milton::approve_reply(&p.workspace, &p.binding, &p.state, *number)
+        }
+        Reply::Sent {
+            target: Number { paths: p, number },
+            message,
+        } => milton::mark_reply_sent(&p.workspace, &p.binding, &p.state, *number, message),
+        Reply::List { paths: p, find } => {
+            let items = checked(
+                cli,
+                milton::list_replies(&p.workspace, &p.binding, &p.state, find.as_deref()),
+            );
+            if cli.json {
+                return print_evidence(cli, items);
+            }
+            write_report(cli, |out| {
+                if items.is_empty() {
+                    writeln!(out, "No matching replies.")?;
+                }
+                for reply in &items {
+                    summary_line(out, reply)?;
+                }
+                Ok(())
+            });
+            return Ok(());
+        }
+    };
+    let reply = checked(cli, result);
+    if cli.json {
+        return print_evidence(cli, reply);
+    }
+    write_report(cli, |out| detail(out, reply));
+    Ok(())
+}
+
+fn checked<T>(cli: &Cli, result: Result<T, IndexError>) -> T {
+    let error = match result {
+        Ok(result) => return result,
+        Err(error) => error,
+    };
+    let message = match error {
+        IndexError::NotRefreshed => {
+            "Run `milton index refresh` to enable replies in this store.".into()
+        }
+        _ => terminal_json(&error.to_string()),
+    };
+    if cli.json {
+        json_error(error.code(), message, 1);
+    }
+    fail(
+        format_args!("Reply command failed ({}): {message}", error.code()),
+        1,
+    );
+}
+
+const HTML_ONLY: &str = "text not compared (HTML only)";
+
+pub(super) fn summary_line(out: &mut impl Write, reply: &ReplySummary) -> io::Result<()> {
+    writeln!(
+        out,
+        "Reply #{} for work #{}: {}{} — {}{}",
+        reply.number,
+        reply.work_number,
+        reply.state.as_str(),
+        if reply.newest { " (newest)" } else { "" },
+        path_text(&reply.subject),
+        if reply.text_check == Some(ReplyTextCheck::HtmlOnly) {
+            " — text not compared (HTML only)"
+        } else {
+            ""
+        }
+    )
+}
+
+fn detail(out: &mut impl Write, reply: ReplyReport) -> io::Result<()> {
+    let content = reply.content;
+    writeln!(
+        out,
+        "Reply #{} for work #{}: {}{}",
+        reply.number,
+        reply.work_number,
+        reply.state.as_str(),
+        if reply.newest { " (newest)" } else { "" }
+    )?;
+    writeln!(out, "Drafted: {}", reply.drafted_at)?;
+    if let Some(time) = reply.approved_at {
+        writeln!(out, "Approved: {time}")?;
+    }
+    for recipient in &content.recipients {
+        writeln!(out, "To: {}", path_text(recipient))?;
+    }
+    writeln!(out, "Subject: {}", path_text(&content.subject))?;
+    writeln!(out, "Text: {}", path_text(&content.text))?;
+    writeln!(out, "Documents:")?;
+    if content.documents.is_empty() {
+        writeln!(out, "  None")?;
+    }
+    for file in content.documents {
+        writeln!(
+            out,
+            "  {} ({} bytes; SHA-256 {})",
+            path_text(&file.path),
+            file.size,
+            file.sha256
+        )?;
+    }
+    if let Some(sent) = reply.sent {
+        let msg = sent.message;
+        writeln!(out, "Sent recorded: {}", sent.recorded_at)?;
+        writeln!(
+            out,
+            "  Message: {} ({} bytes; SHA-256 {})",
+            path_text(&msg.path),
+            msg.bytes.size,
+            msg.bytes.sha256
+        )?;
+        writeln!(
+            out,
+            "  Documents and recipients match; {}.",
+            match msg.text_check {
+                ReplyTextCheck::Matched => "text matches",
+                ReplyTextCheck::HtmlOnly => HTML_ONLY,
+            }
+        )?;
+        if msg.subjects != [content.subject.as_str()] {
+            writeln!(out, "  Approved subject: {}", path_text(&content.subject))?;
+            writeln!(
+                out,
+                "  Message subject(s): {}",
+                if msg.subjects.is_empty() {
+                    "missing".into()
+                } else {
+                    terminal_json(&format!("{:?}", msg.subjects))
+                }
+            )?;
+        }
+        writeln!(
+            out,
+            "  From (as stated): {}",
+            if msg.from.is_empty() {
+                "missing or unreadable".into()
+            } else {
+                terminal_json(&format!("{:?}", msg.from))
+            }
+        )?;
+        writeln!(
+            out,
+            "  Date (as stated): {}",
+            msg.date
+                .as_deref()
+                .map_or_else(|| "missing or unreadable".into(), path_text)
+        )?;
+    }
+    Ok(())
+}

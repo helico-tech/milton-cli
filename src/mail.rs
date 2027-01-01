@@ -4,7 +4,7 @@ use std::path::Path;
 
 use encodify::base64;
 use mail_parser::{
-    Encoding, HeaderForm, HeaderName, MessageParser, MessagePart, PartFlags, PartKind,
+    Encoding, HeaderForm, HeaderName, Message, MessageParser, MessagePart, PartFlags, PartKind,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -217,6 +217,11 @@ pub(crate) fn inspect_bytes(
     raw: &[u8],
     intake: &mut impl FnMut(&[usize], &[u8], Separation),
 ) -> Result<MailInspection, MailError> {
+    let message = parse(raw)?;
+    Ok(inspect_message(raw, &message, intake))
+}
+
+pub(crate) fn parse(raw: &[u8]) -> Result<Message<'_>, MailError> {
     if raw.len() > FILE_LIMIT {
         return Err(MailError::SizeLimit);
     }
@@ -252,6 +257,15 @@ pub(crate) fn inspect_bytes(
     {
         return Err(MailError::NotMessage);
     }
+    Ok(message)
+}
+
+fn inspect_message(
+    raw: &[u8],
+    message: &Message<'_>,
+    intake: &mut impl FnMut(&[usize], &[u8], Separation),
+) -> MailInspection {
+    use HeaderName::{Cc, Date, From, MessageId, Subject, To};
     let mut report = MailInspection {
         file: MailBytes::of(raw),
         headers: MailHeaders::default(),
@@ -260,7 +274,7 @@ pub(crate) fn inspect_bytes(
         parts: Vec::new(),
         problems: Vec::new(),
     };
-    for field in fields.iter() {
+    for field in message.headers().iter() {
         let values = match field.name() {
             From => &mut report.headers.from,
             To => &mut report.headers.to,
@@ -273,7 +287,7 @@ pub(crate) fn inspect_bytes(
         values.push(field.value().as_text().unwrap_or_default().into());
     }
     report.visit(message.root_part(), &mut vec![1], true, false, intake);
-    Ok(report)
+    report
 }
 
 impl MailInspection {
@@ -429,6 +443,28 @@ impl MailInspection {
             position.pop();
         }
     }
+}
+
+pub(crate) fn reply_bodies(message: &Message<'_>, mut plain: impl FnMut(&str)) -> (bool, bool) {
+    let mut has_plain = false;
+    let mut has_html = false;
+    for part in message.parts() {
+        if !matches!(separation(&part, false), Separation::Embedded) {
+            continue;
+        }
+        if part.in_text_body()
+            && (part.content_type().is_none() || part.is_content_type("text", "plain"))
+        {
+            has_plain = true;
+            if let Some((text, problems)) = part.text_checked()
+                && problems.is_empty()
+            {
+                plain(&text);
+            }
+        }
+        has_html |= part.in_html_body() && part.is_content_type("text", "html");
+    }
+    (has_plain, has_html)
 }
 
 fn intact_headers(part: &MessagePart<'_>) -> bool {

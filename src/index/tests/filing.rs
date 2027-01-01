@@ -414,7 +414,7 @@ fn unfinished_filing_blocks_other_writers_and_can_switch_to_undo() {
         let message = error.to_string();
         assert!(message.contains("milton filing apply") && message.contains("milton filing undo"));
     }
-    assert_eq!(index_status(w, b, s).unwrap().schema_version, 12);
+    assert_eq!(index_status(w, b, s).unwrap().schema_version, 13);
     assert_eq!(
         search_index(w, b, s, "notes").unwrap()[0].path,
         "archive/nota.pdf"
@@ -488,7 +488,7 @@ fn schema_eight_refresh_keeps_exact_plans_and_approvals() {
     Connection::open(s.join(STORE))
         .unwrap()
         .execute_batch(
-            "DROP TABLE work_evidence; DROP TABLE work_versions; DROP TABLE mail_imports; DROP TABLE filing_operations; PRAGMA user_version=8",
+            "DROP TABLE reply_sent; DROP TABLE reply_approvals; DROP TABLE reply_drafts; DROP TABLE work_evidence; DROP TABLE work_versions; DROP TABLE mail_imports; DROP TABLE filing_operations; PRAGMA user_version=8",
         )
         .unwrap();
     prepare_rule_child(&f, "invoice");
@@ -505,7 +505,7 @@ fn schema_eight_refresh_keeps_exact_plans_and_approvals() {
         apply_filing(w, b, s, &approved.plan_id).unwrap_err().code(),
         "index_not_refreshed"
     );
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 12);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 13);
     let listed = list_filing(w, b, s).unwrap();
     for (entry, expected) in listed.iter().zip([&approved, &proposed]) {
         assert_eq!(entry.state, FilingState::Stale);
@@ -571,7 +571,7 @@ fn schema_seven_refresh_adds_filing_without_losing_history() {
             .len(),
         1
     );
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 12);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 13);
     let after = crate::inspect_index(w, b, s).unwrap();
     assert_ne!(after.generation, view.generation);
     assert_eq!(
