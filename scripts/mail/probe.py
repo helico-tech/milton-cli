@@ -87,9 +87,18 @@ def tree(root):
     return entries
 
 
+def differences(before, after):
+    def brief(value):
+        if isinstance(value, tuple):
+            return tuple(map(brief, value))
+        return f"{len(value)} bytes {digest(value)[:12]}" if isinstance(value, bytes) else value
+    return [(key, brief(before.get(key, "absent")), brief(after.get(key, "absent")))
+            for key in {**before, **after} if before.get(key, "absent") != after.get(key, "absent")]
+
+
 def unchanged(root, before):
     after = tree(root)
-    assert before == after, "mailbox tree changed (name, entry type or bytes)"
+    assert before == after, f"mailbox tree changed: {differences(before, after)}"
 
 
 def run(cmd):
@@ -122,6 +131,7 @@ class Store:
         out = sp.run(self.fetch(program, config, **options), capture_output=True, timeout=30)
         try:
             assert out.returncode == int(error is not None), out
+            assert b"password" not in out.stdout + out.stderr, "credentials in Milton's output"
             if error == "mail_fetch_list_failed":
                 assert not out.stdout and json.loads(out.stderr)["error"]["code"] == error, out
                 return
@@ -141,6 +151,8 @@ class Store:
         messages = ledger["messages"]
         assert Counter(m["sha256"] for m in messages if m["state"] == "imported") == expected, ledger
         assert len(messages) == len(raws), ledger
+        for m in messages:
+            assert digest((self.archive / m["folder"] / "message.eml").read_bytes()) == m["sha256"], m
         sources = {digest(data): {digest(ORIGINAL), digest(FORWARD)} for data in ATTACHMENTS.values()} if raws else {}
         assert {a["sha256"]: set(a["messages"]) for a in ledger["attachments"]} == sources, ledger
         entries = tree(self.archive)
@@ -294,6 +306,11 @@ def imap_snapshot():
         return validity, int(counts[0]), rows
 
 
+def imap_unchanged(before):
+    after = imap_snapshot()
+    assert before == after, f"IMAP state changed: {before[:2]} {after[:2]} {differences(before[2], after[2])}"
+
+
 def imap(root, program, cases):
     box = root / "imap-mailbox"
     seed(box, {**MAIL, "new/arrival": ARRIVAL})
@@ -369,10 +386,10 @@ imap.sasl.plain.password.raw = "{PASSWORD}"
                 store = Store(root / "imap-store")
                 store.report(program, config, ["imported"] * len(raws))
                 store.verify(raws)
-                assert imap_snapshot() == before, "IMAP state changed"
+                imap_unchanged(before)
             with cases.prove("IMAP --limit reports another page"):
                 store.report(program, config, ["already_imported"], limit=1, more=True)
-                assert imap_snapshot() == before, "IMAP state changed"
+                imap_unchanged(before)
             rejected("wrong password", wrong)
             rejected("unknown account", account="missing")
             rejected("unknown mailbox", mailbox="missing")
