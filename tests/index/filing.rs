@@ -2,7 +2,7 @@ use super::{Fixture, fixture, snapshot};
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -53,6 +53,17 @@ impl Filing {
         cmd
     }
 
+    fn select(&mut self, path: &str) {
+        let view = self.f.success("inspect", &[]);
+        let indexed = view["occurrences"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["path"] == path)
+            .unwrap();
+        self.occurrence = indexed["occurrence_id"].as_str().unwrap().into();
+    }
+
     fn plan(&self) -> Command {
         let mut cmd = self.plan_command();
         cmd.arg("--json");
@@ -74,10 +85,244 @@ impl Filing {
     }
 
     fn approve(&self, plan: &Value) -> Command {
-        let mut cmd = self.cli("approve");
+        self.for_plan("approve", plan)
+    }
+
+    fn for_plan(&self, action: &str, plan: &Value) -> Command {
+        let mut cmd = self.cli(action);
         cmd.args(["--plan", plan["plan_id"].as_str().unwrap()]);
         cmd
     }
+}
+
+fn file_evidence(path: &Path) -> (Vec<u8>, u64, u64, std::time::SystemTime) {
+    let stat = fs::metadata(path).unwrap();
+    (
+        fs::read(path).unwrap(),
+        stat.dev(),
+        stat.ino(),
+        stat.modified().unwrap(),
+    )
+}
+
+#[test]
+fn apply_and_undo_preserve_files_with_or_without_notes() {
+    for (with_notes, existing_category) in
+        [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let f = fixture();
+        let archive = f.workspace.join("archive");
+        let category = archive.join("invoice");
+        let names = if with_notes {
+            vec!["nota.pdf", "nota.pdf.md"]
+        } else {
+            fs::remove_file(archive.join("nota.pdf.md")).unwrap();
+            vec!["nota.pdf"]
+        };
+        if existing_category {
+            fs::create_dir(&category).unwrap();
+            fs::write(category.join("unrelated"), b"keep").unwrap();
+        }
+        let before = snapshot(&archive);
+        let evidence = |dir: &Path| {
+            names
+                .iter()
+                .map(|name| file_evidence(&dir.join(name)))
+                .collect::<Vec<_>>()
+        };
+        let original = evidence(&archive);
+        let mut filing = Filing::new(f, "return 'invoice'");
+        filing.select("archive/nota.pdf");
+        let plan = report(&mut filing.plan());
+        report(&mut filing.approve(&plan));
+        let moved = report(&mut filing.for_plan("apply", &plan));
+        assert_eq!(moved["plan_id"], plan["plan_id"]);
+        assert_eq!(moved["moves"].as_array().unwrap().len(), names.len());
+        assert_eq!(evidence(&category), original);
+        assert!(names.iter().all(|name| !archive.join(name).exists()));
+        assert_eq!(
+            report(&mut filing.cli("list")),
+            json!([{"state":"applied","plan":plan}])
+        );
+        let undone = report(&mut filing.for_plan("undo", &plan));
+        let restored_original = undone["moves"].as_array().unwrap().last().unwrap();
+        assert_eq!(restored_original["from"], "invoice/nota.pdf");
+        assert_eq!(restored_original["to"], "nota.pdf");
+        assert_eq!(evidence(&archive), original);
+        assert_eq!(
+            report(&mut filing.cli("list")),
+            json!([{"state":"undone","plan":plan}])
+        );
+        if !existing_category {
+            assert!(category.is_dir());
+            fs::remove_dir(&category).unwrap();
+        }
+        assert_eq!(snapshot(&archive), before);
+    }
+}
+
+#[test]
+fn apply_and_undo_refuse_unapproved_stale_conflicting_or_terminal_plans() {
+    let mut filing = Filing::new(
+        archive_with(&["a/nota.pdf", "b/nota.pdf"]),
+        "return 'invoice'",
+    );
+    let first = report(&mut filing.plan());
+    fs::write(&filing.rule, "return 'statement'").unwrap();
+    let same_document = report(&mut filing.plan());
+    report(&mut filing.approve(&first));
+    let before = filing.f.snapshot();
+    reject(
+        &mut filing.for_plan("undo", &first),
+        "plan_not_applied",
+        "This plan has not been applied. There is nothing to undo.",
+    );
+    reject(
+        &mut filing.for_plan("apply", &same_document),
+        "plan_not_approved",
+        "Approve this plan with `milton filing approve` first.",
+    );
+    assert_eq!(filing.f.snapshot(), before);
+    report(&mut filing.approve(&same_document));
+    fs::write(&filing.rule, "return 'invoice'").unwrap();
+    filing.select("archive/b/nota.pdf");
+    let same_place = report(&mut filing.plan());
+    report(&mut filing.approve(&same_place));
+    let archive = filing.f.workspace.join("archive");
+    for (name, body) in [("a/nota.pdf", "edited"), ("invoice/nota.pdf", "occupied")] {
+        let path = archive.join(name);
+        if name.starts_with("invoice") {
+            fs::create_dir(archive.join("invoice")).unwrap();
+        }
+        fs::write(&path, body).unwrap();
+        let before = filing.f.snapshot();
+        reject(
+            &mut filing.for_plan("apply", &first),
+            "stale_plan",
+            "Filing plan is stale. Review a new plan.",
+        );
+        assert_eq!(filing.f.snapshot(), before);
+        if name.starts_with("invoice") {
+            fs::remove_file(path).unwrap();
+        } else {
+            fs::write(path, "synthetic").unwrap();
+        }
+    }
+    report(&mut filing.for_plan("apply", &first));
+    let before = filing.f.snapshot();
+    for competing in [&same_document, &same_place] {
+        reject(
+            &mut filing.for_plan("apply", competing),
+            "stale_plan",
+            "Filing plan is stale. Review a new plan.",
+        );
+    }
+    reject(
+        &mut filing.for_plan("apply", &first),
+        "plan_already_applied",
+        "This plan has already been applied. Use `milton filing undo` to move the files back.",
+    );
+    assert_eq!(filing.f.snapshot(), before);
+
+    filing.f.success("refresh", &[]);
+    report(&mut filing.for_plan("undo", &first));
+    let before = filing.f.snapshot();
+    for action in ["apply", "undo"] {
+        reject(
+            &mut filing.for_plan(action, &first),
+            "plan_undone",
+            "This plan has been undone. Refresh the index and make a new plan to file again.",
+        );
+    }
+    reject(
+        &mut filing.for_plan("apply", &same_place),
+        "stale_plan",
+        "Filing plan is stale. Review a new plan.",
+    );
+    assert_eq!(filing.f.snapshot(), before);
+}
+
+#[test]
+fn undo_will_not_change_neighbor_pairing_or_claim_restored_names() {
+    let filing = Filing::new(archive_with(&["inbox/scan.md"]), "return 'invoice'");
+    let plan = report(&mut filing.plan());
+    report(&mut filing.approve(&plan));
+    report(&mut filing.for_plan("apply", &plan));
+    for blocker in ["scan", "scan.md", "scan.md.md"] {
+        let path = filing.f.workspace.join("archive/inbox").join(blocker);
+        fs::write(&path, b"neighbor").unwrap();
+        let before = filing.f.snapshot();
+        reject(
+            &mut filing.for_plan("undo", &plan),
+            "filing_conflict",
+            "Filing stopped: the recorded files or their locations changed or could not be checked, or the move would change document pairing. See `milton filing list` for the locations, restore them and try again.",
+        );
+        assert_eq!(filing.f.snapshot(), before);
+        fs::remove_file(path).unwrap();
+    }
+    report(&mut filing.for_plan("undo", &plan));
+}
+
+#[test]
+fn ten_approved_plans_share_a_generation_and_refresh_keeps_their_history() {
+    let f = archive_with(&[]);
+    let archive = f.workspace.join("archive");
+    fs::create_dir(archive.join("inbox")).unwrap();
+    for n in 0..10 {
+        fs::write(
+            archive.join(format!("inbox/document{n}.pdf")),
+            b"synthetic original",
+        )
+        .unwrap();
+        fs::write(
+            archive.join(format!("inbox/document{n}.pdf.md")),
+            b"shared keyword",
+        )
+        .unwrap();
+    }
+    let mut filing = Filing::new(f, "return 'invoice'");
+    let mut plans = Vec::new();
+    let view = filing.f.success("inspect", &[]);
+    for occurrence in view["occurrences"].as_array().unwrap() {
+        filing.occurrence = occurrence["occurrence_id"].as_str().unwrap().into();
+        let plan = report(&mut filing.plan());
+        assert_eq!(plan["generation"], view["generation"]);
+        report(&mut filing.approve(&plan));
+        plans.push(plan);
+    }
+    for plan in &plans {
+        assert_eq!(
+            report(&mut filing.for_plan("apply", plan))["moves"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    assert_eq!(
+        filing.f.success("inspect", &[])["generation"],
+        view["generation"]
+    );
+    let search = |dir: &str| {
+        let hits = filing.f.success("search", &["shared keyword"]);
+        let hits = hits["hits"].as_array().unwrap();
+        assert_eq!(hits.len(), 10);
+        for (n, hit) in hits.iter().enumerate() {
+            assert_eq!(hit["path"], format!("archive/{dir}/document{n}.pdf"));
+            assert_eq!(hit["sidecar"], format!("archive/{dir}/document{n}.pdf.md"));
+        }
+    };
+    search("inbox");
+    let history = Value::Array(
+        plans
+            .iter()
+            .map(|plan| json!({"state":"applied","plan":plan}))
+            .collect(),
+    );
+    assert_eq!(report(&mut filing.cli("list")), history);
+    filing.f.success("refresh", &[]);
+    search("invoice");
+    assert_eq!(report(&mut filing.cli("list")), history);
 }
 
 fn report(cmd: &mut Command) -> Value {
@@ -240,7 +485,7 @@ fn listing_is_ordered_and_checks_only_generation_for_staleness() {
     reject(
         &mut filing.plan(),
         "stale_generation",
-        "The generation is stale. Run `milton index refresh`, then select the document with `milton index inspect`.",
+        "The generation is stale. Select the document again with `milton index inspect`.",
     );
     reject(
         &mut filing.approve(&first),
@@ -334,13 +579,26 @@ fn refuses_missing_or_unsafe_sources_and_unpublished_occurrences() {
 #[test]
 fn filing_reports_next_steps_and_the_rule_text_limit() {
     let f = fixture();
-    f.valid("init");
     let filing = Filing {
         rule: f.binding.with_file_name("rule.lua"),
         f,
         generation: "0".repeat(32),
         occurrence: "0".repeat(32),
     };
+    reject(
+        &mut filing.cli("list"),
+        "index_not_initialized",
+        "The index is not initialized. Check the state directory; for a new store run `milton index init`.",
+    );
+    filing.f.valid("init");
+    let held = fs::File::open(&filing.f.state).unwrap();
+    held.try_lock().unwrap();
+    reject(
+        &mut filing.cli("list"),
+        "index_busy",
+        "The workspace or index is busy. Wait for the other command to finish and try again.",
+    );
+    held.unlock().unwrap();
     reject(
         &mut filing.cli("list"),
         "index_not_refreshed",
@@ -354,6 +612,13 @@ fn filing_reports_next_steps_and_the_rule_text_limit() {
     filing.f.success("refresh", &[]);
     let filing = Filing::published(filing.f, "return 'invoice'");
     let before = filing.f.snapshot();
+    for invalid in ["invoice", "Invoice"] {
+        reject(
+            filing.plan().args(["--category", invalid]),
+            "invalid_input",
+            "Supply 1–8 distinct categories of 1–32 lowercase ASCII letters each.",
+        );
+    }
     reject(
         filing.cli("approve").args(["--plan", &"0".repeat(64)]),
         "plan_not_found",

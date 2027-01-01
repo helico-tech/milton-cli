@@ -1,5 +1,8 @@
 use super::*;
-use crate::{FilingPlan, FilingRequest, FilingState, approve_filing, list_filing, plan_filing};
+use crate::{
+    FilingPlan, FilingRequest, FilingState, apply_filing, approve_filing, list_filing, plan_filing,
+    undo_filing,
+};
 use std::os::unix::fs::PermissionsExt;
 
 pub(super) fn plan(w: &Path, b: &Path, s: &Path) -> Result<FilingPlan> {
@@ -14,11 +17,36 @@ pub(super) fn plan(w: &Path, b: &Path, s: &Path) -> Result<FilingPlan> {
             generation: &view.generation,
             occurrence_id: &view.occurrences[0].occurrence_id,
             rule: &dir.join("rule.lua"),
-            categories: &["invoice".into()],
+            categories: &["invoice".into(), "statement".into()],
             executable: &dir.join("rule-child"),
         },
     )?
     .unwrap())
+}
+
+fn prepare_rule_child(f: &Fixture, category: &str) {
+    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
+    let view = crate::inspect_index(w, b, s).unwrap();
+    let exe = b.with_file_name("rule-child");
+    fs::write(b.with_file_name("rule.lua"), "return 'invoice'").unwrap();
+    // Synthetic transport fixture for the commit-only test. CLI tests run actual Lua.
+    let candidate = serde_json::json!({"version":2,"category":category,"generation":view.generation,
+        "occurrence_id":view.occurrences[0].occurrence_id,
+        "sha256":crate::baseline::hex(&Sha256::digest(b"original"))});
+    fs::write(
+        &exe,
+        format!("#!/bin/sh\nset -e\n/bin/cat >/dev/null\nprintf '%s' '{candidate}'\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+fn propose(f: &Fixture) -> FilingPlan {
+    plan(&f.workspace, &f.binding, &f.state).unwrap()
+}
+
+fn approve(f: &Fixture, plan: &FilingPlan) {
+    approve_filing(&f.workspace, &f.binding, &f.state, &plan.plan_id).unwrap();
 }
 
 #[test]
@@ -28,19 +56,7 @@ fn killed_plan_and_approval_commits_roll_back_separately() {
     let sources = fixture::snapshot(w);
     init_index(w, b, s).unwrap();
     refresh_index(w, b, s).unwrap();
-    let view = crate::inspect_index(w, b, s).unwrap();
-    let exe = b.with_file_name("rule-child");
-    fs::write(b.with_file_name("rule.lua"), "return 'invoice'").unwrap();
-    // Synthetic transport fixture for the commit-only test. CLI tests run actual Lua.
-    let candidate = serde_json::json!({"version":2,"category":"invoice","generation":view.generation,
-        "occurrence_id":view.occurrences[0].occurrence_id,
-        "sha256":crate::baseline::hex(&Sha256::digest(b"original"))});
-    fs::write(
-        &exe,
-        format!("#!/bin/sh\nset -e\n/bin/cat >/dev/null\nprintf '%s' '{candidate}'\n"),
-    )
-    .unwrap();
-    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    prepare_rule_child(&f, "invoice");
     let before = f.snapshot();
     kill_at_journal(&f, "filing_plan");
     assert!(matches!(
@@ -72,6 +88,414 @@ fn killed_plan_and_approval_commits_roll_back_separately() {
         FilingState::Approved
     );
     assert_eq!(fixture::snapshot(w), sources);
+}
+
+const KILL_POINTS: [(&str, usize, bool, bool); 8] = [
+    // Checkpoint, number of renames already made, journal present, final record committed.
+    ("filing_intent_commit", 0, true, false),
+    ("filing_intent_recorded", 0, false, false),
+    ("filing_folders_ready", 0, false, false),
+    ("filing_first_move", 1, false, false),
+    ("filing_moves_done", 2, false, false),
+    ("filing_synced", 2, false, false),
+    ("filing_completion_commit", 2, true, false),
+    ("filing_completed", 2, false, true),
+];
+
+fn planned_archive() -> (Fixture, FilingPlan) {
+    let f = fixture();
+    init_index(&f.workspace, &f.binding, &f.state).unwrap();
+    refresh_index(&f.workspace, &f.binding, &f.state).unwrap();
+    prepare_rule_child(&f, "invoice");
+    let plan = propose(&f);
+    approve(&f, &plan);
+    (f, plan)
+}
+
+fn kill_filing(f: &Fixture, plan: &FilingPlan, stage: &str, undo: bool) {
+    let mut cmd = initializer(f, stage);
+    cmd.env("MILTON_TEST_FILING_PLAN", &plan.plan_id);
+    if undo {
+        cmd.env("MILTON_TEST_FILING_UNDO", "1");
+    }
+    let output = watched(&mut cmd, |child| {
+        ready(child);
+        child.kill().unwrap();
+    });
+    assert_eq!(output.status.signal(), Some(9), "{stage}: {output:?}");
+}
+
+fn file_stamp(path: &Path) -> (Vec<u8>, u64, u64, std::time::SystemTime) {
+    let meta = path.metadata().unwrap();
+    (
+        fs::read(path).unwrap(),
+        meta.dev(),
+        meta.ino(),
+        meta.modified().unwrap(),
+    )
+}
+
+#[test]
+fn killed_filing_can_continue_at_every_boundary() {
+    for undo in [false, true] {
+        for (stage, already_moved, journal, committed) in KILL_POINTS {
+            let (f, plan) = planned_archive();
+            let (w, b, s, id) = (&f.workspace, &f.binding, &f.state, &plan.plan_id);
+            let pair = [
+                &plan.evidence.original,
+                plan.evidence.sidecar.as_ref().unwrap(),
+            ];
+            let archive = w.join("archive");
+            let evidence = pair.map(|m| file_stamp(&archive.join(&m.from)));
+            let assert_locations = |moves: usize| {
+                for (i, m) in pair.iter().enumerate() {
+                    let order = if undo { 1 - i } else { i };
+                    let (at, free) = if (order < moves) != undo {
+                        (&m.to, &m.from)
+                    } else {
+                        (&m.from, &m.to)
+                    };
+                    assert_eq!(file_stamp(&archive.join(at)), evidence[i], "{stage}");
+                    assert!(!archive.join(free).exists(), "duplicate at {stage}");
+                }
+            };
+            if undo {
+                apply_filing(w, b, s, id).unwrap();
+            }
+            kill_filing(&f, &plan, stage, undo);
+            assert_locations(already_moved);
+            let folder_exists =
+                undo || !matches!(stage, "filing_intent_commit" | "filing_intent_recorded");
+            assert_eq!(archive.join("invoice").is_dir(), folder_exists, "{stage}");
+            let before = fixture::snapshot(&archive);
+            if journal {
+                assert_eq!(
+                    list_filing(w, b, s).unwrap_err().code(),
+                    "interrupted_commit"
+                );
+                let again = if undo { undo_filing } else { apply_filing };
+                assert_eq!(again(w, b, s, id).unwrap_err().code(), "interrupted_commit");
+            }
+            assert_eq!(
+                recover_index(w, b, s).unwrap().recovered,
+                journal,
+                "{stage}"
+            );
+            assert_eq!(
+                fixture::snapshot(&archive),
+                before,
+                "index recover moved files at {stage}"
+            );
+            assert_locations(already_moved);
+            let terminal = if undo {
+                FilingState::Undone
+            } else {
+                FilingState::Applied
+            };
+            let listed = list_filing(w, b, s).unwrap().remove(0);
+            assert_eq!(listed.plan, plan);
+            assert_eq!(
+                listed.state,
+                if committed {
+                    if undo {
+                        FilingState::Undone
+                    } else {
+                        FilingState::Applied
+                    }
+                } else if stage == "filing_intent_commit" {
+                    if undo {
+                        FilingState::Applied
+                    } else {
+                        FilingState::Approved
+                    }
+                } else {
+                    FilingState::Interrupted
+                },
+                "{stage}"
+            );
+            let again = if undo { undo_filing } else { apply_filing };
+            let result = again(w, b, s, id);
+            if committed {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    if undo {
+                        "plan_undone"
+                    } else {
+                        "plan_already_applied"
+                    }
+                );
+            } else {
+                assert_eq!(result.unwrap().moves.len(), 2 - already_moved, "{stage}");
+            }
+            assert_eq!(list_filing(w, b, s).unwrap()[0].state, terminal);
+            assert_locations(2);
+        }
+    }
+}
+
+#[test]
+fn undo_can_supersede_any_durable_interrupted_apply() {
+    for (stage, already_moved, journal, _) in KILL_POINTS.into_iter().skip(1) {
+        let (f, plan) = planned_archive();
+        let (w, b, s, id) = (&f.workspace, &f.binding, &f.state, &plan.plan_id);
+        let archive = w.join("archive");
+        let before = fixture::snapshot(&archive);
+        let pair = [
+            &plan.evidence.original,
+            plan.evidence.sidecar.as_ref().unwrap(),
+        ];
+        let evidence = pair.map(|m| file_stamp(&archive.join(&m.from)));
+        kill_filing(&f, &plan, stage, false);
+        assert_eq!(recover_index(w, b, s).unwrap().recovered, journal);
+        assert_eq!(
+            undo_filing(w, b, s, id).unwrap().moves.len(),
+            already_moved,
+            "{stage}"
+        );
+        assert_eq!(list_filing(w, b, s).unwrap()[0].state, FilingState::Undone);
+        for (m, expected) in pair.into_iter().zip(evidence) {
+            assert_eq!(file_stamp(&archive.join(&m.from)), expected);
+        }
+        if stage != "filing_intent_recorded" {
+            fs::remove_dir(archive.join("invoice")).unwrap();
+        }
+        assert_eq!(fixture::snapshot(&archive), before);
+    }
+}
+
+#[test]
+fn both_directions_stop_without_changes_when_interrupted_files_conflict() {
+    for undo in [false, true] {
+        for mutation in [
+            "original",
+            "notes",
+            "replacement",
+            "destination",
+            "source",
+            "link",
+        ] {
+            let (f, plan) = planned_archive();
+            let (w, b, s, id) = (&f.workspace, &f.binding, &f.state, &plan.plan_id);
+            let archive = w.join("archive");
+            let category = archive.join("invoice");
+            let (from, to) = if undo {
+                (&category, &archive)
+            } else {
+                (&archive, &category)
+            };
+            if undo {
+                apply_filing(w, b, s, id).unwrap();
+            }
+            kill_filing(&f, &plan, "filing_first_move", undo);
+            let (original, notes) = if undo { (from, to) } else { (to, from) };
+            let (moved, pending) = if undo {
+                ("nota.pdf.md", "nota.pdf")
+            } else {
+                ("nota.pdf", "nota.pdf.md")
+            };
+            match mutation {
+                "original" => fs::write(original.join("nota.pdf"), b"new original").unwrap(),
+                "notes" => fs::write(notes.join("nota.pdf.md"), b"new notes").unwrap(),
+                "replacement" => {
+                    let replaced = original.join("nota.pdf");
+                    fs::rename(&replaced, archive.join("kept-original")).unwrap();
+                    fs::write(replaced, b"original").unwrap();
+                }
+                "destination" => fs::write(to.join(pending), b"occupied").unwrap(),
+                "source" => fs::write(from.join(moved), b"new arrival").unwrap(),
+                "link" => {
+                    let held = archive.join("held");
+                    fs::rename(&category, &held).unwrap();
+                    std::os::unix::fs::symlink(held, &category).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let before = f.snapshot();
+            let execute = if undo { undo_filing } else { apply_filing };
+            assert_eq!(
+                execute(w, b, s, id).unwrap_err().code(),
+                "filing_conflict",
+                "{mutation}, undo={undo}"
+            );
+            if !undo {
+                assert_eq!(
+                    undo_filing(w, b, s, id).unwrap_err().code(),
+                    "filing_conflict",
+                    "{mutation}"
+                );
+            }
+            assert_eq!(
+                list_filing(w, b, s).unwrap()[0].state,
+                FilingState::Interrupted
+            );
+            assert_eq!(f.snapshot(), before, "{mutation}, undo={undo}");
+        }
+    }
+}
+
+#[test]
+fn a_name_taken_after_the_checks_is_not_replaced() {
+    for undo in [false, true] {
+        let (f, plan) = planned_archive();
+        let (w, b, s, id) = (&f.workspace, &f.binding, &f.state, &plan.plan_id);
+        let execute = if undo { undo_filing } else { apply_filing };
+        let archive = w.join("archive");
+        let (from, taken) = if undo {
+            apply_filing(w, b, s, id).unwrap();
+            ("invoice/nota.pdf.md", "nota.pdf.md")
+        } else {
+            ("nota.pdf", "invoice/nota.pdf")
+        };
+        let (from, taken) = (archive.join(from), archive.join(taken));
+        let moving = file_stamp(&from);
+        let mut cmd = initializer(&f, "filing_folders_ready");
+        cmd.env("MILTON_TEST_FILING_PLAN", id);
+        if undo {
+            cmd.env("MILTON_TEST_FILING_UNDO", "1");
+        }
+        let output = watched(&mut cmd, |child| {
+            ready(child);
+            fs::write(&taken, b"new arrival").unwrap();
+            child.stdin.take().unwrap().write_all(b"x").unwrap();
+        });
+        assert!(!output.status.success());
+        assert_eq!(fs::read(&taken).unwrap(), b"new arrival");
+        assert_eq!(file_stamp(&from), moving);
+        fs::remove_file(&taken).unwrap();
+        assert_eq!(execute(w, b, s, id).unwrap().moves.len(), 2);
+    }
+}
+
+#[test]
+fn undo_with_nothing_to_move_ignores_new_notes_at_the_destination() {
+    let f = fixture();
+    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
+    let archive = w.join("archive");
+    fs::remove_file(archive.join("nota.pdf.md")).unwrap();
+    init_index(w, b, s).unwrap();
+    refresh_index(w, b, s).unwrap();
+    prepare_rule_child(&f, "invoice");
+    let plan = propose(&f);
+    approve(&f, &plan);
+    kill_filing(&f, &plan, "filing_folders_ready", false);
+    fs::write(archive.join("invoice/nota.pdf.md"), b"unrelated").unwrap();
+    let before = fixture::snapshot(&archive);
+    assert_eq!(
+        apply_filing(w, b, s, &plan.plan_id).unwrap_err().code(),
+        "filing_conflict"
+    );
+    assert!(
+        undo_filing(w, b, s, &plan.plan_id)
+            .unwrap()
+            .moves
+            .is_empty()
+    );
+    assert_eq!(fixture::snapshot(&archive), before);
+    refresh_index(w, b, s).unwrap();
+}
+
+#[test]
+fn unfinished_filing_blocks_other_writers_and_can_switch_to_undo() {
+    let (f, first) = planned_archive();
+    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
+    prepare_rule_child(&f, "statement");
+    let second = propose(&f);
+    approve(&f, &second);
+    kill_filing(&f, &first, "filing_first_move", false);
+    let before = f.snapshot();
+    for error in [
+        refresh_index(w, b, s).unwrap_err(),
+        plan(w, b, s).unwrap_err(),
+        approve_filing(w, b, s, &first.plan_id).unwrap_err(),
+        apply_filing(w, b, s, &second.plan_id).unwrap_err(),
+        undo_filing(w, b, s, &second.plan_id).unwrap_err(),
+    ] {
+        assert_eq!(error.code(), "filing_in_progress");
+        let message = error.to_string();
+        assert!(message.contains("milton filing apply") && message.contains("milton filing undo"));
+    }
+    assert_eq!(index_status(w, b, s).unwrap().schema_version, 9);
+    assert_eq!(
+        search_index(w, b, s, "notes").unwrap()[0].path,
+        "archive/nota.pdf"
+    );
+    assert_eq!(
+        list_filing(w, b, s).unwrap()[1].state,
+        FilingState::Approved
+    );
+    assert_eq!(f.snapshot(), before);
+
+    kill_filing(&f, &first, "filing_intent_commit", true);
+    assert!(recover_index(w, b, s).unwrap().recovered);
+    assert_eq!(
+        list_filing(w, b, s).unwrap()[0].state,
+        FilingState::Interrupted
+    );
+    assert_eq!(f.snapshot(), before);
+    kill_filing(&f, &first, "filing_intent_recorded", true);
+    assert_eq!(
+        apply_filing(w, b, s, &first.plan_id).unwrap_err().code(),
+        "filing_in_progress"
+    );
+    assert_eq!(undo_filing(w, b, s, &first.plan_id).unwrap().moves.len(), 1);
+    assert_eq!(list_filing(w, b, s).unwrap()[0].state, FilingState::Undone);
+    let before_new_plan = f.snapshot();
+    assert_eq!(
+        apply_filing(w, b, s, &second.plan_id).unwrap_err().code(),
+        "filing_needs_refresh"
+    );
+    assert_eq!(
+        approve_filing(w, b, s, &second.plan_id).unwrap_err().code(),
+        "filing_needs_refresh"
+    );
+    assert_eq!(plan(w, b, s).unwrap_err().code(), "filing_needs_refresh");
+    assert_eq!(f.snapshot(), before_new_plan);
+    refresh_index(w, b, s).unwrap();
+    prepare_rule_child(&f, "statement");
+    let new = propose(&f);
+    assert_ne!(new.plan_id, second.plan_id);
+    approve(&f, &new);
+    apply_filing(w, b, s, &new.plan_id).unwrap();
+}
+
+#[test]
+fn schema_eight_refresh_keeps_exact_plans_and_approvals() {
+    let f = fixture();
+    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
+    init_index(w, b, s).unwrap();
+    refresh_index(w, b, s).unwrap();
+    Connection::open(s.join(STORE))
+        .unwrap()
+        .execute_batch("DROP TABLE filing_operations; PRAGMA user_version=8")
+        .unwrap();
+    prepare_rule_child(&f, "invoice");
+    let approved = propose(&f);
+    approve(&f, &approved);
+    prepare_rule_child(&f, "statement");
+    let proposed = propose(&f);
+    assert_eq!(index_status(w, b, s).unwrap().schema_version, 8);
+    assert_eq!(
+        list_filing(w, b, s).unwrap()[0].state,
+        FilingState::Approved
+    );
+    assert_eq!(
+        apply_filing(w, b, s, &approved.plan_id).unwrap_err().code(),
+        "index_not_refreshed"
+    );
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 9);
+    let listed = list_filing(w, b, s).unwrap();
+    for (entry, expected) in listed.iter().zip([&approved, &proposed]) {
+        assert_eq!(entry.state, FilingState::Stale);
+        assert_eq!(&entry.plan, expected);
+    }
+    assert_eq!(
+        apply_filing(w, b, s, &approved.plan_id).unwrap_err().code(),
+        "stale_plan"
+    );
+    assert_eq!(
+        apply_filing(w, b, s, &proposed.plan_id).unwrap_err().code(),
+        "plan_not_approved"
+    );
 }
 
 #[test]
@@ -124,7 +548,7 @@ fn schema_seven_refresh_adds_filing_without_losing_history() {
             .len(),
         1
     );
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 8);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 9);
     let after = crate::inspect_index(w, b, s).unwrap();
     assert_ne!(after.generation, view.generation);
     assert_eq!(

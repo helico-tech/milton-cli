@@ -14,7 +14,7 @@ Commands:
   doctor    Compare a protected baseline with a verified synthetic archive without writing
   docs      Inspect documents without changing them
   index     Manage a local index for verified synthetic storage
-  filing    Record and review synthetic filing plans without changing the archive
+  filing    Plan, approve, apply and undo filing in a synthetic archive
   rule      Evaluate owner-written filing rules without changing anything
   storage   Check existing storage without changing it
   init      Create milton.toml in an existing directory without overwriting it
@@ -310,13 +310,15 @@ Options:
 ## `milton filing --help`
 
 ```text
-Record and review synthetic filing plans without changing the archive
+Plan, approve, apply and undo filing in a synthetic archive
 
 Usage: milton filing [OPTIONS] <COMMAND>
 
 Commands:
   plan     Record a plan for one current occurrence if the rule suggests a category
   approve  Explicitly approve one exact plan after checking it is still current
+  apply    Apply or continue applying an approved plan without replacing files
+  undo     Undo or continue undoing a plan without replacing files
   list     List plans and their state in recording order without reading document files
   help     Print this message or the help of the given subcommand(s)
 
@@ -352,6 +354,42 @@ Options:
 Explicitly approve one exact plan after checking it is still current
 
 Usage: milton filing approve [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --plan <PLAN> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --plan <PLAN>                         Plan ID from filing plan or filing list
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton filing apply --help`
+
+```text
+Apply or continue applying an approved plan without replacing files
+
+Usage: milton filing apply [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --plan <PLAN> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --plan <PLAN>                         Plan ID from filing plan or filing list
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton filing undo --help`
+
+```text
+Undo or continue undoing a plan without replacing files
+
+Usage: milton filing undo [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --plan <PLAN> <WORKSPACE>
 
 Arguments:
   <WORKSPACE>

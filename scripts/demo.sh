@@ -17,6 +17,8 @@ try:
     root.mkdir()
 except FileExistsError:
     sys.exit("Refusing an existing demo path. Choose a new directory.")
+except OSError:
+    sys.exit("Could not create the demo directory. Choose a new path in an existing, writable parent directory.")
 root = root.resolve(strict=True)
 workspace, binding, state, rule = (root / name for name in ("workspace", "binding", "state", "rule.lua"))
 archive = workspace / "archive"

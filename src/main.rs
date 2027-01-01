@@ -37,7 +37,7 @@ enum Command {
     /// Manage a local index for verified synthetic storage.
     #[command(subcommand)]
     Index(Index),
-    /// Record and review synthetic filing plans without changing the archive.
+    /// Plan, approve, apply and undo filing in a synthetic archive.
     #[command(subcommand)]
     Filing(Filing),
     /// Evaluate owner-written filing rules without changing anything.
@@ -146,15 +146,22 @@ enum Filing {
         categories: Vec<String>,
     },
     /// Explicitly approve one exact plan after checking it is still current.
-    Approve {
-        #[command(flatten)]
-        paths: IndexPaths,
-        /// Plan ID from filing plan or filing list.
-        #[arg(long)]
-        plan: String,
-    },
+    Approve(FilingPlanArgs),
+    /// Apply or continue applying an approved plan without replacing files.
+    Apply(FilingPlanArgs),
+    /// Undo or continue undoing a plan without replacing files.
+    Undo(FilingPlanArgs),
     /// List plans and their state in recording order without reading document files.
     List(IndexPaths),
+}
+
+#[derive(clap::Args)]
+struct FilingPlanArgs {
+    #[command(flatten)]
+    paths: IndexPaths,
+    /// Plan ID from filing plan or filing list.
+    #[arg(long)]
+    plan: String,
 }
 
 #[derive(Subcommand)]
@@ -265,7 +272,13 @@ fn filing_result<T>(cli: &Cli, result: Result<T, milton::IndexError>) -> Result<
             "Filing needs a refreshed index. Run `milton index refresh`, then select the document with `milton index inspect`."
         }
         StaleGeneration => {
-            "The generation is stale. Run `milton index refresh`, then select the document with `milton index inspect`."
+            "The generation is stale. Select the document again with `milton index inspect`."
+        }
+        Busy => {
+            "The workspace or index is busy. Wait for the other command to finish and try again."
+        }
+        Empty => {
+            "The index is not initialized. Check the state directory; for a new store run `milton index init`."
         }
         OccurrenceNotPresent => "Select an occurrence with `milton index inspect`.",
         other => return index_result(cli, Err(other)),
@@ -544,7 +557,7 @@ fn run(cli: &Cli) -> Result<()> {
             });
             return Ok(());
         }
-        Command::Filing(Filing::Approve { paths: p, plan }) => {
+        Command::Filing(Filing::Approve(FilingPlanArgs { paths: p, plan })) => {
             let report = filing_result(
                 cli,
                 milton::approve_filing(&p.workspace, &p.binding, &p.state, plan),
@@ -554,6 +567,37 @@ fn run(cli: &Cli) -> Result<()> {
             }
             write_report(cli, |out| {
                 writeln!(out, "Approved plan: {}", report.plan_id)
+            });
+            return Ok(());
+        }
+        Command::Filing(Filing::Apply(args) | Filing::Undo(args)) => {
+            let undo = matches!(cli.command, Command::Filing(Filing::Undo(_)));
+            let FilingPlanArgs { paths: p, plan } = args;
+            let run = if undo {
+                milton::undo_filing
+            } else {
+                milton::apply_filing
+            };
+            let report = filing_result(cli, run(&p.workspace, &p.binding, &p.state, plan))?;
+            if cli.json {
+                return print_evidence(cli, report);
+            }
+            write_report(cli, |out| {
+                let action = if undo { "Undone" } else { "Applied" };
+                writeln!(out, "{action} plan: {}", report.plan_id)?;
+                if report.moves.is_empty() {
+                    writeln!(out, "No files needed moving.")?;
+                }
+                for file in report.moves {
+                    writeln!(out, "{:?} -> {:?}", file.from, file.to)?;
+                }
+                if undo {
+                    writeln!(out, "Any category folder remains, even if empty.")?;
+                }
+                writeln!(
+                    out,
+                    "Run `milton index refresh` when done to update search."
+                )
             });
             return Ok(());
         }
@@ -571,6 +615,9 @@ fn run(cli: &Cli) -> Result<()> {
                     let state = match entry.state {
                         milton::FilingState::Proposed => "proposed",
                         milton::FilingState::Approved => "approved",
+                        milton::FilingState::Interrupted => "interrupted",
+                        milton::FilingState::Applied => "applied",
+                        milton::FilingState::Undone => "undone",
                         milton::FilingState::Stale => "stale",
                     };
                     let file = &entry.plan.evidence.original;

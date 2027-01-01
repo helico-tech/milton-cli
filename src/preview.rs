@@ -77,6 +77,16 @@ pub(crate) fn parse_context(json: &str) -> Result<Context, PreviewError> {
     Ok(input)
 }
 
+pub(crate) fn valid_category(name: &str) -> bool {
+    (1..=CATEGORY_LIMIT).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+pub(crate) fn valid_categories(categories: &[String]) -> bool {
+    (1..=8).contains(&categories.len())
+        && categories.is_sorted_by(|a, b| a < b)
+        && categories.iter().all(|s| valid_category(s))
+}
+
 impl Context {
     pub(crate) fn validate(&self) -> Result<(), PreviewError> {
         let input = self;
@@ -88,11 +98,7 @@ impl Context {
             || !lower_hex(&input.generation, 32)
             || !lower_hex(&input.occurrence_id, 32)
             || !lower_hex(&input.sha256, 64)
-            || !(1..=8).contains(&input.categories.len())
-            || !input.categories.is_sorted_by(|a, b| a < b)
-            || !input.categories.iter().all(|s| {
-                (1..=CATEGORY_LIMIT).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase())
-            })
+            || !valid_categories(&input.categories)
         {
             return Err(PreviewError::InvalidContext);
         }
