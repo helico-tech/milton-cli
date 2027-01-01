@@ -60,6 +60,8 @@ enum Index {
     Init(IndexPaths),
     /// Check an existing store without changing it.
     Status(IndexPaths),
+    /// Resolve an interrupted database commit and verify the store.
+    Recover(IndexPaths),
     /// Refresh paths and paired Markdown, upgrading the store if necessary.
     Refresh(IndexPaths),
     /// Inspect published locations and explicit document assertions.
@@ -274,6 +276,28 @@ fn run(cli: &Cli) -> Result<()> {
             let result = match command {
                 Index::Init(p) => milton::init_index(&p.workspace, &p.binding, &p.state),
                 Index::Status(p) => milton::index_status(&p.workspace, &p.binding, &p.state),
+                Index::Recover(p) => {
+                    let report = index_result(
+                        cli,
+                        milton::recover_index(&p.workspace, &p.binding, &p.state),
+                    )?;
+                    if cli.json {
+                        return print_evidence(cli, report);
+                    }
+                    let message = if report.recovered {
+                        "Leftover journal resolved."
+                    } else {
+                        "Nothing to recover."
+                    };
+                    write_report(cli, |out| {
+                        writeln!(
+                            out,
+                            "Index verified (schema {}). {message}",
+                            report.schema_version
+                        )
+                    });
+                    return Ok(());
+                }
                 Index::Refresh(p) => milton::refresh_index(&p.workspace, &p.binding, &p.state),
                 Index::Rebuild(p) => milton::rebuild_index(&p.workspace, &p.binding, &p.state),
                 Index::Extract {

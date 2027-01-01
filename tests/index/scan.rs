@@ -177,6 +177,17 @@ fn extraction_cli_uses_only_embedded_pins_and_requires_explicit_retry() {
     assert_eq!(recorded.as_array().unwrap().len(), 3);
     assert_eq!(recorded[2]["status"], "succeeded");
     assert_eq!(snapshot(&f.workspace), original);
+    f.write_journal(&[]);
+    let before = f.snapshot();
+    super::error(
+        invoke(&current, &digest(&f)).output().unwrap(),
+        "interrupted_commit",
+    );
+    assert_eq!(f.snapshot(), before);
+    assert_eq!(
+        f.success("recover", &[]),
+        json!({"schema_version":7,"recovered":true})
+    );
     build(None);
     super::error(
         invoke(&current, &digest(&f)).output().unwrap(),

@@ -94,13 +94,25 @@ milton index rebuild "$workspace" --binding "$binding" --state "$state" --json
 
 The first two commands return `{"schema_version":1}` for a new store. `index init` needs an existing, empty, caller-trusted private directory outside the workspace, separate from the binding. Use physical paths as for verification and local, quiescent storage. The directory must belong to the effective user with no group or other permission bits (normally `0700`). Protect its ancestors and check ACLs yourself. Do not select a new location to work around missing storage.
 
-Initialisation exclusively creates and syncs `witness`, then creates `index/store.sqlite3` in a fresh directory. Schema 1 stores only a SHA-256 digest of the verified binding and random witness, not plaintext identity tokens or document data. Keep both files together. `index status` is read-only. Unknown entries, SQLite side files, partial or mismatched state, and unsupported versions stop verification. Neither command recovers, upgrades or replaces existing state. Preserve all artifacts on failure for independent review. **If all evidence disappears**, or a different empty parent is supplied, Milton cannot distinguish that from first use; only explicit `index init` can create a store.
+Initialisation exclusively creates and syncs `witness`, then creates `index/store.sqlite3` in a fresh directory. Schema 1 stores only a SHA-256 digest of the verified binding and random witness, not plaintext identity tokens or document data. Keep both files together. `index status` is read-only. Unexpected entries, partial or mismatched state, and unsupported versions stop verification. Neither command recovers, upgrades or replaces existing state. **If all evidence disappears**, or a different empty parent is supplied, Milton cannot distinguish that from first use; only explicit `index init` can create a store.
 
 With `--json`, errors use the storage verification envelope and codes above, plus `index_busy` (cooperating lock held), `index_not_initialized` (empty state directory outside init), `invalid_index_state` (including missing, non-private, unexpected or already occupied state) and `invalid_index_database` (SQLite, schema or ownership check failed). An empty directory is not evidence that no earlier store existed.
 
+### Recover an interrupted commit
+
+A leftover rollback journal stops other index commands with `interrupted_commit` without changing the store. Run:
+
+```sh
+milton index recover "$workspace" --binding "$binding" --state "$state" --json
+```
+
+SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":7,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
+
+If verification fails, Milton stops. An interrupted initialisation holds no history; preserve that state and initialise a new store in an empty private directory. SQLite discards a journal with a damaged header without replay; if the damage was not from an interrupted commit, integrity checks cannot catch every resulting error, and a verified backup is the way back.
+
 ### Refresh, search and rebuild
 
-Only `index refresh` upgrades schemas 1–4 and 6 to 7, skipping the isolated rehearsal schema 5. It returns `{"schema_version":7}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact; after interruption, a leftover journal blocks all access. Preserve it; Milton does not recover it.
+Only `index refresh` upgrades schemas 1–4 and 6 to 7, skipping the isolated rehearsal schema 5. It returns `{"schema_version":7}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact.
 
 `index search` is read-only and requires a successful refresh (`index_not_refreshed` otherwise). It searches the last snapshot, not pending edits. Supply a nonblank UTF-8 query of at most 4096 bytes without NUL (`invalid_query`). The query is one literal FTS5 `unicode61` token phrase, not a substring or expression: case and many Latin accents fold, punctuation separates tokens, and `OR` is a word, not an operator.
 
@@ -110,7 +122,7 @@ On schema 7, a matching successful extraction adds `extraction_match` to the sam
 
 The Rust library’s `search_index` returns `SearchHit` for path and sidecar matches only. The CLI uses `search_index_with_extractions`, which returns `EnrichedSearchHit` with `hit` and optional `extraction_match`. An extraction-only match has both path and sidecar flags set to false.
 
-`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":7}` after a new refresh, or 2, 3, 4 or 6 for a legacy snapshot). Paths, paired text and IDs come from the last refresh, so pending archive edits stay invisible until you refresh again. Rebuild restores extraction terms from retained current successes on schema 7. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage. A leftover journal still blocks access.
+`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":7}` after a new refresh, or 2, 3, 4 or 6 for a legacy snapshot). Paths, paired text and IDs come from the last refresh, so pending archive edits stay invisible until you refresh again. Rebuild restores extraction terms from retained current successes on schema 7. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage.
 
 ### Inspect and assert document relationships
 
@@ -153,7 +165,7 @@ For one [synthetic P5](docs/architecture.md#synthetic-scan-input), use the curre
 
 `inspect_extraction_attempts(workspace, binding, state)` reads schemas 6 and 7 in recorded order. Earlier shipped schemas return `index_not_refreshed` without migration. Schema 6 binaries cannot open schema 7; there is no downgrade. Schema 5 remains test-only. Use disposable synthetic stores only.
 
-The report distinguishes unfinished starts, sanitized failures and successes. It includes IDs and digest evidence, never paths, diagnostics or extracted text. **Protect the store, journals and backups:** successful history can retain up to 1 MiB of private UTF-8 text per attempt. Search terms are sensitive too. Refresh and rebuild preserve history. Only schema 7 accepts new attempts, committing success and derived terms together. A kill during a commit can leave a journal that blocks all store access, including `index attempts`. Preserve it; Milton does not recover it.
+The report distinguishes unfinished starts, sanitized failures and successes. It includes IDs and digest evidence, never paths, diagnostics or extracted text. **Protect the store, journals and backups:** successful history can retain up to 1 MiB of private UTF-8 text per attempt. Search terms are sensitive too. Refresh and rebuild preserve history. Only schema 7 accepts new attempts, committing success and derived terms together. After [commit recovery](#recover-an-interrupted-commit), an extraction interrupted in its final commit appears as an unfinished start. Inspect history before retrying explicitly.
 
 `extract_scan(workspace, binding, state, &request)` runs one [trusted synthetic fixture](docs/architecture.md#extraction-history) under exclusive guards. Supply a current generation and occurrence, trusted input SHA-256 and independently approved adapter, embedded engine and model SHA-256 pins. Start with `prior_id: None`. Only an explicit retry naming the latest failed or interrupted attempt with the same evidence is allowed. Check the returned status: a recorded failure also returns an attempt. After an error inspect history before taking any action. `cargo test --locked --test index scan::extraction` exercises this path, including process death. This is not an OCR qualification.
 

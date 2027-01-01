@@ -1,5 +1,7 @@
 use std::{
     fs,
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -44,7 +46,14 @@ impl Fixture {
             ("inspect", status_code),
             ("attempts", status_code),
             ("assert-document", status_code),
-            ("init", "invalid_index_state"),
+            (
+                "init",
+                if status_code == "interrupted_commit" {
+                    status_code
+                } else {
+                    "invalid_index_state"
+                },
+            ),
         ] {
             let mut command = self.cli_at(action, state);
             if action == "search" {
@@ -59,6 +68,10 @@ impl Fixture {
             }
             error(command.output().unwrap(), code);
             assert_eq!(self.snapshot(), before, "{action} changed {state:?}");
+        }
+        if status_code != "interrupted_commit" {
+            error(self.cli_at("recover", state).output().unwrap(), status_code);
+            assert_eq!(self.snapshot(), before);
         }
     }
     fn valid(&self, action: &str) {
@@ -80,6 +93,18 @@ impl Fixture {
     }
     fn db(&self) -> PathBuf {
         self.state.join("index/store.sqlite3")
+    }
+    fn write_journal(&self, bytes: &[u8]) -> PathBuf {
+        let journal = self.db().with_file_name("store.sqlite3-journal");
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&journal)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+        journal
     }
     fn init(&self) -> Result<milton::IndexStatus, milton::IndexError> {
         milton::init_index(&self.workspace, &self.binding, &self.state)
@@ -364,8 +389,39 @@ fn invalid_archive_marker_prevents_access_to_empty_state() {
 }
 
 #[test]
+fn recovery_resolves_stale_journals_without_changing_database() {
+    let f = fixture();
+    f.valid("init");
+    f.success("refresh", &[]);
+    let healthy = f.snapshot();
+    let report = |recovered| serde_json::json!({"schema_version":7, "recovered":recovered});
+    let mut damaged = [0; 4096];
+    damaged[0] = 1; // Nonzero, but not valid rollback-journal magic.
+    for contents in [&[][..], &[0; 4096], &damaged] {
+        f.write_journal(contents);
+        let interrupted = f.snapshot();
+        let out = f.cli("status").output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out.stderr).unwrap(),
+            serde_json::json!({"error": {"code":"interrupted_commit",
+                "message":"Index commit interrupted. Run `milton index recover`."}})
+        );
+        assert_eq!(f.snapshot(), interrupted);
+        if contents.is_empty() {
+            f.rejected_at(&f.state, "interrupted_commit");
+        }
+        assert_eq!(f.success("recover", &[]), report(true));
+        assert_eq!(f.snapshot(), healthy);
+        assert_eq!(f.success("recover", &[]), report(false));
+        assert_eq!(f.snapshot(), healthy);
+    }
+}
+
+#[test]
 fn never_opens_ambiguous_stores_or_recovers_side_files() {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     let f = fixture();
     let original = f.workspace.join("archive/nota.pdf");
     f.valid("init");
@@ -377,6 +433,19 @@ fn never_opens_ambiguous_stores_or_recovers_side_files() {
         fs::remove_file(side).unwrap();
         f.valid("status");
     }
+    let journal = f.write_journal(&[]);
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o644)).unwrap();
+    f.rejected_at(&f.state, "invalid_index_state");
+    fs::set_permissions(&journal, fs::Permissions::from_mode(0o600)).unwrap();
+    let linked = f.workspace.join("linked");
+    fs::hard_link(&journal, &linked).unwrap();
+    f.rejected_at(&f.state, "invalid_index_state");
+    fs::remove_file(linked).unwrap();
+    let extra = journal.with_file_name("unexpected");
+    fs::write(&extra, []).unwrap();
+    f.rejected_at(&f.state, "invalid_index_state");
+    fs::remove_file(extra).unwrap();
+    fs::remove_file(journal).unwrap();
     for path in [f.state.join("witness"), f.db(), f.state.join("index")] {
         let saved = f.state.parent().unwrap().join("saved");
         fs::rename(&path, &saved).unwrap();
@@ -449,6 +518,20 @@ fn rejects_substitution_unknown_schema_and_unsupported_versions() {
     }
 }
 
+#[test]
+fn recovery_leaves_stale_journal_if_integrity_check_fails() {
+    let f = fixture();
+    f.valid("init");
+    rusqlite::Connection::open(f.db())
+        .unwrap()
+        .execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE ownership SET id=2")
+        .unwrap();
+    f.write_journal(&[]);
+    let before = f.snapshot();
+    error(f.cli("recover").output().unwrap(), "invalid_index_database");
+    assert_eq!(f.snapshot(), before);
+}
+
 fn error(output: std::process::Output, expected: &str) {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
@@ -479,6 +562,20 @@ fn competing_cli_fails_fast_before_creating_state() {
         guard.unlock().unwrap();
     }
     f.init().unwrap();
+    let before = f.snapshot();
+    for dir in [&f.workspace, &f.state] {
+        let guard = fs::File::open(dir).unwrap();
+        guard.try_lock_shared().unwrap();
+        let result = watched(
+            f.cli("recover")
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+            |_| {},
+        );
+        error(result, "index_busy");
+        assert_eq!(f.snapshot(), before);
+        guard.unlock().unwrap();
+    }
     drop(inherited);
 }
 

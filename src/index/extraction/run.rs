@@ -3,7 +3,7 @@ use super::{
 };
 use crate::{
     adapter::Profile,
-    index::{contents, scan::open_scan, with_checked_store},
+    index::{StoreMode, contents, scan::open_scan, with_checked_store},
     storage,
 };
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -83,7 +83,7 @@ fn extract(
         workspace,
         binding,
         state,
-        true,
+        StoreMode::Write,
         |db, version, verified, recheck| {
             if version != 7 {
                 return Err(IndexError::NotRefreshed);
@@ -123,6 +123,11 @@ fn extract(
             let version_at_start = data_version(&tx)?;
             source.check(verified)?;
             recheck()?;
+            #[cfg(test)]
+            {
+                tx.cache_flush()?;
+                crate::index::tests::checkpoint("extraction_start");
+            }
             tx.commit()?;
 
             let model_path = profile.model(r.executable);
@@ -213,8 +218,13 @@ fn extract(
                 }
             }
             recheck()?;
+            #[cfg(test)]
+            {
+                tx.cache_flush()?;
+                crate::index::tests::checkpoint("extraction_finish");
+            }
             tx.commit()?;
             Ok(result)
         },
-    )
+    ).map(|(attempt, _)| attempt)
 }
