@@ -16,6 +16,7 @@ Commands:
   index     Manage a local index for verified synthetic storage
   filing    Plan, approve, apply and undo filing in a synthetic archive
   mail      Inspect or import synthetic mail without changing a mailbox
+  work      Track administrative work and inspect its history
   rule      Evaluate owner-written filing rules without changing anything
   storage   Check existing storage without changing it
   init      Create milton.toml in an existing directory without overwriting it
@@ -536,6 +537,165 @@ Arguments:
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>
       --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton work --help`
+
+```text
+Track administrative work and inspect its history
+
+Usage: milton work [OPTIONS] <COMMAND>
+
+Commands:
+  add     Record a new open item and print its number
+  list    List open items, earliest due first, followed by undated items
+  show    Show every version of one item, current version last
+  edit    Edit the title, party or due date of an item
+  done    Mark an item done
+  drop    Drop an item without deleting it
+  reopen  Return an item to the open list
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  Print machine-readable results to stdout
+  -h, --help  Print help
+```
+
+## `milton work add --help`
+
+```text
+Record a new open item and print its number
+
+Usage: milton work add [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --kind <KIND> --title <TITLE> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --kind <KIND>                         Task, expectation or obligation (use lowercase)
+      --title <TITLE>
+      --party <PARTY>                       Required for an expectation or obligation
+      --due <YYYY-MM-DD>
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton work list --help`
+
+```text
+List open items, earliest due first, followed by undated items
+
+Usage: milton work list [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --all                                 Include done and dropped items
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton work show --help`
+
+```text
+Show every version of one item, current version last
+
+Usage: milton work show [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+
+Arguments:
+  <WORKSPACE>
+  <NUMBER>     Number from work add or work list
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton work edit --help`
+
+```text
+Edit the title, party or due date of an item
+
+Usage: milton work edit [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+
+Arguments:
+  <WORKSPACE>
+  <NUMBER>     Number from work add or work list
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --title <TITLE>
+      --party <PARTY>
+      --clear-party
+      --due <YYYY-MM-DD>
+      --clear-due
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton work done --help`
+
+```text
+Mark an item done
+
+Usage: milton work done [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+
+Arguments:
+  <WORKSPACE>
+  <NUMBER>     Number from work add or work list
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --note <NOTE>
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton work drop --help`
+
+```text
+Drop an item without deleting it
+
+Usage: milton work drop [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+
+Arguments:
+  <WORKSPACE>
+  <NUMBER>     Number from work add or work list
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --note <NOTE>
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton work reopen --help`
+
+```text
+Return an item to the open list
+
+Usage: milton work reopen [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+
+Arguments:
+  <WORKSPACE>
+  <NUMBER>     Number from work add or work list
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --note <NOTE>
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```

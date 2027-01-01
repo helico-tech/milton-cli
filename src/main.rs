@@ -5,6 +5,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use milton::Workspace;
 
+mod work_cli;
+use work_cli::Work;
+
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
@@ -43,6 +46,9 @@ enum Command {
     /// Inspect or import synthetic mail without changing a mailbox.
     #[command(subcommand)]
     Mail(Mail),
+    /// Track administrative work and inspect its history.
+    #[command(subcommand)]
+    Work(Work),
     /// Evaluate owner-written filing rules without changing anything.
     #[command(subcommand)]
     Rule(Rule),
@@ -276,6 +282,7 @@ fn main() -> Result<()> {
                 | "rule"
                 | "filing"
                 | "mail"
+                | "work"
                 | milton::RULE_CHILD_COMMAND),
             ) = command.as_ref().and_then(|arg| arg.to_str())
         {
@@ -893,6 +900,9 @@ fn run(cli: &Cli) -> Result<()> {
                 Ok(())
             });
             return Ok(());
+        }
+        Command::Work(command) => {
+            return work_cli::run(cli, command);
         }
         Command::Mail(Mail::Import { paths: p, file }) => {
             return mail_evidence(

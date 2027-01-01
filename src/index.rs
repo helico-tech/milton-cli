@@ -18,6 +18,7 @@ pub mod mail_intake;
 pub mod scan;
 #[cfg(test)]
 pub(crate) mod tests;
+pub mod work;
 
 #[derive(Debug, Serialize)]
 pub struct IndexStatus {
@@ -68,6 +69,13 @@ pub enum IndexError {
     MailPublished,
     MailIo,
     MailRenameUnsupported,
+    InvalidWorkKind,
+    InvalidWorkText,
+    InvalidWorkDate,
+    InvalidWorkNumber,
+    WorkPartyRequired,
+    WorkNotFound,
+    WorkLimit,
     ExtractionConflict,
     ExtractionUnavailable,
     ScanTooLarge,
@@ -117,6 +125,13 @@ impl IndexError {
             Self::MailPublished => "mail_already_published",
             Self::MailIo => "mail_io_failed",
             Self::MailRenameUnsupported => "mail_rename_unsupported",
+            Self::InvalidWorkKind => "invalid_work_kind",
+            Self::InvalidWorkText => "invalid_work_text",
+            Self::InvalidWorkDate => "invalid_work_date",
+            Self::InvalidWorkNumber => "invalid_work_number",
+            Self::WorkPartyRequired => "work_party_required",
+            Self::WorkNotFound => "work_not_found",
+            Self::WorkLimit => "work_limit",
             Self::ExtractionConflict => "extraction_conflict",
             Self::ExtractionUnavailable => "extraction_unavailable",
             Self::Busy => "index_busy",
@@ -169,6 +184,13 @@ impl std::fmt::Display for IndexError {
             Self::MailPublished => f.write_str("The pending mail folder has been published. Run the same `milton mail fetch` or `milton mail import` again to verify it and finish recording the import."),
             Self::MailIo => f.write_str("Could not read, write or sync the mail archive. Check the storage and retry the import or cancellation."),
             Self::MailRenameUnsupported => f.write_str("Mail import requires a same-filesystem rename without replacement. Check the storage or use `milton mail cancel` before publication."),
+            Self::InvalidWorkKind => f.write_str("Use --kind task, expectation or obligation."),
+            Self::InvalidWorkText => f.write_str("Use nonempty, single-line work text (up to 1024 UTF-8 bytes after trimming and NFC), without control or bidirectional control characters."),
+            Self::InvalidWorkDate => f.write_str("Supply an existing date as YYYY-MM-DD (years 0001–9999)."),
+            Self::InvalidWorkNumber => f.write_str("Supply a positive work number from `milton work list --all`."),
+            Self::WorkPartyRequired => f.write_str("An expectation or obligation needs a party. Supply or keep --party."),
+            Self::WorkNotFound => f.write_str("No work item has that number. See `milton work list --all`."),
+            Self::WorkLimit => f.write_str("The store has reached its limit for work numbers or versions. Keep the existing store and its history."),
             _ => write!(f, "index operation failed: {}", self.code()),
         }
     }
@@ -498,7 +520,7 @@ fn with_checked_store<T>(
     expected.execute_batch(SCHEMA)?;
     match schema_version {
         1 => (),
-        2..=4 | 6..=10 => {
+        2..=4 | 6..=11 => {
             expected.execute_batch(MIGRATION)?;
             if schema_version >= 3 {
                 expected.execute_batch(associations::MIGRATION)?;
@@ -520,6 +542,9 @@ fn with_checked_store<T>(
             }
             if schema_version >= 10 {
                 expected.execute_batch(mail_intake::MIGRATION)?;
+            }
+            if schema_version >= 11 {
+                expected.execute_batch(work::MIGRATION)?;
             }
         }
         #[cfg(test)]
@@ -661,6 +686,9 @@ pub fn refresh_index(workspace: &Path, binding: &Path, state: &Path) -> Result<I
         }
         if matches!(version, 1..=4 | 6..=9) {
             tx.execute_batch(mail_intake::MIGRATION)?;
+        }
+        if matches!(version, 1..=4 | 6..=10) {
+            tx.execute_batch(work::MIGRATION)?;
         }
         publish_snapshot(tx, workspace, binding, verified, inventory)
     })

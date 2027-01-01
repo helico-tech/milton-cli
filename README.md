@@ -106,7 +106,7 @@ A leftover rollback journal stops every other index command that reaches the sto
 milton index recover "$workspace" --binding "$binding" --state "$state" --json
 ```
 
-SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":10,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
+SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":11,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
 
 If verification fails, Milton stops. An interrupted initialisation holds no history; preserve that state and initialise a new store in an empty private directory. SQLite may discard a damaged or incomplete journal, or replay only part of it. If the damage was not from an interrupted commit, integrity checks cannot catch every resulting error, and a verified backup is the way back.
 
@@ -114,17 +114,17 @@ If verification fails, Milton stops. An interrupted initialisation holds no hist
 
 ### Refresh, search and rebuild
 
-Only `index refresh` upgrades schemas 1–4 and 6–9 to 10, skipping the isolated rehearsal schema 5. It returns `{"schema_version":10}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact.
+Only `index refresh` upgrades schemas 1–4 and 6–10 to 11, skipping the isolated rehearsal schema 5. It returns `{"schema_version":11}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact.
 
 `index search` is read-only and requires a successful refresh (`index_not_refreshed` otherwise). It searches the last snapshot, not pending edits. Supply a nonblank UTF-8 query of at most 4096 bytes without NUL (`invalid_query`). The query is one literal FTS5 `unicode61` token phrase, not a substring or expression: case and many Latin accents fold, punctuation separates tokens, and `OR` is a word, not an operator.
 
 JSON returns `{"hits":[]}` for no matches. Each hit has `occurrence_id`, `path`, `sidecar` (path or null), `path_match` and `sidecar_match` (paired text). Results sort by UTF-8 path then ID. Each location keeps its opaque ID in this store, even after absence or replacement; moving to a new path gets a different ID. This is not a document identity or proof of unchanged bytes. Protect state: it retains paths and stores sidecar text without encryption.
 
-On schemas 7–9, a matching successful extraction adds `extraction_match` to the same hit, with `attempt_id` (the result ID), `generation`, `profile`, `adapter_sha256`, `engine_sha256` and `model_sha256`. Otherwise the field is absent. Only the current generation and occurrence qualify. Every successful refresh retires these matches, even at unchanged paths: refresh does not hash originals. A failed refresh preserves them. Search never returns the extracted text.
+On schema 7 and later, a matching successful extraction adds `extraction_match` to the same hit, with `attempt_id` (the result ID), `generation`, `profile`, `adapter_sha256`, `engine_sha256` and `model_sha256`. Otherwise the field is absent. Only the current generation and occurrence qualify. Every successful refresh retires these matches, even at unchanged paths: refresh does not hash originals. A failed refresh preserves them. Search never returns the extracted text.
 
 The Rust library’s `search_index` returns `SearchHit` for path and sidecar matches only. The CLI uses `search_index_with_extractions`, which returns `EnrichedSearchHit` with `hit` and optional `extraction_match`. An extraction-only match has both path and sidecar flags set to false.
 
-`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":10}` after a new refresh, or 2, 3, 4, 6, 7, 8 or 9 for a legacy snapshot). Paths, paired text and IDs come from the last refresh, so pending archive edits stay invisible until you refresh again. Rebuild restores extraction terms from retained current successes on schemas 7–10. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage.
+`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":11}` after a new refresh, or 2–4 and 6–10 for a legacy snapshot). Paths, paired text and IDs come from the last refresh, so pending archive edits stay invisible until you refresh again. Rebuild restores extraction terms from retained current successes on schema 7 and later. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage.
 
 ### Inspect and assert document relationships
 
@@ -353,6 +353,33 @@ fetch --json
 
 Fetch re-downloads the page each time but keeps only messages with new bytes, using the same import and attachment provenance as `mail import`. Milton keeps the exact bytes the tool returns: for mbox these are the message without the additions of that format, and the same mail from different sources counts as two messages if their returned bytes differ. Retry an interrupted fetch with the same message still in the page; Milton finishes it before importing anything new. If its folder was already published, the message no longer has to be listed. Otherwise see `milton mail list` and retry with the original EML or cancel before publication.
 
+## Track synthetic administrative work
+
+A task is work to do. An expectation is something awaited from a party; an obligation is a duty owed by a party. Both require `--party`. Work lives only in the private index after `index refresh`, independent of archive contents and unfinished filing or mail imports.
+
+```sh
+demo=$(mktemp -d)
+trap 'rm -rf "$demo"' EXIT
+setup=$(scripts/demo.sh "$demo/work")
+eval "$setup"
+run() {
+  local group=$1 action=$2
+  shift 2
+  cargo run --quiet --locked -- "$group" "$action" "$workspace" --binding "$binding" --state "$state" "$@"
+}
+run index init
+run index refresh
+run work add --kind expectation --title "Receive sample statement" --party "Example Co" --due 2028-02-29
+run work list
+run work edit 1 --clear-due
+run work done 1 --note "Received outside Milton"
+run work drop 1 --note "No longer needed"
+run work reopen 1
+run work show 1
+```
+
+The list shows only open items unless you pass `--all`; dates sort earliest first, followed by undated items. Edit can set or clear (`--clear-party`, `--clear-due`) optional fields. Show lists every version with its UTC recording time, current last. Repeating a change with no effect adds no version. Text is trimmed and normalized to NFC (one nonempty line of up to 1024 UTF-8 bytes, without controls). Use `--json` for current items from list, a version history from show, or `changed` plus the current `item` from add and changes. Work is not indexed for search; protect the index and its backups.
+
 ## Development
 
 ```sh
@@ -362,7 +389,7 @@ cargo test --locked
 scripts/docs.sh
 ```
 
-The docs check runs the quickstart, synthetic filing and synthetic mail examples in temporary storage and compares two renders of CLI help, including nested commands, with the committed reference. Regenerate it with `scripts/docs.sh --write`.
+The docs check runs the quickstart, synthetic filing, mail and work examples in temporary storage and compares two renders of CLI help, including nested commands, with the committed reference. Regenerate it with `scripts/docs.sh --write`.
 
 CI uses the ordinary compiled CLI only to observe the test-only recovery in both directions. The test captures an external `baseline` before append intent and a second one before compensation on the same generated fixture. It runs `doctor` twice after each killed writer and after each retry. Intent alone yields no differences, the synced stage appears as an added file, and publication changes the sidecar relative to that direction's baseline. After compensation, `doctor` must also report a clean result against the original baseline. This is read-only byte and path evidence. Separately, the rehearsal checks publication provenance and holds the original open from the first baseline to verify that an identical-byte replacement cannot pass as preservation. It also verifies that ordinary `index status` and `index inspect` reject rehearsal schema 5.
 

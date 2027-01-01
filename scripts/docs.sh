@@ -67,7 +67,7 @@ grep -Fxq "applied $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-outp
 grep -Fq '"path":"archive/invoice/nota.txt","sidecar":"archive/invoice/nota.txt.md"' "$tmp/filing-output"
 grep -Fxq "Undone plan: $plan" "$tmp/filing-output"
 grep -Fxq "undone $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-output"
-test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 10)."
+test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 11)."
 run_example 'Inspect and import a synthetic mail file' > "$tmp/mail-output"
 cat "$tmp/mail-output"
 grep -Fq '"subject":["Synthetic example"]' "$tmp/mail-output"
@@ -106,6 +106,14 @@ cat "$tmp/fetch-output"
 grep -Eq '^1: "Synthetic fetch": Imported into "mail/2027/2027-01-01 Synthetic fetch \([0-9a-f]{8}\)"$' "$tmp/fetch-output"
 grep -Fq '"position":1,"subject":"Synthetic fetch","status":"already_imported"' "$tmp/fetch-output"
 grep -Fq '"listing_errors":0,"more":false' "$tmp/fetch-output"
+
+run_example 'Track synthetic administrative work' > "$tmp/work-output"
+cat "$tmp/work-output"
+grep -Fxq 'Added work #1.' "$tmp/work-output"
+grep -Fxq '#1 open expectation due 2028-02-29: "Receive sample statement" (party: "Example Co")' "$tmp/work-output"
+grep -Eq '^#1 v3 .*Z done expectation:.* \(note: "Received outside Milton"\)$' "$tmp/work-output"
+grep -Eq '^#1 v4 .*Z dropped expectation:.* \(note: "No longer needed"\)$' "$tmp/work-output"
+grep -Eq '^#1 v5 .*Z open expectation:' "$tmp/work-output"
 
 if scripts/demo.sh "$tmp" > "$tmp/demo-out" 2> "$tmp/demo-error"; then
     echo 'Demo failed to reject an existing path' >&2
