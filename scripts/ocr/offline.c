@@ -46,7 +46,7 @@ static void offline(void) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     if ((fd >= 0 && bind(fd, (struct sockaddr *)&addr, sizeof addr) != -1) ||
-        errno != EPERM || setenv("DYLD_PRINT_LIBRARIES", "1", 1))
+        errno != EPERM)
         exit(125);
     if (fd >= 0) close(fd);
 }
@@ -55,6 +55,9 @@ static void offline(void) {
 int main(int argc, char **argv) {
     if (argc < 2 || !getenv("GITHUB_ACTIONS")) return 125;
     struct rlimit cap = {1048576, 1048576};
+#ifndef __linux__
+    if (setenv("DYLD_PRINT_LIBRARIES", "1", 1)) return 125;
+#endif
     if (setrlimit(RLIMIT_FSIZE, &cap)) return 125;
     unsetenv("GITHUB_ACTIONS");
     offline();
