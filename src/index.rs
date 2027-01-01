@@ -73,6 +73,8 @@ pub enum IndexError {
     InvalidWorkText,
     InvalidWorkDate,
     InvalidWorkNumber,
+    InvalidWorkFile,
+    InvalidWorkDigest,
     WorkPartyRequired,
     WorkNotFound,
     WorkLimit,
@@ -129,6 +131,8 @@ impl IndexError {
             Self::InvalidWorkText => "invalid_work_text",
             Self::InvalidWorkDate => "invalid_work_date",
             Self::InvalidWorkNumber => "invalid_work_number",
+            Self::InvalidWorkFile => "invalid_work_file",
+            Self::InvalidWorkDigest => "invalid_work_digest",
             Self::WorkPartyRequired => "work_party_required",
             Self::WorkNotFound => "work_not_found",
             Self::WorkLimit => "work_limit",
@@ -188,6 +192,8 @@ impl std::fmt::Display for IndexError {
             Self::InvalidWorkText => f.write_str("Use nonempty, single-line work text (up to 1024 UTF-8 bytes after trimming and NFC), without control or bidirectional control characters."),
             Self::InvalidWorkDate => f.write_str("Supply an existing date as YYYY-MM-DD (years 0001–9999)."),
             Self::InvalidWorkNumber => f.write_str("Supply a positive work number from `milton work list --all`."),
+            Self::InvalidWorkFile => f.write_str("Start the path at the archive root, without the archive folder name printed by index search. Choose a readable, single-link file, not the archive marker or a staging file, and do not traverse links. To unlink a changed or missing file, use --sha256 from `milton work show`."),
+            Self::InvalidWorkDigest => f.write_str("Supply a lowercase SHA-256 from `milton work show` (64 hexadecimal digits)."),
             Self::WorkPartyRequired => f.write_str("An expectation or obligation needs a party. Supply or keep --party."),
             Self::WorkNotFound => f.write_str("No work item has that number. See `milton work list --all`."),
             Self::WorkLimit => f.write_str("The store has reached its limit for work numbers or versions. Keep the existing store and its history."),
@@ -520,7 +526,7 @@ fn with_checked_store<T>(
     expected.execute_batch(SCHEMA)?;
     match schema_version {
         1 => (),
-        2..=4 | 6..=11 => {
+        2..=4 | 6..=12 => {
             expected.execute_batch(MIGRATION)?;
             if schema_version >= 3 {
                 expected.execute_batch(associations::MIGRATION)?;
@@ -545,6 +551,9 @@ fn with_checked_store<T>(
             }
             if schema_version >= 11 {
                 expected.execute_batch(work::MIGRATION)?;
+            }
+            if schema_version >= 12 {
+                expected.execute_batch(work::CASE_EVIDENCE_MIGRATION)?;
             }
         }
         #[cfg(test)]
@@ -689,6 +698,9 @@ pub fn refresh_index(workspace: &Path, binding: &Path, state: &Path) -> Result<I
         }
         if matches!(version, 1..=4 | 6..=10) {
             tx.execute_batch(work::MIGRATION)?;
+        }
+        if matches!(version, 1..=4 | 6..=11) {
+            tx.execute_batch(work::CASE_EVIDENCE_MIGRATION)?;
         }
         publish_snapshot(tx, workspace, binding, verified, inventory)
     })

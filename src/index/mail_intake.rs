@@ -400,6 +400,21 @@ pub fn list_mail(workspace: &Path, binding: &Path, state: &Path) -> Result<MailL
     })
 }
 
+// Unlike list_mail, this does not consult the live archive or include a publication
+// whose completion has not been committed.
+pub(super) fn visit_completed(
+    db: &Connection,
+    mut visit: impl FnMut(ImportedMessage),
+) -> Result<()> {
+    let mut stmt = db.prepare(&format!(
+        "SELECT {ROW} FROM mail_imports WHERE outcome='completed' ORDER BY sequence"
+    ))?;
+    for record in stmt.query_map([], row)? {
+        visit(record?.message);
+    }
+    Ok(())
+}
+
 fn start(
     db: &mut Connection,
     v: &storage::Verified,
