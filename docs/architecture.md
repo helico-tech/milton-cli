@@ -76,7 +76,7 @@ This tests process death, not power failure. Require trusted, quiescent local tr
 
 `rule diff` reads and validates the observation once in the parent, then evaluates the two explicit sources in separate fresh children. The library compares suggested categories, not source or proposal revisions, and returns both complete previews only if both evaluations succeed. No index, workspace or archive is consulted, and nothing is persisted.
 
-The input revision binds the validated observation, including its file name and document text. The proposal revision binds the input and chosen category. The rule revision hashes the exact source bytes. The runtime revision (`lua-5.5.1-rules-2`) changes when the bundled Lua, offered functions or limits change. These are revision identifiers, not authentication or approval.
+The input revision binds the validated observation, including its file name and document text. The proposal revision binds the input and chosen category. The rule revision hashes the exact source bytes. The runtime revision (`lua-5.5.1-rules-3`) changes when the bundled Lua, offered functions or limits change. These are revision identifiers, not authentication or approval.
 
 The child is **not a sandbox**: a flaw in Lua could bypass its language restrictions. Only owner-written rules are in scope. Rules from others or from agents require a new decision. See the [decision](adr/0004-owner-written-lua-rules.md) and [limits](security.md#pure-filing-rules).
 

@@ -1,7 +1,7 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 #[path = "index/fixture.rs"]
 #[allow(dead_code)]
 mod storage_fixture;
-use storage_fixture::{snapshot, watched};
+use storage_fixture::{snapshot, watched_for};
 
 const MILTON: &str = env!("CARGO_BIN_EXE_milton");
 const RULE: &str = r#"if input.text:find("invoice", 1, true) then return "invoice" end"#;
@@ -36,6 +36,11 @@ fn context(text: &str) -> Value {
         "sha256": "c".repeat(64),
         "categories": ["invoice", "statement"],
     })
+}
+
+// Rule children may run for six seconds, longer than the shared guard allows.
+fn watched(command: &mut Command, interact: impl FnOnce(&mut Child)) -> Output {
+    watched_for(Duration::from_secs(10), command, interact)
 }
 
 fn rule_command(root: &Path, action: &str, args: &[&str]) -> Command {

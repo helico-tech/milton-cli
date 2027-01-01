@@ -114,7 +114,7 @@ impl std::fmt::Display for RuleError {
 impl std::error::Error for RuleError {}
 
 // Update this by hand when the bundled Lua, offered functions or limits change.
-const RUNTIME_REVISION: &str = "lua-5.5.1-rules-2";
+const RUNTIME_REVISION: &str = "lua-5.5.1-rules-3";
 const RULE_LIMIT: usize = 32 * 1024;
 const MEMORY_LIMIT: usize = 4 * 1024 * 1024;
 const INSTRUCTION_LIMIT: u32 = 5_000_000;
