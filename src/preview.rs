@@ -25,6 +25,7 @@ pub enum PreviewError {
 
 pub(crate) const INPUT_LIMIT: usize = 400 * 1024;
 pub(crate) const CANDIDATE_LIMIT: usize = 512;
+pub(crate) const CATEGORY_LIMIT: usize = 32;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -38,9 +39,9 @@ pub(crate) struct Context {
     pub text: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(untagged, deny_unknown_fields)]
-enum Candidate {
+pub(crate) enum Candidate {
     Abstain {
         version: u8,
         none: bool,
@@ -82,10 +83,9 @@ pub(crate) fn parse_context(json: &str) -> Result<Context, PreviewError> {
         || !lower_hex(&input.sha256, 64)
         || !(1..=8).contains(&input.categories.len())
         || !input.categories.is_sorted_by(|a, b| a < b)
-        || !input
-            .categories
-            .iter()
-            .all(|s| (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase()))
+        || !input.categories.iter().all(|s| {
+            (1..=CATEGORY_LIMIT).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase())
+        })
     {
         return Err(InvalidContext);
     }

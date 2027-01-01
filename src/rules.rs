@@ -10,7 +10,9 @@ use sha2::{Digest, Sha256};
 
 use crate::adapter::{AdapterError, Limits, run_bounded};
 use crate::baseline::hex;
-use crate::preview::{CANDIDATE_LIMIT, Context, INPUT_LIMIT, Preview, parse_context};
+use crate::preview::{
+    CANDIDATE_LIMIT, CATEGORY_LIMIT, Candidate, Context, INPUT_LIMIT, Preview, parse_context,
+};
 use crate::storage::explicit_file;
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -60,7 +62,7 @@ const CHILD_LIMITS: Limits = Limits {
     input: INPUT_LIMIT + 1 + RULE_LIMIT,
     stdout: CANDIDATE_LIMIT,
     stderr: 0,
-    time: Duration::from_secs(1),
+    time: Duration::from_secs(2),
 };
 
 #[doc(hidden)]
@@ -181,7 +183,7 @@ fn evaluate(context: Context, source: &str) -> Result<String, RuleError> {
     )
     .map_err(lua_error)?;
     lua.set_memory_limit(MEMORY_LIMIT).map_err(lua_error)?;
-    let env = environment(&lua, context).map_err(lua_error)?;
+    let env = environment(&lua, &context).map_err(lua_error)?;
     lua.set_hook(
         HookTriggers::new().every_nth_instruction(INSTRUCTION_LIMIT),
         |_, _| Err(mlua::Error::external(LimitExceeded)),
@@ -193,10 +195,37 @@ fn evaluate(context: Context, source: &str) -> Result<String, RuleError> {
         .set_environment(env)
         .into_function()
         .map_err(lua_error)?;
-    candidate(chunk.call(()).map_err(lua_error)?)
+    let mut values: MultiValue = chunk.call(()).map_err(lua_error)?;
+    if values.len() > 1 {
+        return Err(InvalidResult);
+    }
+    let candidate = match values.pop_front() {
+        None | Some(Value::Nil) => Candidate::Abstain {
+            version: context.version,
+            none: true,
+        },
+        Some(Value::String(s)) => {
+            let len = s.as_bytes().len();
+            if len > CANDIDATE_LIMIT {
+                return Err(LimitExceeded);
+            }
+            if !(1..=CATEGORY_LIMIT).contains(&len) {
+                return Err(InvalidResult);
+            }
+            Candidate::Suggest {
+                version: context.version,
+                category: s.to_str().map_err(|_| InvalidResult)?.to_owned(),
+                generation: context.generation,
+                occurrence_id: context.occurrence_id,
+                sha256: context.sha256,
+            }
+        }
+        _ => return Err(InvalidResult),
+    };
+    serde_json::to_string(&candidate).map_err(|_| InvalidResult)
 }
 
-fn environment(lua: &Lua, context: Context) -> mlua::Result<Table> {
+fn environment(lua: &Lua, context: &Context) -> mlua::Result<Table> {
     let globals = lua.globals();
     let env = lua.create_table()?;
     for key in ["assert", "error", "ipairs", "select", "tonumber", "type"] {
@@ -250,52 +279,15 @@ fn environment(lua: &Lua, context: Context) -> mlua::Result<Table> {
 
     let input = lua.create_table()?;
     input.raw_set("version", context.version)?;
-    input.raw_set("generation", context.generation)?;
-    input.raw_set("occurrence_id", context.occurrence_id)?;
-    input.raw_set("sha256", context.sha256)?;
-    input.raw_set("categories", lua.create_sequence_from(context.categories)?)?;
-    input.raw_set("name", context.name)?;
-    input.raw_set("text", context.text)?;
+    input.raw_set("generation", context.generation.as_str())?;
+    input.raw_set("occurrence_id", context.occurrence_id.as_str())?;
+    input.raw_set("sha256", context.sha256.as_str())?;
+    input.raw_set(
+        "categories",
+        lua.create_sequence_from(context.categories.iter().map(String::as_str))?,
+    )?;
+    input.raw_set("name", context.name.as_str())?;
+    input.raw_set("text", context.text.as_str())?;
     env.raw_set("input", input)?;
     Ok(env)
-}
-
-fn candidate(mut values: MultiValue) -> Result<String, RuleError> {
-    if values.len() > 1 {
-        return Err(InvalidResult);
-    }
-    let table = match values.pop_front() {
-        None | Some(Value::Nil) => return Ok(r#"{"version":2,"none":true}"#.into()),
-        Some(Value::Table(table)) => table,
-        Some(Value::String(s)) if s.as_bytes().len() > CANDIDATE_LIMIT => {
-            return Err(LimitExceeded);
-        }
-        _ => return Err(InvalidResult),
-    };
-    let mut fields = serde_json::Map::new();
-    let mut too_large = false;
-    for pair in table.pairs::<Value, Value>() {
-        let (Value::String(key), value) = pair.map_err(lua_error)? else {
-            return Err(InvalidResult);
-        };
-        let key = key.to_str().map_err(|_| InvalidResult)?;
-        let value = match (key.as_ref(), value) {
-            ("version", Value::Integer(v)) => v.into(),
-            ("none", Value::Boolean(v)) => v.into(),
-            ("category" | "generation" | "occurrence_id" | "sha256", Value::String(v)) => {
-                if v.as_bytes().len() > CANDIDATE_LIMIT {
-                    too_large = true;
-                    continue;
-                }
-                v.to_str().map_err(|_| InvalidResult)?.as_ref().into()
-            }
-            _ => return Err(InvalidResult),
-        };
-        fields.insert(key.as_ref().into(), value);
-    }
-    let json = serde_json::to_string(&fields).map_err(|_| InvalidResult)?;
-    if too_large || json.len() > CANDIDATE_LIMIT {
-        return Err(LimitExceeded);
-    }
-    Ok(json)
 }

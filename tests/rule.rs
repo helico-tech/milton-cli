@@ -7,17 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 const MILTON: &str = env!("CARGO_BIN_EXE_milton");
-const RULE: &str = r#"
-if input.name == "sample.txt" and input.text:find("invoice", 1, true) then
-    for _, category in ipairs(input.categories) do
-        if category == "invoice" then
-            return {version = input.version, category = category,
-                    generation = input.generation, occurrence_id = input.occurrence_id,
-                    sha256 = input.sha256}
-        end
-    end
-end
-"#;
+const RULE: &str = r#"if input.text:find("invoice", 1, true) then return "invoice" end"#;
 
 fn context(text: &str) -> Value {
     json!({
@@ -147,7 +137,9 @@ fn library_preview_reports_the_exact_source_revision_separately() {
     let input = context("synthetic invoice").to_string();
     let milton = Path::new(MILTON);
     let first = milton::preview_rule(milton, &input, RULE.as_bytes()).unwrap();
-    let new_source = format!("-- changed comment\n{RULE}");
+    let new_source = format!(
+        "input.version = 9; input.generation = 'other'; input.occurrence_id = 'other'; input.sha256 = 'other'\n{RULE}"
+    );
     let other = milton::preview_rule(milton, &input, new_source.as_bytes()).unwrap();
     assert_eq!(first.preview, other.preview);
     assert_eq!(first.runtime_revision, other.runtime_revision);
@@ -156,6 +148,8 @@ fn library_preview_reports_the_exact_source_revision_separately() {
         milton::preview_rule(milton, &input, RULE.as_bytes()).unwrap(),
         first
     );
+    let abstained = milton::preview_rule(milton, &input, b"return nil").unwrap();
+    assert!(abstained.preview.proposal.is_none());
     assert_eq!(
         milton::preview_rule(milton, "invalid secret input", b"error('secret rule')"),
         Err(milton::RuleError::InvalidInput)
@@ -177,6 +171,7 @@ fn rule_only_sees_the_allowed_functions_and_data() {
         assert(math.random == nil and math.randomseed == nil and table.sort == nil)
         assert(type(input.text) == "string" and tostring(tonumber("3")) == "3")
         assert(table.concat(input.categories, ",") == "invoice,statement")
+        assert(input.name == "sample.txt")
         assert(math.floor(2.5) == 2 and input.text:match("invoice") == "invoice")
     "#;
     fs::write(root.join("rule.lua"), format!("{rule}\n{RULE}")).unwrap();
@@ -198,7 +193,7 @@ fn instruction_memory_and_output_limits_fail_without_partial_results() {
     for rule in [
         "while true do end",
         "local buffer = string.rep('x', 5 * 1024 * 1024); return nil",
-        "return {version=2, category=('x'):rep(600), generation=input.generation, occurrence_id=input.occurrence_id, sha256=input.sha256}",
+        "return ('x'):rep(600)",
     ] {
         fs::write(root.path().join("rule.lua"), rule).unwrap();
         let before = snapshot(root.path());
@@ -217,7 +212,7 @@ fn deadline_stops_work_in_a_single_native_pattern_call() {
     .unwrap();
     let start = Instant::now();
     assert_error(preview(root.path()), "limit_exceeded");
-    assert!(start.elapsed() >= Duration::from_millis(900));
+    assert!(start.elapsed() >= Duration::from_secs(2));
 }
 
 #[test]
@@ -234,22 +229,16 @@ fn rejects_bytecode_and_redacts_syntax_runtime_and_result_errors() {
         (b"return {='redact this secret'}", "invalid_rule"),
         (b"error(input.text .. ' and this secret')", "rule_failed"),
         (b"io.open('never-open-this.txt', 'w')", "rule_failed"),
-        (b"return nil, nil", "invalid_result"),
-        (b"return {'invoice'}", "invalid_result"),
+        (b"return 'invoice', nil", "invalid_result"),
+        (b"return 1", "invalid_result"),
+        (b"return false", "invalid_result"),
+        (b"return function() end", "invalid_result"),
         (
-            b"return {version=2, none=true, approval=true}",
+            b"return {version=2, category='invoice', generation=input.generation, occurrence_id=input.occurrence_id, sha256=input.sha256}",
             "invalid_result",
         ),
-        (
-            RULE.replace("category = category", "category = 'unassigned'")
-                .as_bytes(),
-            "invalid_result",
-        ),
-        (
-            RULE.replace("sha256 = input.sha256", "sha256 = ('d'):rep(64)")
-                .as_bytes(),
-            "invalid_result",
-        ),
+        (b"return 'unassigned'", "invalid_result"),
+        (b"return ('a'):rep(33)", "invalid_result"),
     ] {
         fs::write(root.join("rule.lua"), rule).unwrap();
         let before = snapshot(root);

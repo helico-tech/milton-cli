@@ -168,11 +168,7 @@ Preview a rule you wrote yourself against two explicit synthetic files. Milton r
   trap 'rm -rf "$demo"' EXIT
   demo=$(cd "$demo" && pwd -P)
   printf '%s\n' '{"version":2,"name":"sample.txt","text":"synthetic invoice","generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","occurrence_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","categories":["invoice","statement"]}' > "$demo/input.json"
-  printf '%s\n' 'if input.text:find("invoice", 1, true) then
-    return {version = input.version, category = "invoice",
-            generation = input.generation, occurrence_id = input.occurrence_id,
-            sha256 = input.sha256}
-  end' > "$demo/rule.lua"
+  printf '%s\n' 'if input.text:find("invoice", 1, true) then return "invoice" end' > "$demo/rule.lua"
   cargo run --quiet --locked -- rule preview --input "$demo/input.json" --rule "$demo/rule.lua"
 )
 ```
@@ -182,7 +178,7 @@ Suggested category: invoice
 Evidence: generation aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, occurrence bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, SHA-256 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
 ```
 
-Without a match the rule returns nothing. Add `--json` for `proposal` (or `null`), input, rule and runtime revisions, and the proposal's own revision when present. The evidence is caller-supplied, not independently verified. Suggestions do not confer approval. See [rule limits and trust assumptions](docs/security.md#pure-filing-rules) before running a rule.
+Return one allowed category name as a string, or return nothing (including `nil`). Milton attaches evidence from the observation. Add `--json` for `proposal` (or `null`), input, rule and runtime revisions, and the proposal's own revision when present. The evidence is caller-supplied, not independently verified. Suggestions do not confer approval. See [rule limits and trust assumptions](docs/security.md#pure-filing-rules) before running a rule.
 
 ## Development
 
