@@ -197,9 +197,9 @@ class TraceError(ValueError):
 
 def scan_images(root, expected, trace, mac, listing, seen, overlaps):
     engine = Path('bin/tesseract')
-    # Keep CR visible to status matching without changing image path parsing.
-    for raw in trace.splitlines(keepends=mac):
-        line = raw.decode().removesuffix('\n')
+    rows = trace.split(b'\n') if mac else trace.splitlines()
+    for index, raw in enumerate(rows):
+        line = raw.decode()
         if listing:
             # glibc --list resolves the transitive closure without running initializers.
             if re.fullmatch(r'\s*linux-vdso\.so\.1 \(0x[0-9a-f]+\)', line):
@@ -214,7 +214,9 @@ def scan_images(root, expected, trace, mac, listing, seen, overlaps):
         elif mac:
             if not line.startswith('dyld['):
                 continue
-            match = re.fullmatch(r'dyld\[\d+\]:\s+(?:<[^>]+>\s+)?(/.+)', line.removesuffix('\r'))
+            if index == len(rows) - 1 or line.count('dyld[') != 1 or re.search(r'[\x00-\x1f\x7f]', line):
+                raise TraceError('malformed-record', 'malformed dyld trace')
+            match = re.fullmatch(r'dyld\[\d+\]:\s+(?:<[^>]+>\s+)?(/.+)', line)
             if not match:
                 leaf = r'[A-Za-z0-9_][A-Za-z0-9.+_-]{0,254}'
                 prefix = r'dyld\[[0-9]+\]: '
@@ -381,6 +383,8 @@ def check_libraries(root, expected, trace, mac, *, listing=False, tool=None):
         if listing and isinstance(error, (OSError, RuntimeError)):
             raise ValueError('loader path resolution failed') from None
         if not overlaps:
+            if mac and isinstance(error, UnicodeDecodeError):
+                raise ValueError('invalid UTF-8 in dyld trace') from None
             raise
         # Keep the collision, never the failing path or raw trace.
         if isinstance(error, UnicodeDecodeError):
@@ -566,6 +570,16 @@ def check_dyld(root, engine):
             fallback + '; incomplete trace: interposing' + unavailable)
     rejects(lambda: status('move delayed to loaded: libleptonica.6.dylib', [*entries[:-1], overlap]),
             fallback + '; incomplete trace: missing-runtime' + unavailable)
+
+    valid = ''.join(f'{prefix}{entry}\n' for entry in entries).encode()
+    delayed = b'dyld[7]: move loaded to delayed: Secret'
+    image = b'dyld[7]: /usr/lib/libpng16.16.dylib'
+    for bad in (delayed, image, image + b'\r\n', image + b'\tSecret\n', image + b'\x7fSecret\n',
+                image + b'\x00dyld[7]: /Private/Secret\n', image + b'dyld[7]: /Private/Secret\n'):
+        rejects(lambda: check_libraries(root, pins, valid + bad, True), 'malformed dyld trace')
+        rejects(lambda: check_libraries(root, pins, valid + f'{prefix}{overlap}\n'.encode() + bad, True),
+                fallback + '; incomplete trace: malformed-record' + unavailable)
+    rejects(lambda: check_libraries(root, pins, valid + delayed + b'\n\xff', True), 'invalid UTF-8 in dyld trace')
 
     other = Path('lib/libpng16.dylib')
     rejects(lambda: parse([overlap, *entries, root / other], {**pins, other: pins[extra]}),
