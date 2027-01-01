@@ -14,7 +14,7 @@ Commands:
   doctor    Compare a protected baseline with a verified synthetic archive without writing
   docs      Inspect documents without changing them
   index     Manage a local index for verified synthetic storage
-  filing    Record and review synthetic filing plans without changing the archive
+  filing    Plan, approve, apply and undo filing in a synthetic archive
   rule      Evaluate owner-written filing rules without changing anything
   storage   Check existing storage without changing it
   init      Create milton.toml in an existing directory without overwriting it
@@ -310,7 +310,7 @@ Options:
 ## `milton filing --help`
 
 ```text
-Record and review synthetic filing plans without changing the archive
+Plan, approve, apply and undo filing in a synthetic archive
 
 Usage: milton filing [OPTIONS] <COMMAND>
 

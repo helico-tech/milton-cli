@@ -37,7 +37,7 @@ enum Command {
     /// Manage a local index for verified synthetic storage.
     #[command(subcommand)]
     Index(Index),
-    /// Record and review synthetic filing plans without changing the archive.
+    /// Plan, approve, apply and undo filing in a synthetic archive.
     #[command(subcommand)]
     Filing(Filing),
     /// Evaluate owner-written filing rules without changing anything.

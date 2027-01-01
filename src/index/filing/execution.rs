@@ -142,8 +142,11 @@ fn execute(
             let (mut dirs, ids, positions) = if let Some(op) = last {
                 let dirs = Directories::open(v, e)?;
                 recheck()?;
-                dirs.check_pairing(v, e, undo)?;
                 let positions = dirs.positions(e, &op.identities)?;
+                // With nothing left to move, no pairing can change.
+                if !all_at(e, positions, !undo) {
+                    dirs.check_pairing(v, e, undo)?;
+                }
                 if op.outcome == "completed" && !all_at(e, positions, true) {
                     return Err(IndexError::FilingConflict);
                 }

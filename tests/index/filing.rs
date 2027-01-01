@@ -175,7 +175,7 @@ fn apply_and_undo_refuse_unapproved_stale_conflicting_or_terminal_plans() {
     reject(
         &mut filing.for_plan("undo", &first),
         "plan_not_applied",
-        "This plan has not been applied.",
+        "This plan has not been applied. There is nothing to undo.",
     );
     reject(
         &mut filing.for_plan("apply", &same_document),
@@ -220,7 +220,7 @@ fn apply_and_undo_refuse_unapproved_stale_conflicting_or_terminal_plans() {
     reject(
         &mut filing.for_plan("apply", &first),
         "plan_already_applied",
-        "This plan has already been applied.",
+        "This plan has already been applied. Use `milton filing undo` to move the files back.",
     );
     assert_eq!(filing.f.snapshot(), before);
 
@@ -255,7 +255,7 @@ fn undo_will_not_change_neighbor_pairing_or_claim_restored_names() {
         reject(
             &mut filing.for_plan("undo", &plan),
             "filing_conflict",
-            "The recorded files or their locations no longer match, or the move would change document pairing.",
+            "Filing stopped: the recorded files or their locations changed or could not be checked, or the move would change document pairing. See `milton filing list` for the locations, restore them and try again.",
         );
         assert_eq!(filing.f.snapshot(), before);
         fs::remove_file(path).unwrap();

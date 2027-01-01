@@ -178,7 +178,7 @@ Preview a rule you wrote yourself, then compare it with a new version on the sam
 ```sh
 (
   set -eu
-  demo=$(mktemp -d)
+  demo=$(mktemp -d "${TMPDIR:-/tmp}/milton.XXXXXXXX")
   trap 'rm -rf "$demo"' EXIT
   demo=$(cd "$demo" && pwd -P)
   printf '%s\n' '{"version":2,"name":"sample.txt","text":"synthetic invoice","generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","occurrence_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","categories":["invoice","statement"]}' > "$demo/input.json"
@@ -213,7 +213,7 @@ The rule can use these Lua functions:
 From the repository root, use Python 3 and Cargo to make a new disposable workspace. The demo script refuses existing paths and is not a way to enrol a real archive. It prints shell assignments for the verified workspace, binding, private state and owner-written rule it creates.
 
 ```sh
-demo=$(mktemp -d)
+demo=$(mktemp -d "${TMPDIR:-/tmp}/milton.XXXXXXXX")
 setup=$(scripts/demo.sh "$demo/filing")
 eval "$setup"
 cargo run --quiet --locked -- index init "$workspace" --binding "$binding" --state "$state"
@@ -247,7 +247,7 @@ cargo run --quiet --locked -- filing list "$workspace" --binding "$binding" --st
 cargo run --quiet --locked -- index refresh "$workspace" --binding "$binding" --state "$state"
 ```
 
-The original and notes end up back at their original names. The empty `invoice` folder stays. Remove the temporary `$demo` directory when finished.
+The original and notes end up back at their original names. The empty `invoice` folder stays. Milton creates category folders for the owner only (mode 0700). Remove the temporary `$demo` directory when finished.
 
 A rule suggests only a category. Milton keeps the names and plans moves into that category under the archive root. The report shows the archive-relative paths, their SHA-256 values, and whether the category folder was missing when planned. An empty folder appearing or disappearing does not stale the plan. With `--json`, an abstention returns `null`; otherwise the report is one plan, including `sidecar: null` if there is none. Approval prints the approved plan ID (`{"plan_id":"…"}` with `--json`) and a repeat returns the same result while the plan still matches. Neither command changes the workspace or archive.
 

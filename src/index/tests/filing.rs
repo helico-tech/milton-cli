@@ -334,6 +334,67 @@ fn both_directions_stop_without_changes_when_interrupted_files_conflict() {
 }
 
 #[test]
+fn a_name_taken_after_the_checks_is_not_replaced() {
+    for undo in [false, true] {
+        let (f, plan) = planned_archive();
+        let (w, b, s, id) = (&f.workspace, &f.binding, &f.state, &plan.plan_id);
+        let execute = if undo { undo_filing } else { apply_filing };
+        let archive = w.join("archive");
+        let (from, taken) = if undo {
+            apply_filing(w, b, s, id).unwrap();
+            ("invoice/nota.pdf.md", "nota.pdf.md")
+        } else {
+            ("nota.pdf", "invoice/nota.pdf")
+        };
+        let (from, taken) = (archive.join(from), archive.join(taken));
+        let moving = file_stamp(&from);
+        let mut cmd = initializer(&f, "filing_folders_ready");
+        cmd.env("MILTON_TEST_FILING_PLAN", id);
+        if undo {
+            cmd.env("MILTON_TEST_FILING_UNDO", "1");
+        }
+        let output = watched(&mut cmd, |child| {
+            ready(child);
+            fs::write(&taken, b"new arrival").unwrap();
+            child.stdin.take().unwrap().write_all(b"x").unwrap();
+        });
+        assert!(!output.status.success());
+        assert_eq!(fs::read(&taken).unwrap(), b"new arrival");
+        assert_eq!(file_stamp(&from), moving);
+        fs::remove_file(&taken).unwrap();
+        assert_eq!(execute(w, b, s, id).unwrap().moves.len(), 2);
+    }
+}
+
+#[test]
+fn undo_with_nothing_to_move_ignores_new_notes_at_the_destination() {
+    let f = fixture();
+    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
+    let archive = w.join("archive");
+    fs::remove_file(archive.join("nota.pdf.md")).unwrap();
+    init_index(w, b, s).unwrap();
+    refresh_index(w, b, s).unwrap();
+    prepare_rule_child(&f, "invoice");
+    let plan = propose(&f);
+    approve(&f, &plan);
+    kill_filing(&f, &plan, "filing_folders_ready", false);
+    fs::write(archive.join("invoice/nota.pdf.md"), b"unrelated").unwrap();
+    let before = fixture::snapshot(&archive);
+    assert_eq!(
+        apply_filing(w, b, s, &plan.plan_id).unwrap_err().code(),
+        "filing_conflict"
+    );
+    assert!(
+        undo_filing(w, b, s, &plan.plan_id)
+            .unwrap()
+            .moves
+            .is_empty()
+    );
+    assert_eq!(fixture::snapshot(&archive), before);
+    refresh_index(w, b, s).unwrap();
+}
+
+#[test]
 fn unfinished_filing_blocks_other_writers_and_can_switch_to_undo() {
     let (f, first) = planned_archive();
     let (w, b, s) = (&f.workspace, &f.binding, &f.state);
