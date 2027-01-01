@@ -194,6 +194,9 @@ def scan_images(root, expected, trace, mac, listing):
     for index, raw in enumerate(rows):
         line = raw.decode()
         if listing:
+            # glibc 2.39 can list the already-verified executable first, without a name.
+            if index == 0 and re.fullmatch(rb'\t \(0x[0-9a-f]{16}\)', trace.partition(b'\n')[0]):
+                continue
             # glibc --list resolves the transitive closure without running initializers.
             if re.fullmatch(r'\s*linux-vdso\.so\.1 \(0x[0-9a-f]+\)', line):
                 continue
@@ -291,34 +294,13 @@ def run_native(root, scratch, args, data):
         return output, trace
 
 
-def listing_shape(trace):
-    anonymous = anonymous_first = other_singleton = other_first = named_vdso = False
-    for index, row in enumerate(trace.split(b'\n')):
-        if re.fullmatch(rb'\t \(0x[0-9a-f]{16}\)', row):
-            anonymous = True
-            anonymous_first |= index == 0
-        elif len(row.split()) == 1:
-            other_singleton = True
-            other_first |= index == 0
-        elif re.fullmatch(rb'[ \t]*linux-vdso\.so\.1 \(0x[0-9a-f]+\)', row):
-            named_vdso = True
-    return (f'{anonymous=} {anonymous_first=} {other_singleton=} {other_first=} {named_vdso=}')
-
-
 def preflight(root, expected, scratch, machine, run=run_native):
     loader = {'x86_64': '/lib64/ld-linux-x86-64.so.2', 'aarch64': '/lib/ld-linux-aarch64.so.1'}[machine]
-
-    def listing(stage, executable):
-        try:
-            trace, _ = run(root, scratch, [loader, '--list', executable], b'')
-        except (ValueError, OSError, subprocess.TimeoutExpired):
-            raise ValueError(f'loader {stage} failed') from None
-        print(f'loader {stage}:', listing_shape(trace), flush=True)
-        return trace
-
-    listing('control', '/usr/bin/true')
-    target = listing('target', root / 'bin/tesseract')
-    return check_libraries(root, expected, target, False, listing=True)
+    try:
+        trace, _ = run(root, scratch, [loader, '--list', root / 'bin/tesseract'], b'')
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        raise ValueError('loader target failed') from None
+    return check_libraries(root, expected, trace, False, listing=True)
 
 
 def invoke(root, expected, scratch, args, data):
@@ -536,7 +518,7 @@ def check_sizes(root):
 def check_native(root):
     from unittest.mock import patch
 
-    args = ['/lib/ld-linux-aarch64.so.1', '--list', '/usr/bin/true']
+    args = ['/lib/ld-linux-aarch64.so.1', '--list', root / 'bin/tesseract']
     scratch = root / 'scratch'
     scratch.mkdir()
 
@@ -567,50 +549,34 @@ def check_native(root):
 
 
 def check_preflight(root, expected, listing, paths):
+    from unittest.mock import Mock
+
     row = b'\t (0x0000abcdef123456)'
-    named = 'anonymous=False anonymous_first=False other_singleton=False other_first=False named_vdso=True'
-    other = 'anonymous=False anonymous_first=False other_singleton=True other_first=True named_vdso=False'
-    mixed = 'anonymous=True anonymous_first=True other_singleton=False other_first=False named_vdso=True'
+    first, rest = listing.split(b'\n', 1)
+    for trace in (listing, row + b'\n' + listing):
+        require(check_libraries(root, expected, trace, False, listing=True) == paths, 'target admission')
     reason = 'unsupported loader entry: fields=1 arrow=False path=False'
-    require(listing_shape(listing) == named, 'named virtual shape')
-    require(listing_shape(listing + b'\n' + row) == mixed.replace('first=True', 'first=False'), 'late row')
-    for bad in (row[:-2] + b')', row[:-1] + b'0)', row.replace(b'a', b'A'), row[1:], row + b'\r',
-                row + b'\x1b', b'unknown'):
-        require(listing_shape(bad) == other, 'unexpected singleton shape')
+    for trace in (first + b'\n' + row + b'\n' + rest, row + b'\n' + row + b'\n' + listing):
+        rejects(lambda: check_libraries(root, expected, trace, False, listing=True), reason)
+    rejects(lambda: check_libraries(root, expected, row + b'\n', False, listing=True), 'missing runtime trace')
+    for bad in (row[:-2] + b')', row[:-1] + b'0)', row.replace(b'a', b'A'), row[1:], row.replace(b' ', b''),
+                row + b' ', row + b'\r', row + b'\x1b', b'unknown'):
         rejects(lambda: check_libraries(root, expected, bad + b'\n' + listing, False, listing=True), reason)
 
     for machine, loader in (('aarch64', '/lib/ld-linux-aarch64.so.1'), ('x86_64', '/lib64/ld-linux-x86-64.so.2')):
-        calls = []
-        outputs = iter([listing, row + b'\n' + listing, b'unknown', listing])
+        args = [loader, '--list', root / 'bin/tesseract']
+        run = Mock(return_value=(row + b'\n' + listing, b'private'))
+        require(preflight(root, expected, root, machine, run) == paths, 'target admission')
+        run.assert_called_once_with(root, root, args, b'')
 
-        def synthetic(base, cwd, args, data):
-            require((base, cwd, data) == (root, root, b''), 'listing inputs')
-            calls.append(args)
-            return next(outputs), b'private'
+        run = Mock(return_value=(listing + b'\nlibpng.so => not found', b''))
+        rejects(lambda: preflight(root, expected, root, machine, run), 'missing dependency: libpng.so')
 
-        with redirect_stdout(io.StringIO()) as log:
-            rejects(lambda: preflight(root, expected, root, machine, synthetic), reason)
-            require(preflight(root, expected, root, machine, synthetic) == paths, 'target admission')
-        require(calls == [[loader, '--list', '/usr/bin/true'], [loader, '--list', root / 'bin/tesseract']] * 2,
-                'listing order')
-        require(log.getvalue().splitlines() == [f'loader control: {named}', f'loader target: {mixed}',
-                                               f'loader control: {other}', f'loader target: {named}'],
-                'listing diagnostics')
-
-        for stage, count in (('control', 1), ('target', 2)):
-            calls.clear()
-
-            def failing(base, cwd, args, data):
-                calls.append(args)
-                if len(calls) == count:
-                    raise ValueError('private diagnostic')
-                return listing, b'private'
-
-            with redirect_stdout(io.StringIO()) as log, redirect_stderr(io.StringIO()) as errors:
-                rejects(lambda: preflight(root, expected, root, machine, failing), f'loader {stage} failed')
-            require(len(calls) == count, 'continued after loader failure')
-            require(not errors.getvalue() and log.getvalue() == ('' if count == 1 else f'loader control: {named}\n'),
-                    'unexpected loader failure output')
+        run = Mock(side_effect=ValueError('private diagnostic'))
+        with redirect_stdout(io.StringIO()) as log, redirect_stderr(io.StringIO()) as errors:
+            rejects(lambda: preflight(root, expected, root, machine, run), 'loader target failed')
+        run.assert_called_once_with(root, root, args, b'')
+        require(not log.getvalue() and not errors.getvalue(), 'unexpected loader failure output')
 
 
 def check():
