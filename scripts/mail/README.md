@@ -10,7 +10,9 @@ Require the same reviewed SHA and successful jobs on **all three** runners: `MAI
 - **Fault controls:** a test-only relay passes through the real listing and supplies only a prefix of a real raw read before Milton is killed. Retry with unwrapped Himalaya must match an uninterrupted fetch. A separate relay removes the listed message just before the real read; Milton reports `mail_fetch_read_failed` and stores nothing.
 - **IMAP on Ubuntu:** a temporary, unprivileged Dovecot listens only on loopback. Python's independent `EXAMINE` and `UID FETCH … BODY.PEEK[]` compare UIDVALIDITY, UIDs, message count, persistent flags and bytes, including an unexpunged `\Deleted` message. IMAP presents LF fixtures with CRLF on the wire; the archive must equal those wire bytes. Session-only `\Recent` is excluded. The bounded page reports more mail. Wrong password, unknown account, unknown mailbox and stopped server must each produce `mail_fetch_list_failed` and store nothing.
 
-This checks the released Himalaya binary and a locked debug build of Milton, only on the stated platforms and synthetic inputs. It does not qualify live mail or imply that IMAP `SELECT` is read-only. No hosted result is recorded here yet.
+This checks the released Himalaya binary and a locked debug build of Milton, only on the stated platforms and synthetic inputs. It does not qualify live mail or imply that IMAP `SELECT` is read-only.
+
+[Hosted run 53193235802](https://github.com/helico-tech/milton-cli/actions/runs/53193235802) at `361d5b6f8a009924a8de9d9548502bbeaca9b952` passed with `MAIL CASES 6` on `macos-15` and `MAIL CASES 12` on `ubuntu-24.04` and `ubuntu-24.04-arm`. The macOS job passed on the third attempt; in the first two no runner was available and no step ran.
 
 **Development:** run `cargo build --locked` followed by `python3 -IB scripts/mail/probe.py check`. This runs the six Maildir cases with the existing stand-in. It needs no download, server or real Himalaya. Do not spoof hosted settings.
 
