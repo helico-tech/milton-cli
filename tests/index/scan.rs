@@ -186,7 +186,7 @@ fn extraction_cli_uses_only_embedded_pins_and_requires_explicit_retry() {
     assert_eq!(f.snapshot(), before);
     assert_eq!(
         f.success("recover", &[]),
-        json!({"schema_version":7,"recovered":true})
+        json!({"schema_version":8,"recovered":true})
     );
     build(None);
     super::error(
@@ -196,7 +196,7 @@ fn extraction_cli_uses_only_embedded_pins_and_requires_explicit_retry() {
     assert_eq!(f.success("attempts", &[]), recorded);
 }
 
-fn adapter(exe: &Path) -> [u8; 32] {
+pub(super) fn adapter(exe: &Path) -> [u8; 32] {
     compile(exe, "tests/fixtures/extract.rs")
 }
 
@@ -641,7 +641,7 @@ fn extraction_cannot_start_without_schema_seven() {
     let (f, generation, id) = setup(IMAGE);
     rusqlite::Connection::open(f.db())
         .unwrap()
-        .execute_batch("DROP TABLE extraction_terms; PRAGMA user_version=6")
+        .execute_batch("DROP TABLE filing_approvals; DROP TABLE filing_plans; DROP TABLE extraction_terms; PRAGMA user_version=6")
         .unwrap();
     let req = request(&generation, &id, &f.binding, [0; 32]);
     let before = f.snapshot();

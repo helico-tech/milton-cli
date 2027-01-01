@@ -37,12 +37,17 @@ else
     diff -u "$reference" "$tmp/first"
 fi
 
-awk '/^## Quickstart$/ {section=1; next}
-     /^## / {section=0}
-     section && /^```sh$/ {code=1; next}
-     code && /^```$/ {exit}
-     code {print}' README.md > "$tmp/quickstart.sh"
-TMPDIR="$tmp" bash -eu "$tmp/quickstart.sh" > "$tmp/output"
+run_example() {
+    awk -v heading="## $1" '
+        $0 == heading {section=1; next}
+        /^## / {section=0}
+        section && /^```sh$/ {code=1; next}
+        code && /^```$/ {code=0; next}
+        code {print}' README.md > "$tmp/example.sh"
+    TMPDIR="$tmp" bash -eu "$tmp/example.sh"
+}
+
+run_example Quickstart > "$tmp/output"
 cat "$tmp/output"
 grep -Eq '^Initialized: .+ \(format 1\)$' "$tmp/output"
 grep -Fxq '{"format_version":1}' "$tmp/output"
@@ -50,3 +55,16 @@ if ! grep -Fxq '{"documents":[{"path":"Privé/Archief/nota.txt","sidecar":null}]
     echo 'Quickstart did not print the expected inventory JSON' >&2
     exit 1
 fi
+
+run_example 'Plan and approve synthetic filing' > "$tmp/filing-output"
+cat "$tmp/filing-output"
+plan=$(awk '/^Plan: / {print $2}' "$tmp/filing-output")
+grep -Eq '^Plan: [0-9a-f]{64}$' "$tmp/filing-output"
+grep -Fxq "Approved plan: $plan" "$tmp/filing-output"
+grep -Fxq "approved $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-output"
+if scripts/demo.sh "$tmp" > "$tmp/demo-out" 2> "$tmp/demo-error"; then
+    echo 'Demo failed to reject an existing path' >&2
+    exit 1
+fi
+test ! -s "$tmp/demo-out"
+grep -Fq 'Refusing an existing demo path.' "$tmp/demo-error"

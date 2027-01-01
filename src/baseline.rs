@@ -2,7 +2,7 @@ use crate::{inventory, storage};
 use rustix::fs::{Stat, fstat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, io::Read, path::Path};
+use std::{collections::BTreeMap, fs::File, io::Read, path::Path};
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -78,6 +78,23 @@ pub(crate) fn unchanged(a: &Stat, b: &Stat) -> bool {
         && a.st_ctime_nsec == b.st_ctime_nsec
 }
 
+pub(crate) fn hash_file(file: &File, expected: &Stat) -> Option<String> {
+    let length = u64::try_from(expected.st_size).ok()?;
+    let mut reader = file.take(length + 1);
+    let mut digest = Sha256::new();
+    let mut size = 0;
+    let mut buffer = [0; 65536];
+    loop {
+        let n = reader.read(&mut buffer).ok()?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        digest.update(&buffer[..n]);
+    }
+    (size == length && unchanged(expected, &fstat(file).ok()?)).then(|| hex(&digest.finalize()))
+}
+
 /// Observe a trusted, quiescent synthetic archive without opening an index.
 pub fn capture_baseline(workspace: &Path, binding: &Path) -> Result<Baseline, BaselineError> {
     use BaselineError::{Source, Verification};
@@ -108,7 +125,6 @@ pub(crate) fn observe(verified: &storage::Verified) -> Result<Baseline, Baseline
     let paths = inventory::verified_paths(verified, Some(&mut entries)).map_err(|_| Source)?;
     let mut files = Vec::with_capacity(paths.len());
     let inventory = inventory::pair_sidecars(paths);
-    let mut buffer = [0; 65536];
     let mut record = |path: String, role, original_path| {
         let expected = entries.get(&path).ok_or(Source)?;
         let length = u64::try_from(expected.st_size).map_err(|_| Source)?;
@@ -116,26 +132,13 @@ pub(crate) fn observe(verified: &storage::Verified) -> Result<Baseline, Baseline
         if !unchanged(expected, &fstat(&file).map_err(|_| Source)?) {
             return Err(Source);
         }
-        let mut reader = (&file).take(length + 1);
-        let mut digest = Sha256::new();
-        let mut size_bytes = 0;
-        loop {
-            let n = reader.read(&mut buffer).map_err(|_| Source)?;
-            if n == 0 {
-                break;
-            }
-            size_bytes += n as u64;
-            digest.update(&buffer[..n]);
-        }
-        if size_bytes != length || !unchanged(expected, &fstat(&file).map_err(|_| Source)?) {
-            return Err(Source);
-        }
+        let sha256 = hash_file(&file, expected).ok_or(Source)?;
         files.push(BaselineFile {
             path,
             role,
             original_path,
-            size_bytes,
-            sha256: hex(&digest.finalize()),
+            size_bytes: length,
+            sha256,
         });
         Ok(())
     };

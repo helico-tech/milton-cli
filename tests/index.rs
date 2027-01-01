@@ -12,6 +12,8 @@ mod associations;
 mod closed_output;
 #[path = "index/extraction.rs"]
 mod extraction;
+#[path = "index/filing.rs"]
+mod filing;
 #[path = "index/fixture.rs"]
 mod fixture;
 #[path = "index/intent.rs"]
@@ -323,7 +325,7 @@ fn only_explicit_refresh_upgrades_the_verified_store() {
     for action in ["refresh", "status", "refresh"] {
         assert_eq!(
             f.success(action, &[]),
-            serde_json::json!({"schema_version":7})
+            serde_json::json!({"schema_version":8})
         );
     }
 }
@@ -394,7 +396,7 @@ fn recovery_resolves_stale_journals_without_changing_database() {
     f.valid("init");
     f.success("refresh", &[]);
     let healthy = f.snapshot();
-    let report = |recovered| serde_json::json!({"schema_version":7, "recovered":recovered});
+    let report = |recovered| serde_json::json!({"schema_version":8, "recovered":recovered});
     let mut damaged = [0; 4096];
     damaged[0] = 1; // Nonzero, but not valid rollback-journal magic.
     for contents in [&[][..], &[0; 4096], &damaged] {
@@ -507,6 +509,7 @@ fn rejects_substitution_unknown_schema_and_unsupported_versions() {
         "PRAGMA user_version=5",
         "PRAGMA user_version=6",
         "PRAGMA user_version=7",
+        "PRAGMA user_version=8",
         "PRAGMA journal_mode=WAL",
     ] {
         fs::write(f.db(), &good).unwrap();

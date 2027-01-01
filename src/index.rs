@@ -12,6 +12,7 @@ use std::{
 
 pub mod associations;
 pub mod extraction;
+pub mod filing;
 pub mod intent;
 pub mod scan;
 #[cfg(test)]
@@ -41,6 +42,12 @@ pub enum IndexError {
     AssertionConflict,
     InvalidAppend,
     AppendConflict,
+    Rule(crate::RuleError),
+    StalePlan,
+    DocumentChanged,
+    PlanNotFound,
+    AlreadyFiled,
+    DestinationConflict,
     ExtractionConflict,
     ExtractionUnavailable,
     ScanTooLarge,
@@ -66,6 +73,12 @@ impl IndexError {
             Self::AssertionConflict => "assertion_conflict",
             Self::InvalidAppend => "invalid_append",
             Self::AppendConflict => "append_conflict",
+            Self::Rule(e) => e.code(),
+            Self::StalePlan => "stale_plan",
+            Self::DocumentChanged => "document_changed",
+            Self::PlanNotFound => "plan_not_found",
+            Self::AlreadyFiled => "already_filed",
+            Self::DestinationConflict => "destination_conflict",
             Self::ExtractionConflict => "extraction_conflict",
             Self::ExtractionUnavailable => "extraction_unavailable",
             Self::Busy => "index_busy",
@@ -81,6 +94,18 @@ impl std::fmt::Display for IndexError {
             Self::InterruptedCommit => {
                 f.write_str("Index commit interrupted. Run `milton index recover`.")
             }
+            Self::Rule(error) => error.fmt(f),
+            Self::StalePlan => f.write_str("Filing plan is stale. Review a new plan."),
+            Self::DocumentChanged => {
+                f.write_str("The document is missing, changed or not a plain file pair.")
+            }
+            Self::PlanNotFound => {
+                f.write_str("No filing plan matches that ID. See `milton filing list`.")
+            }
+            Self::AlreadyFiled => f.write_str("The original is already in the category folder."),
+            Self::DestinationConflict => f.write_str(
+                "The filing destination is occupied, unsafe or would change document pairing.",
+            ),
             _ => write!(f, "index operation failed: {}", self.code()),
         }
     }
@@ -405,7 +430,7 @@ fn with_checked_store<T>(
     expected.execute_batch(SCHEMA)?;
     match schema_version {
         1 => (),
-        2..=4 | 6..=7 => {
+        2..=4 | 6..=8 => {
             expected.execute_batch(MIGRATION)?;
             if schema_version >= 3 {
                 expected.execute_batch(associations::MIGRATION)?;
@@ -416,8 +441,11 @@ fn with_checked_store<T>(
             if schema_version >= 6 {
                 extraction::migrate(&expected)?;
             }
-            if schema_version == 7 {
+            if schema_version >= 7 {
                 expected.execute_batch(EXTRACTION_SEARCH)?;
+            }
+            if schema_version >= 8 {
+                expected.execute_batch(filing::MIGRATION)?;
             }
         }
         #[cfg(test)]
@@ -502,6 +530,11 @@ fn with_checked_store<T>(
 
 type SchemaEntry = (String, String, String, Option<String>);
 
+// SQLite changes this connection-local counter for commits by other connections only.
+fn data_version(db: &Connection) -> rusqlite::Result<i64> {
+    db.query_one("PRAGMA data_version", [], |row| row.get(0))
+}
+
 fn schema(db: &Connection) -> Result<Vec<SchemaEntry>> {
     let mut stmt =
         db.prepare("SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY name")?;
@@ -530,6 +563,9 @@ pub fn refresh_index(workspace: &Path, binding: &Path, state: &Path) -> Result<I
         }
         if version <= 4 || version == 6 {
             tx.execute_batch(EXTRACTION_SEARCH)?;
+        }
+        if matches!(version, 1..=4 | 6..=7) {
+            tx.execute_batch(filing::MIGRATION)?;
         }
         publish_snapshot(tx, workspace, binding, verified, inventory)
     })
@@ -585,7 +621,7 @@ fn publish_terms(
          SELECT row_id, path, body FROM occurrences JOIN snapshot USING(row_id);",
     )?;
     let schema_version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if schema_version == 7 {
+    if schema_version >= 7 {
         tx.execute_batch(
             "DELETE FROM extraction_terms;
              INSERT INTO extraction_terms(rowid, body)
@@ -681,7 +717,7 @@ fn search<T>(
         }
         let phrase = format!("\"{}\"", query.replace('"', "\"\""));
         // A unique root and linear retries allow at most one success per observation.
-        let extracted = if include_extractions && version == 7 {
+        let extracted = if include_extractions && version >= 7 {
             "SELECT row_id, attempt_id, generation, profile, observed_adapter, observed_engine, observed_model
              FROM extraction_terms JOIN extraction_attempts ON extraction_terms.rowid=sequence
              JOIN publication USING(generation) JOIN occurrences USING(occurrence_id)

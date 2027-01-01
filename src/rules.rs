@@ -165,7 +165,7 @@ fn read_context(path: &Path) -> Result<Context, RuleError> {
     parse_context(input).map_err(|_| InvalidInput)
 }
 
-fn preview_rule_file(
+pub(crate) fn preview_rule_file(
     executable: &Path,
     context: &Context,
     rule: &Path,

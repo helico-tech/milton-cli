@@ -69,6 +69,9 @@ _Avoid_: Thread, folder
 **Proposal**:
 A suggested action with supporting evidence, not permission or proof of completion.
 
+**Filing Plan**:
+A **Proposal** to move an archived **File** and any paired **Sidecar** into a category folder.
+
 **Approval**:
 An authorised decision permitting a particular revision of a **Proposal** against particular inputs.
 
