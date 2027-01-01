@@ -333,6 +333,11 @@ fn separators_that_share_a_line_make_every_part_uncertain() {
         (format!("--b zz\n{file}row1\n--b--\n"), 1),
         (format!("leading--b\n{file}x\n--b--\n"), 1),
         (format!("--b\n{file}x\n--b--\ntrailing\n--b--;\n"), 1),
+        (format!("--b\n{file}row1\n--b--\u{c}\nrow2\n"), 1),
+        (
+            format!("--b\n{file}one\n--b\n{file}two--bX\n{file}guessed"),
+            3,
+        ),
         (
             format!(
                 "--b\n{file}x\n--b\nContent-Type: message/rfc822\n\nSubject: s\n{file}y\n--b zz\n\nz\n--b--\n"
@@ -462,6 +467,10 @@ fn intact_messages_have_no_problems() {
         ),
         (
             "Content-Type: multipart/mixed; boundary=b\n\n--b\n--b--\n",
+            false,
+        ),
+        (
+            "Content-Type: multipart/mixed; boundary=b\n\n--b\n\ntext--bX\nmore--b\n--b--\n",
             false,
         ),
         (

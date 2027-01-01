@@ -424,8 +424,12 @@ fn multipart_damage(part: &MessagePart<'_>) -> (bool, bool) {
             .unwrap_or_default()
             .split(|&b| b == b'\n')
         {
+            // A part that ends within a line was cut by a guessed separator.
+            bad_separator |= !own_line && !matches!(line, b"" | b"\r");
             if let Some(rest) = after_boundary(line) {
-                bad_separator |= !own_line || !matches!(rest.trim_ascii_end(), b"" | b"--");
+                let rest = rest.strip_suffix(b"\r").unwrap_or(rest);
+                let text = rest.strip_prefix(b"--").unwrap_or(rest);
+                bad_separator |= !text.iter().all(|b| matches!(b, b' ' | b'\t'));
                 lost_parts |= closed;
                 opened = true;
                 closed |= rest.starts_with(b"--");
