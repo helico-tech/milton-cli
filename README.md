@@ -318,7 +318,40 @@ store mail list --json
 
 Import, list and cancel show short text by default; add `--json` for scripts. Import keeps `message.eml` byte for byte. It saves intact parts that are marked as attachments or have a filename (including a MIME `name` without a disposition). A named PDF marked inline still gets saved. Images marked inline, images with a Content-ID that are not marked as attachments, forwarded messages themselves, multipart containers, damaged parts and unnamed unmarked parts such as calendar alternatives stay in the EML. Eligible parts inside a forwarded message can still be saved. Check `parts` and `problems` even when import succeeds. A nonempty attachment matching an existing file is marked `reused`; another message carrying it adds a source, not a copy. List reports attachment SHA-256 values with their source message hashes; empty attachments have separate entries identified by their paths. Recorded paths are as of import, even if a file or folder has since moved or been deleted.
 
-Retry an interrupted import with the same EML. If a database commit was interrupted, run `milton index recover` first. Once the final folder is verified, retry can finish even if the input is gone (the CLI still takes `--file`) or a reused file has moved or changed. Before publication reused files must still match. To abandon an unpublished import, run `milton mail cancel <workspace> --binding <binding> --state <state>`. It discards only the expected staging files and may leave empty parent folders. If a location or entry is unexpected, preserve it and resolve the conflict before retrying or cancelling. An unfinished import blocks refresh and filing changes in that store. This is synthetic local intake only: no mailbox access, batch import, body indexing, or undo or removal of a published import. See [mail intake limits](docs/security.md#local-mail-intake).
+Retry an interrupted import with the same EML. If a database commit was interrupted, run `milton index recover` first. Once the final folder is verified, retry can finish even if the input is gone (the CLI still takes `--file`) or a reused file has moved or changed. Before publication reused files must still match. To abandon an unpublished import, run `milton mail cancel <workspace> --binding <binding> --state <state>`. It discards only the expected staging files and may leave empty parent folders. If a location or entry is unexpected, preserve it and resolve the conflict before retrying or cancelling. An unfinished import blocks refresh and filing changes in that store. Importing an EML file does not access a mailbox, index a body, or undo or remove a published import. See [mail intake limits](docs/security.md#local-mail-intake).
+
+## Fetch from a synthetic mailbox
+
+`milton mail fetch <workspace> --binding <binding> --state <state> --program <absolute-path-to-himalaya> --config <absolute-config-path> --account <name> [--mailbox <name>] [--limit <n>] [--json]` fetches the first page in the mailbox's listing order (usually newest first), using the account's inbox unless you name a mailbox. The default limit is 25, the maximum 100. It reports the listed subject, archive folder and outcome for each message, without body text, and says when more messages remain. With `--json`, check `messages`, `listing_errors` and `more`. Message and partial-listing failures leave a report on stdout and exit nonzero; an archive or index error stops the fetch.
+
+This example runs a stand-in for Himalaya v3.0.0 against disposable Maildir-shaped data. This integration is tested with synthetic mail only, not yet with the real tool. Himalaya can send and change mail when used outside Milton's two read commands; use a read-only login or token where the provider offers one. See [fetch limits](docs/security.md#provider-mail-fetch).
+
+```sh
+demo=$(mktemp -d)
+demo=$(cd "$demo" && pwd -P)
+trap 'rm -rf "$demo"' EXIT
+setup=$(scripts/demo.sh "$demo/intake")
+eval "$setup"
+mkdir -p "$demo/mailbox/new" "$demo/mailbox/cur" "$demo/mailbox/tmp"
+printf 'Subject: Synthetic fetch\r\nDate: Fri, 1 Jan 2027 00:00:00 +0000\r\n\r\nA synthetic message.\r\n' > "$demo/mailbox/new/one"
+printf 'stand-in only\n' > "$demo/config"
+python3 -I -B -c 'import shlex,sys; print("#!/bin/sh\nexec " + shlex.join([sys.executable,"-I","-B",sys.argv[1]]) + " \"$@\"")' \
+  "$(pwd -P)/tests/fixtures/himalaya.py" > "$demo/stand-in"
+chmod 700 "$demo/stand-in"
+store() {
+  group=$1 action=$2; shift 2
+  cargo run --quiet --locked -- "$group" "$action" "$workspace" --binding "$binding" --state "$state" "$@"
+}
+fetch() {
+  store mail fetch --program "$demo/stand-in" --config "$demo/config" --account synthetic "$@"
+}
+store index init
+store index refresh
+fetch
+fetch --json
+```
+
+Fetch re-downloads the page each time but keeps only messages with new bytes, using the same import and attachment provenance as `mail import`. Milton keeps the exact bytes the tool returns: for mbox these are the message without the additions of that format, and the same mail from different sources counts as two messages if their returned bytes differ. Retry an interrupted fetch with the same message still in the page; Milton finishes it before importing anything new. If it is no longer listed, see `milton mail list` and retry with the original EML or cancel before publication.
 
 ## Development
 

@@ -40,7 +40,7 @@ enum Command {
     /// Plan, approve, apply and undo filing in a synthetic archive.
     #[command(subcommand)]
     Filing(Filing),
-    /// Inspect or import local synthetic mail without accessing a mailbox.
+    /// Inspect or import synthetic mail without changing a mailbox.
     #[command(subcommand)]
     Mail(Mail),
     /// Evaluate owner-written filing rules without changing anything.
@@ -206,6 +206,26 @@ enum Mail {
         /// Single-link EML file outside the archive.
         #[arg(long, value_name = "FILE.EML")]
         file: PathBuf,
+    },
+    /// Fetch and import one page of synthetic mail using Himalaya v3.0.0.
+    Fetch {
+        #[command(flatten)]
+        paths: IndexPaths,
+        /// Absolute path to an owner-trusted Himalaya executable.
+        #[arg(long)]
+        program: PathBuf,
+        /// Absolute path to its trusted configuration.
+        #[arg(long)]
+        config: PathBuf,
+        /// Account name in the Himalaya configuration.
+        #[arg(long)]
+        account: String,
+        /// Mailbox name or alias (defaults to the account's inbox).
+        #[arg(long)]
+        mailbox: Option<String>,
+        /// Maximum messages to fetch, from 1 to 100.
+        #[arg(long, default_value_t = 25, value_parser = clap::value_parser!(u8).range(1..=100))]
+        limit: u8,
     },
     /// List message records and the source of each attachment.
     List(IndexPaths),
@@ -403,6 +423,46 @@ fn print_mail_import(out: &mut impl Write, report: milton::MailImport) -> io::Re
         writeln!(out, "  {:?} {}", problem.position, problem.kind)?;
     }
     writeln!(out, "Run `milton index refresh` to update search.")
+}
+
+fn print_mail_fetch(out: &mut impl Write, report: &milton::MailFetch) -> io::Result<()> {
+    use milton::MailFetchOutcome::*;
+    for entry in &report.messages {
+        write!(
+            out,
+            "{}: {:?}: ",
+            entry.position,
+            entry.subject.as_deref().unwrap_or("No subject")
+        )?;
+        let (status, message) = match &entry.outcome {
+            Imported { message } => ("Imported", message),
+            AlreadyImported { message } => ("Already imported", message),
+            Failed { error, .. } => {
+                writeln!(out, "Failed: {error}")?;
+                continue;
+            }
+        };
+        writeln!(out, "{status} into {:?}", message.folder)?;
+        for problem in &message.problems {
+            writeln!(out, "  {:?} {}", problem.position, problem.kind)?;
+        }
+    }
+    if let Some(diagnostic) = &report.listing_diagnostic {
+        writeln!(
+            out,
+            "Himalaya reported {} listing error(s). {diagnostic}",
+            report.listing_errors
+        )?;
+    } else if report.messages.is_empty() {
+        writeln!(out, "No messages listed.")?;
+    }
+    if report.more {
+        writeln!(
+            out,
+            "The mailbox contains more messages than this fetch looked at."
+        )?;
+    }
+    Ok(())
 }
 
 fn print_mail_listing(out: &mut impl Write, report: milton::MailListing) -> io::Result<()> {
@@ -834,6 +894,46 @@ fn run(cli: &Cli) -> Result<()> {
                 milton::import_mail(&p.workspace, &p.binding, &p.state, file),
                 |out, report| print_mail_import(out, report),
             );
+        }
+        Command::Mail(Mail::Fetch {
+            paths: p,
+            program,
+            config,
+            account,
+            mailbox,
+            limit,
+        }) => {
+            let request = milton::MailFetchRequest {
+                program,
+                config,
+                account,
+                mailbox: mailbox.as_deref(),
+                limit: *limit,
+            };
+            let report = match milton::fetch_mail(&p.workspace, &p.binding, &p.state, &request) {
+                Ok(report) => report,
+                Err(milton::MailFetchError::Index(error)) => {
+                    return mail_evidence(
+                        cli,
+                        Err::<milton::MailFetch, _>(error),
+                        |out, report| print_mail_fetch(out, &report),
+                    );
+                }
+                Err(error) if cli.json => json_error(error.code(), error.to_string(), 1),
+                Err(error) => fail(
+                    format_args!("Mail fetch failed ({}): {error}", error.code()),
+                    1,
+                ),
+            };
+            if cli.json {
+                print_evidence(cli, &report)?;
+            } else {
+                write_report(cli, |out| print_mail_fetch(out, &report));
+            }
+            if report.has_failures() {
+                std::process::exit(1);
+            }
+            return Ok(());
         }
         Command::Mail(Mail::List(p)) => {
             return mail_evidence(

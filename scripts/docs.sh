@@ -101,6 +101,12 @@ assert reused["path"] == part["path"]
 assert listing["attachments"] == [{"sha256": part["decoded"]["sha256"], "messages": [original["sha256"], forwarded["sha256"]]}]
 ' "$tmp/mail-output"
 
+run_example 'Fetch from a synthetic mailbox' > "$tmp/fetch-output"
+cat "$tmp/fetch-output"
+grep -Eq '^1: "Synthetic fetch": Imported into "mail/2027/2027-01-01 Synthetic fetch \([0-9a-f]{8}\)"$' "$tmp/fetch-output"
+grep -Fq '"position":1,"subject":"Synthetic fetch","status":"already_imported"' "$tmp/fetch-output"
+grep -Fq '"listing_errors":0,"more":false' "$tmp/fetch-output"
+
 if scripts/demo.sh "$tmp" > "$tmp/demo-out" 2> "$tmp/demo-error"; then
     echo 'Demo failed to reject an existing path' >&2
     exit 1

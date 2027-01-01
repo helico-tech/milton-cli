@@ -15,7 +15,7 @@ Commands:
   docs      Inspect documents without changing them
   index     Manage a local index for verified synthetic storage
   filing    Plan, approve, apply and undo filing in a synthetic archive
-  mail      Inspect or import local synthetic mail without accessing a mailbox
+  mail      Inspect or import synthetic mail without changing a mailbox
   rule      Evaluate owner-written filing rules without changing anything
   storage   Check existing storage without changing it
   init      Create milton.toml in an existing directory without overwriting it
@@ -423,13 +423,14 @@ Options:
 ## `milton mail --help`
 
 ```text
-Inspect or import local synthetic mail without accessing a mailbox
+Inspect or import synthetic mail without changing a mailbox
 
 Usage: milton mail [OPTIONS] <COMMAND>
 
 Commands:
   inspect  Report headers, body types and attachments in one local EML file
   import   Archive one local EML file or finish an interrupted import
+  fetch    Fetch and import one page of synthetic mail using Himalaya v3.0.0
   list     List message records and the source of each attachment
   cancel   Cancel an interrupted mail import that has not been published
   help     Print this message or the help of the given subcommand(s)
@@ -468,6 +469,28 @@ Options:
       --binding <TRUSTED_EXTERNAL_FILE>
       --state <PRIVATE_EXTERNAL_DIRECTORY>
       --file <FILE.EML>                     Single-link EML file outside the archive
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton mail fetch --help`
+
+```text
+Fetch and import one page of synthetic mail using Himalaya v3.0.0
+
+Usage: milton mail fetch [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --program <PROGRAM> --config <CONFIG> --account <ACCOUNT> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --program <PROGRAM>                   Absolute path to an owner-trusted Himalaya executable
+      --config <CONFIG>                     Absolute path to its trusted configuration
+      --account <ACCOUNT>                   Account name in the Himalaya configuration
+      --mailbox <MAILBOX>                   Mailbox name or alias (defaults to the account's inbox)
+      --limit <LIMIT>                       Maximum messages to fetch, from 1 to 100 [default: 25]
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```

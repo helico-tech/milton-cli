@@ -12,7 +12,7 @@ use std::fs::File;
 
 use crate::{baseline::hex, storage::explicit_file_if_present};
 
-const FILE_LIMIT: u64 = 50 * 1024 * 1024;
+pub(crate) const FILE_LIMIT: usize = 50 * 1024 * 1024;
 const PART_LIMIT: usize = 1024;
 const DEPTH_LIMIT: usize = 16;
 // The parser retains a separate decoded buffer for each encoded message.
@@ -168,14 +168,14 @@ pub(crate) fn read_mail(path: &Path, exclude: Option<&File>) -> Result<Option<Ve
     else {
         return Ok(None);
     };
-    if file.metadata().map_err(|_| MailError::InvalidFile)?.len() > FILE_LIMIT {
+    if file.metadata().map_err(|_| MailError::InvalidFile)?.len() > FILE_LIMIT as u64 {
         return Err(MailError::SizeLimit);
     }
     let mut raw = Vec::new();
-    file.take(FILE_LIMIT + 1)
+    file.take(FILE_LIMIT as u64 + 1)
         .read_to_end(&mut raw)
         .map_err(|_| MailError::InvalidFile)?;
-    if raw.len() as u64 > FILE_LIMIT {
+    if raw.len() > FILE_LIMIT {
         return Err(MailError::SizeLimit);
     }
 
@@ -217,6 +217,9 @@ pub(crate) fn inspect_bytes(
     raw: &[u8],
     intake: &mut impl FnMut(&[usize], &[u8], Separation),
 ) -> Result<MailInspection, MailError> {
+    if raw.len() > FILE_LIMIT {
+        return Err(MailError::SizeLimit);
+    }
     use HeaderName::{Cc, Date, From, MessageId, Subject, To};
     let mut parser = MessageParser::new()
         .max_parts(PART_LIMIT + 1)

@@ -34,6 +34,12 @@ Import holds the exclusive workspace and state guards from verification through 
 
 Within one store, mail and filing share the rule of one unfinished operation: reads remain available (subject to journal recovery), but refresh, filing changes and a different mail import wait. `mail list` distinguishes pending, verified publication before commit, conflict, imported and cancelled. It does not check the live location of completed records or turn staged files into attachment provenance. Import does not publish an index generation: `index refresh` makes the retained files available for normal rules, approval, filing and undo. See [mail intake limits](security.md#local-mail-intake).
 
+### Provider mail fetch
+
+`mail fetch` runs Himalaya v3.0.0's unified `envelope list` for page one and `message read --raw` for each returned ID. The tool chooses the configured backend. Only successful raw output goes to the same byte-based import as `mail import`, without storing provider IDs or cursors. The list supplies display subjects and whether another page exists, not message identity; order is the tool's (e.g. descending IMAP sequence number or descending Maildir message date). Each import acquires and releases its own guards; no Milton locks are held while the tool lists or reads.
+
+If an import is pending, fetch looks for its exact digest before starting a new import. Earlier nonmatching messages can be downloaded again after recovery so fetch never has to keep a page of message bodies in memory. If no match is listed, fetch stops without starting another import. The existing journal recovery and unpublished-stage or published-folder checks still apply. The report retains list positions even when a pending import is finished out of order. See [provider fetch limits](security.md#provider-mail-fetch).
+
 ### Synthetic scan input
 
 The library’s `verify_scan` takes a current generation and occurrence from inspection and a trusted SHA-256 for that original, not a path. Refresh does not hash original bytes. Under shared store guards, verification checks the live original role by strict archive traversal, reads only the selected single-link file and rechecks its open descriptor, directory entry and storage binding. It accepts one canonical `P5\n<width> <height>\n255\n` image with positive decimal dimensions up to 8192, exactly one byte per pixel and at most 8 MiB including the header. The first raster byte is data even if it is whitespace or `#`.
@@ -143,5 +149,5 @@ After interruption, compare each recorded step with observed state. Report unfin
 ## Integration constraints
 
 - Keep discovery read-only. Do not invoke a filing tool if even its preparation step can move duplicates or modify files. Evaluate future filing integrations against the requirement that the original folder tree and Markdown remain usable without Milton or an export step.
-- Start mail read-only. Distinguish provider accounts, aliases and administrative ownership. Evaluate [Himalaya](https://github.com/pimalaya/himalaya) for IMAP and Gmail with a synthetic test mailbox: check stable IDs, unread flags, attachment fidelity and retries. Prefer Gmail's read-only OAuth scope where available.
+- Keep mail access read-only. Distinguish provider accounts, aliases and administrative ownership. The [Himalaya](https://github.com/pimalaya/himalaya) integration is tested with a stand-in and synthetic mail only; qualification against the real tool and a synthetic local IMAP server is separate.
 - [Rules and agents propose](adr/0003-proposals-not-plugins.md); Rust validates evidence, computes paths and retention dates, and applies only authorised operations. See [security](security.md) and the [roadmap](roadmap.md) for gates.
