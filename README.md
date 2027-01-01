@@ -2,7 +2,7 @@
 
 *Paperwork. Sorted.*
 
-Milton is a local-first Rust CLI for personal and business administration. It creates and validates workspace configuration and reports originals and Markdown sidecars in a configured archive. In verified synthetic workspaces it can index paths and paired Markdown for local search. In ordinary builds `baseline`, `doctor` and the filing commands that plan, approve or move files read original contents. Explicit scan extraction requires a separate trusted qualification build. Milton does not import mail.
+Milton is a local-first Rust CLI for personal and business administration. It creates and validates workspace configuration and reports originals and Markdown sidecars in a configured archive. In verified synthetic workspaces it can index paths and paired Markdown for local search. In ordinary builds `baseline`, `doctor` and the filing commands that plan, approve or move files read original contents. Explicit scan extraction requires a separate trusted qualification build. Milton can import an explicit synthetic EML file, but does not access mailboxes.
 
 **Development preview.** Use disposable, synthetic data only. See the [security model](docs/security.md), [roadmap](docs/roadmap.md) and [contribution guide](CONTRIBUTING.md). This repository distributes source under [Apache-2.0](LICENSE); see [third-party dependencies](THIRD_PARTY.md).
 
@@ -275,22 +275,48 @@ cargo run --quiet --locked -- mail inspect "$demo/example.eml" --json
 
 Each header is an array in occurrence order: missing is `[]`, and an empty field is `[""]`. Part positions start at `[1]` for the root and append one-based child numbers, including a forwarded message's own root. Hashes of parts cover transfer-decoded bytes, with no charset conversion. A body part of another type, such as a calendar invitation, is listed among the parts. Problems have a position too: a damaged listed part has `decoded: null`, and a damaged body may have only a problem entry. A report with problems still exits 0 and is not evidence that the mail was complete. Refusals (including non-mail input and limits) exit nonzero; with `--json` their fixed error codes are on stderr. See [mail inspection limits](docs/security.md#local-mail-inspection).
 
-To import the same sample outside the archive, create a verified synthetic workspace with the demo script. The first refresh upgrades the store for mail; refresh again after import to make the new files available for normal filing.
+Import the sample into a verified synthetic workspace. The first result says `Imported`; repeating it returns `already_imported` and changes nothing. Refresh again, then select the attachment's path from `index inspect`, not `message.eml` or the first occurrence.
 
 ```sh
 setup=$(scripts/demo.sh "$demo/import")
 eval "$setup"
-cargo run --quiet --locked -- index init "$workspace" --binding "$binding" --state "$state"
-cargo run --quiet --locked -- index refresh "$workspace" --binding "$binding" --state "$state"
-cargo run --quiet --locked -- mail import "$workspace" --binding "$binding" --state "$state" --file "$demo/example.eml"
-cargo run --quiet --locked -- mail import "$workspace" --binding "$binding" --state "$state" --file "$demo/example.eml" --json
-cargo run --quiet --locked -- mail list "$workspace" --binding "$binding" --state "$state"
-cargo run --quiet --locked -- mail list "$workspace" --binding "$binding" --state "$state" --json
-cargo run --quiet --locked -- mail cancel "$workspace" --binding "$binding" --state "$state"
-cargo run --quiet --locked -- index refresh "$workspace" --binding "$binding" --state "$state"
+store() {
+  group=$1 action=$2; shift 2
+  cargo run --quiet --locked -- "$group" "$action" "$workspace" --binding "$binding" --state "$state" "$@"
+}
+store index init
+store index refresh
+store mail import --file "$demo/example.eml"
+receipt=$(store mail import --file "$demo/example.eml" --json)
+printf '%s\n' "$receipt"
+attachment=$(printf '%s\n' "$receipt" | python3 -c 'import json,sys; print("archive/" + next(p["path"] for p in json.load(sys.stdin)["message"]["parts"] if p["name"] == "sample.bin"))')
+store index refresh
+selection=$(store index inspect --json)
+printf '%s\n' "$selection"
+generation=$(printf '%s\n' "$selection" | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])')
+occurrence=$(printf '%s\n' "$selection" | python3 -c 'import json,sys; print(next(o["occurrence_id"] for o in json.load(sys.stdin)["occurrences"] if o["path"] == sys.argv[1]))' "$attachment")
+proposal=$(store filing plan --generation "$generation" --occurrence "$occurrence" --rule "$rule" --category invoice)
+printf '%s\n' "$proposal"
 ```
 
-The first result says `Imported`; the second returns `already_imported` in JSON and changes nothing. Import, list and cancel show short text by default; add `--json` for scripts. Import keeps `message.eml` byte for byte. It saves intact parts that are marked as attachments or have a filename (including a MIME `name` without a disposition). A named PDF marked inline still gets saved. Images marked inline, images with a Content-ID that are not marked as attachments, forwarded messages themselves, multipart containers, damaged parts and unnamed unmarked parts such as calendar alternatives stay in the EML. Eligible parts inside a forwarded message can still be saved. Check `parts` and `problems` even when import succeeds. A nonempty attachment matching an existing file is marked `reused`; another message carrying it adds a source, not a copy. List reports attachment SHA-256 values with all their source message hashes. Recorded file paths are archive-relative observations at import time, not live paths after filing.
+Check that the plan moves `sample.bin`. If you want that move, approve, apply and inspect the archive. Undo, then import a forwarded copy; it reuses the attachment.
+
+```sh
+plan=$(printf '%s\n' "$proposal" | awk '/^Plan: / { print $2 }')
+store filing approve --plan "$plan"
+store filing apply --plan "$plan"
+cargo run --quiet --locked -- docs inventory "$workspace" --json
+store filing undo --plan "$plan"
+cargo run --quiet --locked -- docs inventory "$workspace" --json
+{
+  printf '%s\n' 'Subject: Forwarded example' 'Content-Type: message/rfc822' ''
+  cat "$demo/example.eml"
+} > "$demo/forward.eml"
+store mail import --file "$demo/forward.eml"
+store mail list --json
+```
+
+Import, list and cancel show short text by default; add `--json` for scripts. Import keeps `message.eml` byte for byte. It saves intact parts that are marked as attachments or have a filename (including a MIME `name` without a disposition). A named PDF marked inline still gets saved. Images marked inline, images with a Content-ID that are not marked as attachments, forwarded messages themselves, multipart containers, damaged parts and unnamed unmarked parts such as calendar alternatives stay in the EML. Eligible parts inside a forwarded message can still be saved. Check `parts` and `problems` even when import succeeds. A nonempty attachment matching an existing file is marked `reused`; another message carrying it adds a source, not a copy. List reports attachment SHA-256 values with their source message hashes; empty attachments have separate entries identified by their paths. Recorded paths are as of import, even if a file or folder has since moved or been deleted.
 
 Retry an interrupted import with the same EML. If a database commit was interrupted, run `milton index recover` first. Once the final folder is verified, retry can finish even if the input is gone (the CLI still takes `--file`) or a reused file has moved or changed. Before publication reused files must still match. To abandon an unpublished import, run `milton mail cancel <workspace> --binding <binding> --state <state>`. It discards only the expected staging files and may leave empty parent folders. If a location or entry is unexpected, preserve it and resolve the conflict before retrying or cancelling. An unfinished import blocks refresh and filing changes in that store. This is synthetic local intake only: no mailbox access, batch import, body indexing, or undo or removal of a published import. See [mail intake limits](docs/security.md#local-mail-intake).
 

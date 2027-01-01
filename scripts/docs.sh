@@ -77,11 +77,29 @@ grep -Fq '"decoded":{"size":3,"sha256":"98ea6e4f216f2fb4b69fff9b3a44842c38686ca6
 grep -Fq '"problems":[]' "$tmp/mail-output"
 grep -Eq '^Imported: [0-9a-f]{64}$' "$tmp/mail-output"
 grep -Fq '"status":"already_imported"' "$tmp/mail-output"
-grep -Eq '^Attachment [0-9a-f]{64}: sources [0-9a-f]{64}$' "$tmp/mail-output"
-grep -Fxq 'No pending mail import.' "$tmp/mail-output"
-grep -Fq '"action":"saved","path":"mail/undated/Synthetic example (' "$tmp/mail-output"
-grep -Eq '"attachments":\[\{"sha256":"98ea6e4f216f2fb4b69fff9b3a44842c38686ca685f3f55dc48c5d3fb1107be4","messages":\["[0-9a-f]{64}"\]\}\]' "$tmp/mail-output"
-test "$(tail -n 1 "$tmp/mail-output")" = "Index ready (schema 10)."
+plan=$(awk '/^Plan: / {print $2}' "$tmp/mail-output")
+grep -Fxq "Approved plan: $plan" "$tmp/mail-output"
+grep -Fxq "Applied plan: $plan" "$tmp/mail-output"
+grep -Fxq "Undone plan: $plan" "$tmp/mail-output"
+python3 -I -B -c '
+import json
+import sys
+
+with open(sys.argv[1]) as output:
+    rows = [json.loads(line) for line in output if line.startswith("{")]
+listing = rows[-1]
+original, forwarded = listing["messages"]
+message = "archive/" + original["folder"] + "/message.eml"
+part, = original["parts"]
+sample = "archive/" + part["path"]
+filed = "archive/invoice/sample.bin"
+applied, undone = ({doc["path"] for doc in row["documents"]} for row in rows if "documents" in row)
+assert {message, filed} <= applied and sample not in applied
+assert {message, sample} <= undone and filed not in undone
+reused, = (p for p in forwarded["parts"] if p["action"] == "reused")
+assert reused["path"] == part["path"]
+assert listing["attachments"] == [{"sha256": part["decoded"]["sha256"], "messages": [original["sha256"], forwarded["sha256"]]}]
+' "$tmp/mail-output"
 
 if scripts/demo.sh "$tmp" > "$tmp/demo-out" 2> "$tmp/demo-error"; then
     echo 'Demo failed to reject an existing path' >&2
