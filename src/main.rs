@@ -291,30 +291,16 @@ fn print_evidence(cli: &Cli, report: impl serde::Serialize) -> Result<()> {
     Ok(())
 }
 
-// Keep serialized JSON terminal-safe without changing what it decodes to.
+// Escape characters that JSON allows but a terminal may act on or hide.
 fn terminal_json(text: &str) -> String {
-    use std::fmt::Write as _;
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next().expect("complete JSON escape") {
-                'b' => out.push_str("\\u0008"),
-                't' => out.push_str("\\u0009"),
-                'n' => out.push_str("\\u000a"),
-                'f' => out.push_str("\\u000c"),
-                'r' => out.push_str("\\u000d"),
-                c => {
-                    out.push('\\');
-                    out.push(c);
-                }
-            },
-            c if c >= '\x7f' && c.escape_debug().next() == Some('\\') => {
-                for unit in c.encode_utf16(&mut [0; 2]) {
-                    write!(out, "\\u{unit:04x}").unwrap();
-                }
+    for c in text.chars() {
+        if c >= '\x7f' && c.escape_debug().next() == Some('\\') {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
             }
-            c => out.push(c),
+        } else {
+            out.push(c);
         }
     }
     out

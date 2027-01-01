@@ -383,7 +383,7 @@ fn json_escapes_nonprinting_names_without_changing_decoded_paths() {
         assert!(output.status.success() && output.stderr.is_empty());
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(
-            text.contains(r"notes\u000a\u007f\u009b\u2028\u2029\u200b\u202e\udb40\udc01.pdf"),
+            text.contains(r"notes\n\u007f\u009b\u2028\u2029\u200b\u202e\udb40\udc01.pdf"),
             "{text:?}"
         );
         assert_eq!(
