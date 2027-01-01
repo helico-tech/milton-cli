@@ -2,7 +2,7 @@
 
 *Paperwork. Sorted.*
 
-Milton is a local-first Rust CLI for personal and business administration. It creates and validates workspace configuration and reports originals and Markdown sidecars in a configured archive. In verified synthetic workspaces it can index paths and paired Markdown for local search. In ordinary builds only `baseline` and `doctor` read original contents. Explicit scan extraction requires a separate trusted qualification build. Milton does not import mail.
+Milton is a local-first Rust CLI for personal and business administration. It creates and validates workspace configuration and reports originals and Markdown sidecars in a configured archive. In verified synthetic workspaces it can index paths and paired Markdown for local search. In ordinary builds `baseline`, `doctor` and filing plan and approval read original contents. Explicit scan extraction requires a separate trusted qualification build. Milton does not import mail.
 
 **Development preview.** Use disposable, synthetic data only. See the [security model](docs/security.md), [roadmap](docs/roadmap.md) and [contribution guide](CONTRIBUTING.md). This repository distributes source under [Apache-2.0](LICENSE); see [third-party dependencies](THIRD_PARTY.md).
 
@@ -106,7 +106,7 @@ A leftover rollback journal stops every other index command that reaches the sto
 milton index recover "$workspace" --binding "$binding" --state "$state" --json
 ```
 
-SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":7,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
+SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":8,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
 
 If verification fails, Milton stops. An interrupted initialisation holds no history; preserve that state and initialise a new store in an empty private directory. SQLite may discard a damaged or incomplete journal, or replay only part of it. If the damage was not from an interrupted commit, integrity checks cannot catch every resulting error, and a verified backup is the way back.
 
@@ -114,17 +114,17 @@ If verification fails, Milton stops. An interrupted initialisation holds no hist
 
 ### Refresh, search and rebuild
 
-Only `index refresh` upgrades schemas 1–4 and 6 to 7, skipping the isolated rehearsal schema 5. It returns `{"schema_version":7}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact.
+Only `index refresh` upgrades schemas 1–4 and 6–7 to 8, skipping the isolated rehearsal schema 5. It returns `{"schema_version":8}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact.
 
 `index search` is read-only and requires a successful refresh (`index_not_refreshed` otherwise). It searches the last snapshot, not pending edits. Supply a nonblank UTF-8 query of at most 4096 bytes without NUL (`invalid_query`). The query is one literal FTS5 `unicode61` token phrase, not a substring or expression: case and many Latin accents fold, punctuation separates tokens, and `OR` is a word, not an operator.
 
 JSON returns `{"hits":[]}` for no matches. Each hit has `occurrence_id`, `path`, `sidecar` (path or null), `path_match` and `sidecar_match` (paired text). Results sort by UTF-8 path then ID. Each location keeps its opaque ID in this store, even after absence or replacement; moving to a new path gets a different ID. This is not a document identity or proof of unchanged bytes. Protect state: it retains paths and stores sidecar text without encryption.
 
-On schema 7, a matching successful extraction adds `extraction_match` to the same hit, with `attempt_id` (the result ID), `generation`, `profile`, `adapter_sha256`, `engine_sha256` and `model_sha256`. Otherwise the field is absent. Only the current generation and occurrence qualify. Every successful refresh retires these matches, even at unchanged paths: refresh does not hash originals. A failed refresh preserves them. Search never returns the extracted text.
+On schema 7 or 8, a matching successful extraction adds `extraction_match` to the same hit, with `attempt_id` (the result ID), `generation`, `profile`, `adapter_sha256`, `engine_sha256` and `model_sha256`. Otherwise the field is absent. Only the current generation and occurrence qualify. Every successful refresh retires these matches, even at unchanged paths: refresh does not hash originals. A failed refresh preserves them. Search never returns the extracted text.
 
 The Rust library’s `search_index` returns `SearchHit` for path and sidecar matches only. The CLI uses `search_index_with_extractions`, which returns `EnrichedSearchHit` with `hit` and optional `extraction_match`. An extraction-only match has both path and sidecar flags set to false.
 
-`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":7}` after a new refresh, or 2, 3, 4 or 6 for a legacy snapshot). Paths, paired text and IDs come from the last refresh, so pending archive edits stay invisible until you refresh again. Rebuild restores extraction terms from retained current successes on schema 7. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage.
+`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":8}` after a new refresh, or 2, 3, 4, 6 or 7 for a legacy snapshot). Paths, paired text and IDs come from the last refresh, so pending archive edits stay invisible until you refresh again. Rebuild restores extraction terms from retained current successes on schema 7 or 8. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage.
 
 ### Inspect and assert document relationships
 
@@ -139,13 +139,13 @@ milton index inspect "$workspace" --binding "$binding" --state "$state" --json
 
 Inspection is read-only. It returns `generation`, `occurrences` in path order (including `occurrence_id`, `path`, `sidecar` and `file_id`, null when unassociated), and all `assertions` in recording order. An assertion returns the saved `document_id`, `generation`, `origin: caller_assertion` and `representations` in first request order. Each `representation_id` groups `files` in path order with distinct `file_id` values and their occurrence and path evidence, including the sidecar path or null at that refresh. These are caller statements, not authentication, approval or proof of original contents. Keep the private store backed up: neither search nor the archive can reconstruct this history.
 
-Use the exact opaque IDs (32 lowercase hex digits). Empty groups, malformed IDs and repeated occurrences are `invalid_assertion`. Both commands need a schema 3, 4, 6 or 7 refresh (`index_not_refreshed` otherwise). An old generation is `stale_generation`, even for a retry. Unknown, foreign or absent occurrences are `occurrence_not_present`. Retrying the same groups in any order in the same generation returns the same record; any other overlap is `assertion_conflict`. Disjoint selections create separate documents. Nothing is reassigned. Refresh never transfers associations to new observations, even at unchanged paths. Rebuild leaves the generation and evidence alone.
+Use the exact opaque IDs (32 lowercase hex digits). Empty groups, malformed IDs and repeated occurrences are `invalid_assertion`. Both commands need a schema 3, 4 or 6–8 refresh (`index_not_refreshed` otherwise). An old generation is `stale_generation`, even for a retry. Unknown, foreign or absent occurrences are `occurrence_not_present`. Retrying the same groups in any order in the same generation returns the same record; any other overlap is `assertion_conflict`. Disjoint selections create separate documents. Nothing is reassigned. Refresh never transfers associations to new observations, even at unchanged paths. Rebuild leaves the generation and evidence alone.
 
 ## Pending synthetic sidecar intent (library only)
 
 Milton 0.4.0 exposes preparation and read-only inspection of a pending append in the Rust library, not in the CLI. `index inspect` reports published locations and document assertions, not pending intent. Run `cargo test --locked --test index intent::` and `cargo test --locked --lib kill_after_durable_intent` for disposable examples. Use only trusted, quiescent synthetic fixtures, never a live archive.
 
-On schema 4, 6 or 7, `prepare_sidecar_append` checks the caller’s binding digest, configured root, exact pair and both SHA-256 revisions against a fresh strict archive observation. It records one literal UTF-8 suffix (1–4096 bytes, no NUL; result at most 1 MiB) and exact prior bytes **in private SQLite only**. An identical request against matching sources returns the same opaque changeset ID. A different pending request conflicts. Refresh and rebuild retain the record.
+On schema 4 or 6–8, `prepare_sidecar_append` checks the caller’s binding digest, configured root, exact pair and both SHA-256 revisions against a fresh strict archive observation. It records one literal UTF-8 suffix (1–4096 bytes, no NUL; result at most 1 MiB) and exact prior bytes **in private SQLite only**. An identical request against matching sources returns the same opaque changeset ID. A different pending request conflicts. Refresh and rebuild retain the record.
 
 `inspect_pending_append` returns no intent or the recorded caller provenance, pair and expected/proposed digests without the text. It checks storage, not current pair contents. This is neither approval nor completed history. There is no public publish, resume, compensation or cleanup operation.
 
@@ -165,9 +165,9 @@ milton index extract "$workspace" --binding "$binding" --state "$state" --json \
 
 For one [synthetic P5](docs/architecture.md#synthetic-scan-input), use the current `index inspect` generation and occurrence ID and a trusted lowercase SHA-256 of the entire original. With `--json`, success writes one redacted attempt to stdout. A recorded failure exits 1 with `error.code` = `extraction_failed` and the same record shape under `attempt` on stderr. For example, a missing provisioned model records `attempt.failure` = `unavailable`. Inspect history after **any** error: a write to stdout can fail after commit. Nothing retries automatically. To retry a failed or interrupted leaf, repeat the selection with unchanged pins and append `--prior-id <attempt_id>`; a new record links to the old one. Without `--json`, records are indented.
 
-`inspect_extraction_attempts(workspace, binding, state)` reads schemas 6 and 7 in recorded order. Earlier shipped schemas return `index_not_refreshed` without migration. Schema 6 binaries cannot open schema 7; there is no downgrade. Schema 5 remains test-only. Use disposable synthetic stores only.
+`inspect_extraction_attempts(workspace, binding, state)` reads schemas 6–8 in recorded order. Earlier shipped schemas return `index_not_refreshed` without migration. Older binaries cannot open newer schemas; there is no downgrade. Schema 5 remains test-only. Use disposable synthetic stores only.
 
-The report distinguishes unfinished starts, sanitized failures and successes. It includes IDs and digest evidence, never paths, diagnostics or extracted text. **Protect the store, journals and backups:** successful history can retain up to 1 MiB of private UTF-8 text per attempt. Search terms are sensitive too. Refresh and rebuild preserve history. Only schema 7 accepts new attempts, committing success and derived terms together. After [commit recovery](#recover-an-interrupted-commit), an extraction interrupted in its final commit appears as an unfinished start. Inspect history before retrying explicitly.
+The report distinguishes unfinished starts, sanitized failures and successes. It includes IDs and digest evidence, never paths, diagnostics or extracted text. **Protect the store, journals and backups:** successful history can retain up to 1 MiB of private UTF-8 text per attempt. Search terms are sensitive too. Refresh and rebuild preserve history. Only schemas 7 and 8 accept new attempts, committing success and derived terms together. After [commit recovery](#recover-an-interrupted-commit), an extraction interrupted in its final commit appears as an unfinished start. Inspect history before retrying explicitly.
 
 `extract_scan(workspace, binding, state, &request)` runs one [trusted synthetic fixture](docs/architecture.md#extraction-history) under exclusive guards. Supply a current generation and occurrence, trusted input SHA-256 and independently approved adapter, embedded engine and model SHA-256 pins. Start with `prior_id: None`. Only an explicit retry naming the latest failed or interrupted attempt with the same evidence is allowed. Check the returned status: a recorded failure also returns an attempt. After an error inspect history before taking any action. `cargo test --locked --test index scan::extraction` exercises this path, including process death. This is not an OCR qualification.
 
@@ -207,6 +207,26 @@ The rule can use these Lua functions:
 - `math`: `abs`, `ceil`, `floor`, `max`, `min`, `modf`, `tointeger`, `type`, `ult`, plus the constants `maxinteger` and `mininteger`.
 
 `string.lower` and `string.upper` change only ASCII letters: `É` stays `É`. Use dense arrays for sequences. The result of `#` on a table with gaps can differ between runs.
+
+## Plan and approve synthetic filing
+
+Use a [verified synthetic workspace](#verify-synthetic-storage) and [private index store](#initialise-a-synthetic-index-store). Run `index refresh` to publish a generation and upgrade to schema 8. In `index inspect`, choose an original outside the `invoice` folder and copy its generation and occurrence IDs.
+
+```sh
+milton index inspect "$workspace" --binding "$binding" --state "$state" --json
+# Set generation and occurrence from the report. Choose a new rule path in temporary storage.
+printf '%s\n' 'return "invoice"' > "$rule"
+milton filing plan "$workspace" --binding "$binding" --state "$state" \
+  --generation "$generation" --occurrence "$occurrence" --rule "$rule" \
+  --category invoice --category statement
+# Review the moves and set plan to the printed plan ID before approving.
+milton filing approve "$workspace" --binding "$binding" --state "$state" --plan "$plan"
+milton filing list "$workspace" --binding "$binding" --state "$state"
+```
+
+A rule suggests only a category. Milton keeps the names and plans moves into that category under the archive root. The report shows the archive-relative paths, both SHA-256 values if a sidecar is present, and whether the category folder would be created. With `--json`, an abstention returns `null`; otherwise the report is one plan, including `sidecar: null` if there is none. Approval returns `{"plan_id":"…"}` and a repeat returns the same result while the plan still matches. Neither command changes the workspace or archive.
+
+List returns plans in recorded order (`[{"state":"proposed","plan":{…}}]` with `--json`). It reports `stale` after a refresh, otherwise `proposed` or `approved`; it does not check live document files. Approval rechecks the live inputs and destination and refuses stale plans. A local command line cannot prove who typed it. Keep access to the CLI and its store private. [Filing limits](docs/security.md#proposal-and-approval) apply; there is no apply or undo command yet.
 
 ## Development
 

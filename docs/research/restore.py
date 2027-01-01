@@ -16,7 +16,7 @@ BACKUP_LIMIT = 1024 * 1024
 EVIDENCE_LIMIT = 16384
 STORE = 'state/index/store.sqlite3'
 # Pinned from independent, CLI-verified fresh stores, never from a backup (see restore.md).
-SCHEMA_7_SHA256 = 'ee1da3a7ce5a1e479241cf898d880aecd10c32229b8ce8fe895ee4ad083124e3'
+SCHEMA_8_SHA256 = 'd67e426ff751809d8dfc2dffae9caaea7cedcee5c16255b30b52d216817798f2'
 ARCHIVE = 'workspace/archive'
 FIXTURE = {
     'workspace/milton.toml': b'format_version = 1\n[archive]\nroot = "archive"\n',
@@ -142,15 +142,17 @@ def check_store(root, files, view):
             require(db.execute(query).fetchall() == expected, f'{name} mismatch')
 
         check('journal', 'PRAGMA journal_mode', [('delete',)])
-        check('schema', 'PRAGMA user_version', [(7,)])
+        check('schema', 'PRAGMA user_version', [(8,)])
         objects = db.execute('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name').fetchall()
         require(sha256(json.dumps(objects, separators=(',', ':')).encode()).hexdigest()
-                == SCHEMA_7_SHA256, 'schema objects mismatch')
+                == SCHEMA_8_SHA256, 'schema objects mismatch')
         check('extraction attempts', '''SELECT sequence,attempt_id,prior_id,generation,occurrence_id,
               input_sha256,profile,expected_adapter,expected_engine,expected_model,observed_adapter,
               observed_engine,observed_model,delivered_sha256,status,failure,retained_text
               FROM extraction_attempts''', [])
         check('extraction terms', 'SELECT rowid FROM extraction_terms', [])
+        check('filing plans', 'SELECT * FROM filing_plans', [])
+        check('filing approvals', 'SELECT * FROM filing_approvals', [])
         check('pending intent', 'SELECT * FROM pending_append', [])
         check('integrity', 'PRAGMA integrity_check', [('ok',)])
         check('foreign keys', 'PRAGMA foreign_key_check', [])
@@ -260,16 +262,16 @@ def rehearsal():
                 require(edit.rowcount == 2, 'missing historical control')
         reject(encode({**files, STORE: copy.read_bytes()}), evidence, 'backup mismatch')
 
-    # These valid SQLite stores still claim version 7. Match each test digest so
+    # These valid SQLite stores still claim version 8. Match each test digest so
     # the structural check, not the byte comparison, must reject the change.
-    for change in ('DROP TABLE extraction_terms', 'DROP INDEX extraction_roots',
+    for change in ('DROP TABLE extraction_terms', 'DROP INDEX extraction_roots', 'DROP TABLE filing_approvals',
                    'ALTER TABLE extraction_attempts ADD COLUMN unexpected TEXT'):
         with TemporaryDirectory() as tmp:
             copy = Path(tmp) / 'changed.sqlite3'
             copy.write_bytes(files[STORE])
             with closing(sqlite3.connect(copy)) as db:
                 db.execute(change)
-                require(db.execute('PRAGMA user_version').fetchone() == (7,), 'wrong control version')
+                require(db.execute('PRAGMA user_version').fetchone() == (8,), 'wrong control version')
                 require(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'invalid control')
             changed = copy.read_bytes()
             test_evidence = json.loads(evidence)

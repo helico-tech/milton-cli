@@ -255,7 +255,7 @@ fn only_refresh_adds_pending_storage_without_losing_generation_history() {
     let f = fixture();
     let (w, b, s) = (&f.workspace, &f.binding, &f.state);
     f.init().unwrap();
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 7);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 8);
     let view = inspect_index(w, b, s).unwrap();
     let doc = assert_document(
         w,
@@ -271,7 +271,7 @@ fn only_refresh_adds_pending_storage_without_losing_generation_history() {
     rusqlite::Connection::open(s.join("index/store.sqlite3"))
         .unwrap()
         .execute_batch(
-            "DROP TABLE extraction_terms; DROP TABLE extraction_attempts; DROP TABLE pending_append; PRAGMA user_version=3",
+            "DROP TABLE filing_approvals; DROP TABLE filing_plans; DROP TABLE extraction_terms; DROP TABLE extraction_attempts; DROP TABLE pending_append; PRAGMA user_version=3",
         )
         .unwrap();
     assert_eq!(rebuild_index(w, b, s).unwrap().schema_version, 3);
@@ -290,7 +290,7 @@ fn only_refresh_adds_pending_storage_without_losing_generation_history() {
         Err(IndexError::NotRefreshed)
     ));
     assert_eq!(f.snapshot(), before);
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 7);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 8);
     assert_eq!(inspect_index(w, b, s).unwrap().assertions, [doc]);
     assert!(inspect_pending_append(w, b, s).unwrap().is_none());
 }

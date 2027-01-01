@@ -63,7 +63,7 @@ fn object<T: serde::de::DeserializeOwned>(json: &str, limit: usize) -> Option<T>
     serde_json::from_str(json).ok()
 }
 
-fn lower_hex(value: &str, len: usize) -> bool {
+pub(crate) fn lower_hex(value: &str, len: usize) -> bool {
     value.len() == len
         && value
             .bytes()
@@ -71,25 +71,39 @@ fn lower_hex(value: &str, len: usize) -> bool {
 }
 
 pub(crate) fn parse_context(json: &str) -> Result<Context, PreviewError> {
-    use PreviewError::InvalidContext;
-    let input: Context = object(json, INPUT_LIMIT).ok_or(InvalidContext)?;
-    if input.version != 2
-        || !(1..=255).contains(&input.name.len())
-        || matches!(input.name.as_str(), "." | "..")
-        || input.name.contains(['/', '\0'])
-        || input.text.len() > 64 * 1024
-        || !lower_hex(&input.generation, 32)
-        || !lower_hex(&input.occurrence_id, 32)
-        || !lower_hex(&input.sha256, 64)
-        || !(1..=8).contains(&input.categories.len())
-        || !input.categories.is_sorted_by(|a, b| a < b)
-        || !input.categories.iter().all(|s| {
-            (1..=CATEGORY_LIMIT).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase())
-        })
-    {
-        return Err(InvalidContext);
-    }
+    let input: Context = object(json, INPUT_LIMIT).ok_or(PreviewError::InvalidContext)?;
+    input.validate()?;
     Ok(input)
+}
+
+impl Context {
+    pub(crate) fn validate(&self) -> Result<(), PreviewError> {
+        let input = self;
+        if input.version != 2
+            || !(1..=255).contains(&input.name.len())
+            || matches!(input.name.as_str(), "." | "..")
+            || input.name.contains(['/', '\0'])
+            || input.text.len() > 64 * 1024
+            || !lower_hex(&input.generation, 32)
+            || !lower_hex(&input.occurrence_id, 32)
+            || !lower_hex(&input.sha256, 64)
+            || !(1..=8).contains(&input.categories.len())
+            || !input.categories.is_sorted_by(|a, b| a < b)
+            || !input.categories.iter().all(|s| {
+                (1..=CATEGORY_LIMIT).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase())
+            })
+        {
+            return Err(PreviewError::InvalidContext);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn revision(&self) -> Result<String, PreviewError> {
+        Ok(hex(&Sha256::new()
+            .chain_update(b"milton:observation:v2\0")
+            .chain_update(serde_json::to_vec(self).map_err(|_| PreviewError::InvalidContext)?)
+            .finalize()))
+    }
 }
 
 /// Check a synthetic Observed File (JSON ≤400 KiB) and candidate (JSON ≤512 bytes).
@@ -107,10 +121,7 @@ impl Context {
     pub(crate) fn preview(&self, candidate: &str) -> Result<Preview, PreviewError> {
         use PreviewError::*;
         let result: Candidate = object(candidate, CANDIDATE_LIMIT).ok_or(InvalidCandidate)?;
-        let input_revision = hex(&Sha256::new()
-            .chain_update(b"milton:observation:v2\0")
-            .chain_update(serde_json::to_vec(self).map_err(|_| InvalidContext)?)
-            .finalize());
+        let input_revision = self.revision()?;
         let proposal = match result {
             Candidate::Abstain {
                 version: 2,

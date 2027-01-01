@@ -14,6 +14,7 @@ pub use doctor::*;
 mod index;
 pub use index::associations::*;
 pub use index::extraction::*;
+pub use index::filing::*;
 pub use index::intent::*;
 pub use index::scan::{VerifiedScan, verify_scan};
 pub use index::{

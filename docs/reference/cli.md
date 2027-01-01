@@ -14,6 +14,7 @@ Commands:
   doctor    Compare a protected baseline with a verified synthetic archive without writing
   docs      Inspect documents without changing them
   index     Manage a local index for verified synthetic storage
+  filing    Record and review synthetic filing plans without changing the archive
   rule      Evaluate owner-written filing rules without changing anything
   storage   Check existing storage without changing it
   init      Create milton.toml in an existing directory without overwriting it
@@ -298,6 +299,80 @@ Usage: milton index search [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <
 Arguments:
   <WORKSPACE>
   <QUERY>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton filing --help`
+
+```text
+Record and review synthetic filing plans without changing the archive
+
+Usage: milton filing [OPTIONS] <COMMAND>
+
+Commands:
+  plan     Record a plan for one current occurrence if the rule suggests a category
+  approve  Explicitly approve one exact plan after checking it is still current
+  list     List plans and their state in recording order without reading document files
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  Print machine-readable results to stdout
+  -h, --help  Print help
+```
+
+## `milton filing plan --help`
+
+```text
+Record a plan for one current occurrence if the rule suggests a category
+
+Usage: milton filing plan [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --generation <GENERATION> --occurrence <OCCURRENCE> --rule <RULE_LUA> --category <CATEGORIES> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --generation <GENERATION>             Current generation from index inspect
+      --occurrence <OCCURRENCE>             Occurrence ID from index inspect
+      --rule <RULE_LUA>                     Owner-written Lua source
+      --category <CATEGORIES>               Allowed category. Repeat for each category
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton filing approve --help`
+
+```text
+Explicitly approve one exact plan after checking it is still current
+
+Usage: milton filing approve [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --plan <PLAN> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --plan <PLAN>                         Plan ID from filing plan or filing list
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton filing list --help`
+
+```text
+List plans and their state in recording order without reading document files
+
+Usage: milton filing list [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
 
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>

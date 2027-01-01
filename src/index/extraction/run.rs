@@ -85,7 +85,7 @@ fn extract(
         state,
         StoreMode::Write,
         |db, version, verified, recheck| {
-            if version != 7 {
+            if version < 7 {
                 return Err(IndexError::NotRefreshed);
             }
             let digest = hex(&r.input_sha256);
@@ -116,11 +116,7 @@ fn extract(
                 )
                 .optional()?
                 .ok_or(IndexError::ExtractionConflict)?;
-            // SQLite changes this connection-local counter for commits by other connections only.
-            let data_version = |db: &rusqlite::Connection| {
-                db.query_one("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
-            };
-            let version_at_start = data_version(&tx)?;
+            let version_at_start = crate::index::data_version(&tx)?;
             source.check(verified)?;
             recheck()?;
             #[cfg(test)]
@@ -169,7 +165,7 @@ fn extract(
             }
             contents(&state.join("index"), &["store.sqlite3"])?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if data_version(&tx)? != version_at_start {
+            if crate::index::data_version(&tx)? != version_at_start {
                 return Err(IndexError::ExtractionConflict);
             }
             match open_scan(&tx, verified, r.generation, r.occurrence_id, &digest)

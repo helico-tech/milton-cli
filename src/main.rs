@@ -37,6 +37,9 @@ enum Command {
     /// Manage a local index for verified synthetic storage.
     #[command(subcommand)]
     Index(Index),
+    /// Record and review synthetic filing plans without changing the archive.
+    #[command(subcommand)]
+    Filing(Filing),
     /// Evaluate owner-written filing rules without changing anything.
     #[command(subcommand)]
     Rule(Rule),
@@ -124,6 +127,37 @@ enum Storage {
 }
 
 #[derive(Subcommand)]
+enum Filing {
+    /// Record a plan for one current occurrence if the rule suggests a category.
+    Plan {
+        #[command(flatten)]
+        paths: IndexPaths,
+        /// Current generation from index inspect.
+        #[arg(long)]
+        generation: String,
+        /// Occurrence ID from index inspect.
+        #[arg(long)]
+        occurrence: String,
+        /// Owner-written Lua source.
+        #[arg(long, value_name = "RULE_LUA")]
+        rule: PathBuf,
+        /// Allowed category. Repeat for each category.
+        #[arg(long = "category", required = true)]
+        categories: Vec<String>,
+    },
+    /// Explicitly approve one exact plan after checking it is still current.
+    Approve {
+        #[command(flatten)]
+        paths: IndexPaths,
+        /// Plan ID from filing plan or filing list.
+        #[arg(long)]
+        plan: String,
+    },
+    /// List plans and their state in recording order without reading document files.
+    List(IndexPaths),
+}
+
+#[derive(Subcommand)]
 enum Rule {
     /// Evaluate one rule against an explicit synthetic observation.
     Preview {
@@ -180,7 +214,12 @@ fn main() -> Result<()> {
         let command = args().find(|arg| arg != "--json");
         if error.use_stderr()
             && let Some(
-                name @ ("index" | "baseline" | "doctor" | "rule" | milton::RULE_CHILD_COMMAND),
+                name @ ("index"
+                | "baseline"
+                | "doctor"
+                | "rule"
+                | "filing"
+                | milton::RULE_CHILD_COMMAND),
             ) = command.as_ref().and_then(|arg| arg.to_str())
         {
             let message = format!("Invalid {name} arguments. See 'milton {name} --help'.");
@@ -411,6 +450,77 @@ fn run(cli: &Cli) -> Result<()> {
                 println!("Index ready (schema {}).", report.schema_version);
             }
             return Ok(());
+        }
+        Command::Filing(Filing::Plan {
+            paths: p,
+            generation,
+            occurrence,
+            rule,
+            categories,
+        }) => {
+            let report = index_result(
+                cli,
+                std::env::current_exe()
+                    .map_err(|_| milton::IndexError::Rule(milton::RuleError::RuleFailed))
+                    .and_then(|executable| {
+                        milton::plan_filing(
+                            &p.workspace,
+                            &p.binding,
+                            &p.state,
+                            &milton::FilingRequest {
+                                generation: &milton::Generation(generation.clone()),
+                                occurrence_id: &milton::OccurrenceId(occurrence.clone()),
+                                rule,
+                                categories,
+                                executable: &executable,
+                            },
+                        )
+                    }),
+            )?;
+            if cli.json {
+                return print_evidence(cli, report);
+            }
+            write_report(cli, |out| {
+                let Some(plan) = report else {
+                    return writeln!(out, "Rule suggests nothing.");
+                };
+                let e = &plan.evidence;
+                writeln!(out, "Plan: {}\nCategory: {}", plan.plan_id, e.category)?;
+                if e.create_category {
+                    writeln!(out, "The category folder would be created.")?;
+                }
+                for file in std::iter::once(&e.original).chain(e.sidecar.as_ref()) {
+                    writeln!(
+                        out,
+                        "{} -> {} (SHA-256 {})",
+                        file.from.escape_debug(),
+                        file.to.escape_debug(),
+                        file.sha256
+                    )?;
+                }
+                writeln!(
+                    out,
+                    "Rule revision: {}\nRuntime revision: {}\nInput revision: {}",
+                    e.rule_revision, e.runtime_revision, e.input_revision
+                )
+            });
+            return Ok(());
+        }
+        Command::Filing(Filing::Approve { paths: p, plan }) => {
+            let report = index_result(
+                cli,
+                milton::approve_filing(&p.workspace, &p.binding, &p.state, plan),
+            )?;
+            if cli.json {
+                return print_evidence(cli, report);
+            }
+            write_report(cli, |out| {
+                writeln!(out, "Approved plan: {}", report.plan_id)
+            });
+            return Ok(());
+        }
+        Command::Filing(Filing::List(p)) => {
+            return evidence(cli, milton::list_filing(&p.workspace, &p.binding, &p.state));
         }
         Command::Rule(Rule::Preview { input, rule }) => {
             let report = std::env::current_exe()

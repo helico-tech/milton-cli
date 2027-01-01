@@ -1,6 +1,6 @@
 use super::{IndexError, Result, commit_verified, with_store};
 use rusqlite::{Connection, TransactionBehavior};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
 
 pub(super) const MIGRATION: &str = "
@@ -35,9 +35,9 @@ pub(super) const MIGRATION: &str = "
     CREATE INDEX files_by_form ON observed_files(representation_id);
     PRAGMA user_version=3;";
 
-#[derive(Debug, Serialize, PartialEq, Eq)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Generation(pub String);
-#[derive(Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub struct OccurrenceId(pub String);
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct DocumentId(pub String);

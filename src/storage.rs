@@ -101,6 +101,19 @@ fn fixed<const N: usize>(mut file: File) -> Option<[u8; N]> {
     (file.read(&mut [0]).ok()? == 0).then_some(bytes)
 }
 
+pub(crate) fn has_name(dir: &File, name: &str) -> rustix::io::Result<bool> {
+    for entry in rustix::fs::Dir::read_from(dir)? {
+        if entry?.file_name().to_bytes() == name.as_bytes() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn subdirectory(dir: &File, name: &str) -> rustix::io::Result<File> {
+    openat(dir, name, DIRECTORY, Mode::empty()).map(File::from)
+}
+
 fn matches_root(dir: &File, evidence: &[u8]) -> Option<()> {
     let stat = dir.metadata().ok()?;
     if stat.dev() == 0
@@ -111,14 +124,7 @@ fn matches_root(dir: &File, evidence: &[u8]) -> Option<()> {
         return None;
     }
     // A case-folded lookup alone could accept a differently named document.
-    let mut exact = false;
-    for entry in rustix::fs::Dir::read_from(dir).ok()? {
-        if entry.ok()?.file_name().to_bytes() == b".milton-id" {
-            exact = true;
-            break;
-        }
-    }
-    if !exact
+    if !has_name(dir, ".milton-id").ok()?
         || !matches!(
             statat(dir, ".milton-id.md", AtFlags::SYMLINK_NOFOLLOW),
             Err(rustix::io::Errno::NOENT)
@@ -141,7 +147,7 @@ fn descend(parent: &File, relative: &str) -> Option<File> {
         if matches!(part, "" | "." | "..") {
             return None;
         }
-        dir = File::from(openat(&dir, part, DIRECTORY, Mode::empty()).ok()?);
+        dir = subdirectory(&dir, part).ok()?;
     }
     Some(dir)
 }
