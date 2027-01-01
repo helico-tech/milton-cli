@@ -44,6 +44,9 @@ pub(super) fn child_operation(stage: &str) {
             "mail_stage_verified" if std::env::var_os("MILTON_TEST_MAIL_OFFLINE").is_some() => {
                 assert_eq!(result.unwrap_err().code(), "unverified_archive");
             }
+            "mail_parents_ready" if std::env::var_os("MILTON_TEST_REUSED_DRIFT").is_some() => {
+                assert_eq!(result.unwrap_err().code(), "mail_import_conflict");
+            }
             _ => {
                 result.unwrap();
             }
@@ -264,6 +267,87 @@ fn retry_rewrites_expected_stage_bytes_but_needs_original_input_until_publicatio
         b"synthetic attachment bytes"
     );
     assert!(!eml(&f).exists());
+}
+
+fn reused_file(f: &Fixture) -> std::path::PathBuf {
+    let path = archive(f).join("already-filed.bin");
+    fs::write(&path, b"synthetic attachment bytes").unwrap();
+    path
+}
+
+#[test]
+fn verified_publication_can_finish_after_a_reused_file_moves_or_changes() {
+    for (point, moved) in [("mail_renamed", true), ("mail_verified", false)] {
+        let f = store();
+        let (w, b, s) = paths(&f);
+        let reused = reused_file(&f);
+        kill(&f, point);
+        if moved {
+            fs::rename(&reused, reused.with_file_name("moved.bin")).unwrap();
+        } else {
+            fs::write(&reused, b"Synthetic attachment bytes").unwrap();
+        }
+        fs::remove_file(eml(&f)).unwrap();
+        let published = list_mail(w, b, s).unwrap();
+        assert_eq!(published.messages[0].state, MailState::Published);
+        let folder = archive(&f).join(&published.messages[0].message.folder);
+        let before = fixture::snapshot(&archive(&f));
+        assert_eq!(
+            cancel_mail_import(w, b, s).unwrap_err().code(),
+            "mail_already_published"
+        );
+        let saved = import(&f).unwrap();
+        assert_eq!(saved.status, MailImportStatus::Imported);
+        let part = &saved.message.parts[0];
+        assert_eq!(part.action, crate::MailPartAction::Reused);
+        assert_eq!(part.path.as_deref(), Some("already-filed.bin"));
+        assert_eq!(
+            fs::read(folder.join("message.eml")).unwrap(),
+            RAW.as_bytes()
+        );
+        assert_eq!(fixture::snapshot(&archive(&f)), before);
+        let listing = list_mail(w, b, s).unwrap();
+        assert_eq!(listing.messages[0].state, MailState::Imported);
+        assert_eq!(listing.attachments[0].messages, [saved.message.sha256]);
+        refresh_index(w, b, s).unwrap();
+    }
+}
+
+#[test]
+fn drift_in_a_reused_file_blocks_publication_and_can_be_cancelled() {
+    let f = store();
+    let (w, b, s) = paths(&f);
+    let reused = reused_file(&f);
+    let edited = b"Synthetic attachment bytes";
+    let output = watched(
+        initializer(&f, "mail_parents_ready").env("MILTON_TEST_REUSED_DRIFT", "1"),
+        |child| {
+            ready(child);
+            fs::write(&reused, edited).unwrap();
+            child.stdin.take().unwrap().write_all(b"1").unwrap();
+        },
+    );
+    assert!(output.status.success(), "{output:?}");
+    let listing = list_mail(w, b, s).unwrap();
+    assert_eq!(listing.messages[0].state, MailState::Pending);
+    assert!(listing.attachments.is_empty());
+    let folder = archive(&f).join(&listing.messages[0].message.folder);
+    assert!(!folder.exists());
+    let before = f.snapshot();
+    assert_eq!(import(&f).unwrap_err().code(), "mail_import_conflict");
+    assert_eq!(f.snapshot(), before);
+    assert!(matches!(
+        cancel_mail_import(w, b, s).unwrap(),
+        MailCancellation::Cancelled { .. }
+    ));
+    assert_eq!(fs::read(&reused).unwrap(), edited);
+    assert_eq!(fs::read(eml(&f)).unwrap(), RAW.as_bytes());
+    assert!(!folder.exists());
+    assert_eq!(
+        list_mail(w, b, s).unwrap().messages[0].state,
+        MailState::Cancelled
+    );
+    refresh_index(w, b, s).unwrap();
 }
 
 #[test]

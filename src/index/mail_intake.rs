@@ -213,7 +213,6 @@ pub fn import_mail(
                 if !locations.published(&expected)? {
                     return Err(MailConflict);
                 }
-                record.message.verify_reused(v)?;
                 return complete(db, pending.unwrap());
             }
         }
@@ -286,8 +285,9 @@ pub fn import_mail(
                 );
             }
         }
-        locations.stage_and_publish(&files, &expected, recheck)?;
-        record.message.verify_reused(v)?;
+        locations.stage_and_publish(&files, &expected, recheck, &|| {
+            record.message.verify_reused(v)
+        })?;
         complete(db, record)
     })
 }

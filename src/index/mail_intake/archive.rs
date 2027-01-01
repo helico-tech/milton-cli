@@ -94,6 +94,7 @@ impl<'a> Locations<'a> {
         files: &BTreeMap<&str, &[u8]>,
         expected: &Evidence<'_>,
         recheck: &dyn Fn() -> Result<()>,
+        verify_reused: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         if self.target()?.is_some() {
             return Err(MailConflict);
@@ -114,6 +115,7 @@ impl<'a> Locations<'a> {
         recheck()?;
         let parent = self.parent(true)?.ok_or(MailConflict)?;
         checkpoint("mail_parents_ready");
+        verify_reused()?;
         renameat_with(
             self.archive,
             &self.stage,
