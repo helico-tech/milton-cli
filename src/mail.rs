@@ -81,7 +81,8 @@ pub struct MailProblem {
 pub enum MailProblemKind {
     UnterminatedMultipart,
     MissingDelimiter,
-    FallbackDelimiter,
+    UncertainSeparator,
+    UncertainContainer,
     MissingHeaderSeparator,
     UnexpectedMultipartContent,
     RepeatedMimeHeader,
@@ -96,7 +97,10 @@ impl std::fmt::Display for MailProblemKind {
         f.write_str(match self {
             Self::UnterminatedMultipart => "The multipart has no closing separator.",
             Self::MissingDelimiter => "The end of this part was not found.",
-            Self::FallbackDelimiter => "A multipart separator was found in the middle of a line.",
+            Self::UncertainSeparator => "A multipart separator is not on a line of its own.",
+            Self::UncertainContainer => {
+                "The part that contains this one is damaged, so its bytes are uncertain."
+            }
             Self::MissingHeaderSeparator => {
                 "The headers are incomplete or not separated from the body."
             }
@@ -218,12 +222,18 @@ pub fn inspect_mail(path: &Path) -> Result<MailInspection, MailError> {
         };
         values.push(field.value().as_text().unwrap_or_default().into());
     }
-    report.visit(message.root_part(), &mut vec![1], true);
+    report.visit(message.root_part(), &mut vec![1], true, false);
     Ok(report)
 }
 
 impl MailInspection {
-    fn visit(&mut self, part: MessagePart<'_>, position: &mut Vec<usize>, outer: bool) {
+    fn visit(
+        &mut self,
+        part: MessagePart<'_>,
+        position: &mut Vec<usize>,
+        outer: bool,
+        uncertain: bool,
+    ) {
         use MailProblemKind::*;
         let flags = part.flags();
         let ct = part.content_type();
@@ -239,6 +249,10 @@ impl MailInspection {
                 kind,
             })
         };
+        if uncertain {
+            problem(UncertainContainer);
+        }
+        let (bad_separator, lost_parts) = multipart_damage(&part);
         let headers = part.headers();
         let repeated = [
             HeaderName::ContentType,
@@ -263,13 +277,13 @@ impl MailInspection {
             {
                 problem(MissingDelimiter);
             }
-            if flags.contains(PartFlags::FALLBACK_DELIMITER) {
-                problem(FallbackDelimiter);
+            if bad_separator || flags.contains(PartFlags::FALLBACK_DELIMITER) {
+                problem(UncertainSeparator);
             }
             if !intact_headers(&part) {
                 problem(MissingHeaderSeparator);
             }
-            if multipart && unexpected_multipart_content(&part) {
+            if lost_parts {
                 problem(UnexpectedMultipartContent);
             }
             if forwarded && part.nested().is_none() {
@@ -328,8 +342,10 @@ impl MailInspection {
         }
         drop(decoded);
         if let Some(nested) = part.nested() {
+            // Decoding gives the nested message a clean end, even if its source was cut.
+            let cut = part.encoding() != Encoding::None && self.problems.len() > first_problem;
             position.push(1);
-            self.visit(nested.root_part(), position, false);
+            self.visit(nested.root_part(), position, false, uncertain || cut);
             position.pop();
             if self.problems.len() > first_problem && self.parts[entry].decoded.take().is_some() {
                 self.problems.insert(
@@ -343,7 +359,12 @@ impl MailInspection {
         }
         for (index, child) in part.children().enumerate() {
             position.push(index + 1);
-            self.visit(child, position, outer && !attachment);
+            self.visit(
+                child,
+                position,
+                outer && !attachment,
+                uncertain || bad_separator || flags.contains(PartFlags::FALLBACK_DELIMITER),
+            );
             position.pop();
         }
     }
@@ -368,49 +389,56 @@ fn intact_headers(part: &MessagePart<'_>) -> bool {
     matches!(tail, b"" | b"\n" | b"\r\n")
 }
 
-fn unexpected_multipart_content(part: &MessagePart<'_>) -> bool {
+/// Check the lines around the children of a multipart, not the children themselves.
+/// Returns whether a separator shares its line, and whether parts may be lost.
+fn multipart_damage(part: &MessagePart<'_>) -> (bool, bool) {
     let Some(boundary) = part
         .content_type()
+        .filter(|ct| ct.ctype().eq_ignore_ascii_case("multipart"))
         .and_then(|ct| ct.attribute("boundary"))
         .filter(|b| !b.is_empty())
     else {
-        return false;
+        return (false, false);
     };
-    let separator = |line: &[u8]| match line
-        .trim_ascii_end()
-        .strip_prefix(b"--")?
-        .strip_prefix(boundary.as_bytes())?
-    {
-        b"" => Some(false),
-        b"--" => Some(true),
-        _ => None,
+    // The parser also accepts separators followed by other text.
+    let after_boundary = |line| {
+        <[u8]>::strip_prefix(line, b"--")?
+            .strip_prefix(boundary.as_bytes())
+            .filter(|rest| {
+                rest.starts_with(b"--") || matches!(rest.first(), None | Some(b' ' | b'\t' | b'\r'))
+            })
     };
-    let content_header = |line: &[u8]| {
-        line.get(..8)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Content-"))
-    };
-    // Skip the parsed children; header-looking body lines are not lost parts.
-    let mut children = part.children();
-    let first = children.next();
     let raw = part.raw_body();
-    let region_offset = |offset: u32| offset.saturating_sub(part.offset_body()) as usize;
-    let preamble = first.as_ref().map_or(raw, |child| {
-        raw.get(..region_offset(child.offset_header()))
-            .unwrap_or(raw)
-    });
-    let tail = children.next_back().or(first).map_or(raw, |child| {
-        raw.get(region_offset(child.offset_end())..)
+    let offset = |offset: u32| offset.saturating_sub(part.offset_body()) as usize;
+    let (mut opened, mut closed) = (false, false);
+    let (mut bad_separator, mut lost_parts) = (false, false);
+    let mut start = 0;
+    let gaps = part
+        .children()
+        .map(|child| (offset(child.offset_header()), offset(child.offset_end())))
+        .chain([(raw.len(), raw.len())]);
+    for (end, next) in gaps {
+        let mut own_line = start == 0 || raw.get(start - 1) == Some(&b'\n');
+        for line in raw
+            .get(start..end)
             .unwrap_or_default()
-    });
-    preamble
-        .split(|&b| b == b'\n')
-        .take_while(|line| separator(line).is_none())
-        .any(content_header)
-        || tail
             .split(|&b| b == b'\n')
-            .skip_while(|line| separator(line) != Some(true))
-            .skip(1)
-            .any(|line| separator(line).is_some() || content_header(line))
+        {
+            if let Some(rest) = after_boundary(line) {
+                bad_separator |= !own_line || !matches!(rest.trim_ascii_end(), b"" | b"--");
+                lost_parts |= closed;
+                opened = true;
+                closed |= rest.starts_with(b"--");
+            } else if !opened || closed {
+                lost_parts |= line
+                    .get(..8)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"Content-"));
+            }
+            own_line = true;
+        }
+        start = next;
+    }
+    (bad_separator, lost_parts)
 }
 
 fn decoded<'a>(part: &MessagePart<'a>, multipart: bool) -> Result<Cow<'a, [u8]>, MailProblemKind> {

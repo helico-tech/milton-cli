@@ -307,6 +307,95 @@ fn lost_parts_outside_multipart_delimiters_are_reported() {
     }
 }
 
+/// No listed part has a digest, and each has a problem at its own position.
+fn assert_no_part_evidence(result: &Value) {
+    let problems = result["problems"].as_array().unwrap();
+    assert!(!problems.is_empty(), "{result}");
+    for part in result["parts"].as_array().unwrap() {
+        assert_eq!(part["decoded"], Value::Null, "{result}");
+        assert!(
+            problems.iter().any(|p| p["position"] == part["position"]),
+            "{result}"
+        );
+    }
+}
+
+#[test]
+fn separators_that_share_a_line_make_every_part_uncertain() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let file = "Content-Disposition: attachment\n\n";
+    for (body, parts) in [
+        (format!("--b\n\ntext\n--b-- zz\n--b\n{file}PDF\n--b--\n"), 0),
+        (format!("--b\n{file}row1\n--b-- zz\nrow2\n--b--\n"), 1),
+        (format!("--b\n{file}row1\n--b zz\n\nrow3\n--b--\n"), 1),
+        (format!("--b\n{file}row1\n--b--o"), 1),
+        (format!("--b zz\n{file}row1\n--b--\n"), 1),
+        (format!("leading--b\n{file}x\n--b--\n"), 1),
+        (format!("--b\n{file}x\n--b--\ntrailing\n--b--;\n"), 1),
+        (
+            format!(
+                "--b\n{file}x\n--b\nContent-Type: message/rfc822\n\nSubject: s\n{file}y\n--b zz\n\nz\n--b--\n"
+            ),
+            3,
+        ),
+    ] {
+        for raw in both_line_endings(&format!(
+            "Content-Type: multipart/mixed; boundary=b\n\n{body}"
+        )) {
+            let result = report(&path, raw.as_bytes());
+            assert_no_part_evidence(&result);
+            assert_eq!(result["parts"].as_array().unwrap().len(), parts, "{result}");
+            assert!(
+                result["problems"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!({"position": [1], "kind": "uncertain_separator"}))
+            );
+        }
+    }
+}
+
+#[test]
+fn a_cut_encoded_forward_gives_no_evidence_for_its_contents() {
+    let folder = tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("sample.eml");
+    let message = "Subject: enclosed\nContent-Disposition: attachment\n\n0123456789ABCDEF";
+    // A multiple of three bytes, so the cut base64 is valid by itself.
+    let kept = &message[..message.len() - message.len() % 3 - 3];
+    for kind in ["message/rfc822", "message/global"] {
+        for (encoding, encode) in [
+            (
+                "base64",
+                (|text| encodify::base64::STANDARD.encode(text)) as fn(&str) -> String,
+            ),
+            ("quoted-printable", |text| text.replace('=', "=3D")),
+        ] {
+            let forward = |text| {
+                format!(
+                    "Content-Type: {kind}\nContent-Transfer-Encoding: {encoding}\n\n{}",
+                    encode(text)
+                )
+            };
+            let intact = report(
+                &path,
+                multipart("mixed", "b", &[&forward(message)]).as_bytes(),
+            );
+            assert_eq!(intact["problems"], json!([]));
+            assert_eq!(intact["parts"][1]["decoded"], evidence(b"0123456789ABCDEF"));
+            let cut = multipart("mixed", "b", &[&forward(kept)]);
+            let cut = cut.strip_suffix("\n--b--\n").unwrap();
+            for raw in [cut.to_owned(), multipart("mixed", "outer", &[cut])] {
+                for raw in both_line_endings(&raw) {
+                    let result = report(&path, raw.as_bytes());
+                    assert_no_part_evidence(&result);
+                    assert_eq!(result["parts"].as_array().unwrap().len(), 2, "{result}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn repeated_mime_headers_list_only_the_ambiguous_part() {
     let folder = tempdir().unwrap();
