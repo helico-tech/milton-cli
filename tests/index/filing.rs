@@ -54,7 +54,13 @@ impl Filing {
     }
 
     fn plan(&self) -> Command {
-        let mut cmd = self.cli("plan");
+        let mut cmd = self.plan_command();
+        cmd.arg("--json");
+        cmd
+    }
+
+    fn plan_command(&self) -> Command {
+        let mut cmd = self.command("plan");
         cmd.args([
             "--generation",
             &self.generation,
@@ -234,7 +240,7 @@ fn listing_is_ordered_and_checks_only_generation_for_staleness() {
     reject(
         &mut filing.plan(),
         "stale_generation",
-        "index operation failed: stale_generation",
+        "The generation is stale. Run `milton index refresh`, then select the document with `milton index inspect`.",
     );
     reject(
         &mut filing.approve(&first),
@@ -257,13 +263,13 @@ fn listing_is_ordered_and_checks_only_generation_for_staleness() {
 }
 
 #[test]
-fn plain_list_shows_empty_state_and_escapes_move_paths() {
+fn plain_reports_quote_and_escape_move_paths() {
     let f = fixture();
     let archive = f.workspace.join("archive");
     for suffix in ["", ".md"] {
         fs::rename(
             archive.join(format!("nota.pdf{suffix}")),
-            archive.join(format!("nota\t.pdf{suffix}")),
+            archive.join(format!("nota -> copy\t.pdf{suffix}")),
         )
         .unwrap();
     }
@@ -276,7 +282,11 @@ fn plain_list_shows_empty_state_and_escapes_move_paths() {
     assert_eq!(text(), "No filing plans.\n");
     let plan = report(&mut filing.plan());
     let id = plan["plan_id"].as_str().unwrap();
-    let line = |state| format!("{state} {id} nota\\t.pdf -> invoice/nota\\t.pdf\n");
+    let human = filing.plan_command().output().unwrap();
+    assert!(human.status.success() && human.stderr.is_empty());
+    let move_text = r#""nota -> copy\t.pdf" -> "invoice/nota -> copy\t.pdf""#;
+    assert!(String::from_utf8(human.stdout).unwrap().contains(move_text));
+    let line = |state| format!("{state} {id} {move_text}\n");
     assert_eq!(text(), line("proposed"));
     report(&mut filing.approve(&plan));
     assert_eq!(text(), line("approved"));
@@ -285,6 +295,8 @@ fn plain_list_shows_empty_state_and_escapes_move_paths() {
     assert_eq!(text(), line("stale"));
     assert_eq!(filing.f.snapshot(), before);
 }
+
+const DOCUMENT_CHANGED: &str = "The document is missing, changed or not a plain file pair.";
 
 #[test]
 fn refuses_missing_or_unsafe_sources_and_unpublished_occurrences() {
@@ -296,11 +308,7 @@ fn refuses_missing_or_unsafe_sources_and_unpublished_occurrences() {
     fs::remove_file(&original).unwrap();
     let reject_source = || {
         let before = filing.f.snapshot();
-        reject(
-            &mut filing.plan(),
-            "document_changed",
-            "The document is missing or changed since the last refresh. Run `milton index refresh`.",
-        );
+        reject(&mut filing.plan(), "document_changed", DOCUMENT_CHANGED);
         assert_eq!(filing.f.snapshot(), before);
     };
     reject_source();
@@ -317,11 +325,79 @@ fn refuses_missing_or_unsafe_sources_and_unpublished_occurrences() {
     reject(
         &mut filing.plan(),
         "occurrence_not_present",
-        "index operation failed: occurrence_not_present",
+        "Select an occurrence with `milton index inspect`.",
     );
     assert_eq!(report(&mut filing.cli("list")), json!([]));
     assert_eq!(filing.f.snapshot(), before);
 }
+
+#[test]
+fn filing_reports_next_steps_and_the_rule_text_limit() {
+    let f = fixture();
+    f.valid("init");
+    let filing = Filing {
+        rule: f.binding.with_file_name("rule.lua"),
+        f,
+        generation: "0".repeat(32),
+        occurrence: "0".repeat(32),
+    };
+    reject(
+        &mut filing.cli("list"),
+        "index_not_refreshed",
+        "Filing needs a refreshed index. Run `milton index refresh`, then select the document with `milton index inspect`.",
+    );
+    fs::write(
+        filing.f.workspace.join("archive/nota.pdf.md"),
+        "n".repeat(64 * 1024 + 1),
+    )
+    .unwrap();
+    filing.f.success("refresh", &[]);
+    let filing = Filing::published(filing.f, "return 'invoice'");
+    let before = filing.f.snapshot();
+    reject(
+        filing.cli("approve").args(["--plan", &"0".repeat(64)]),
+        "plan_not_found",
+        "No filing plan matches that ID. See `milton filing list`.",
+    );
+    reject(
+        &mut filing.plan(),
+        "limit_exceeded",
+        "The rule used too much time, memory or steps, or the input, rule or result was too large.",
+    );
+    assert_eq!(filing.f.snapshot(), before);
+}
+
+#[test]
+fn json_escapes_nonprinting_names_without_changing_decoded_paths() {
+    let name = "notes\n\x7f\u{9b}\u{2028}\u{2029}\u{200b}\u{202e}\u{e0001}.pdf";
+    let filing = Filing::new(archive_with(&[name]), "return 'invoice'");
+    for (mut cmd, field, expected) in [
+        (filing.plan(), "/original/from", name.to_string()),
+        (
+            filing.f.cli("inspect"),
+            "/occurrences/0/path",
+            format!("archive/{name}"),
+        ),
+    ] {
+        let output = cmd.output().unwrap();
+        assert!(output.status.success() && output.stderr.is_empty());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.contains(r"notes\u000a\u007f\u009b\u2028\u2029\u200b\u202e\udb40\udc01.pdf"),
+            "{text:?}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&text)
+                .unwrap()
+                .pointer(field)
+                .unwrap(),
+            &expected
+        );
+    }
+}
+
+const DESTINATION_CONFLICT: &str =
+    "The filing destination is occupied, unsafe or would change document pairing.";
 
 #[test]
 fn refuses_destinations_occupied_by_either_file_and_unsafe_category_folders() {
@@ -335,7 +411,7 @@ fn refuses_destinations_occupied_by_either_file_and_unsafe_category_folders() {
         reject(
             &mut filing.plan(),
             "destination_conflict",
-            "The filing destination is occupied or not a directory.",
+            DESTINATION_CONFLICT,
         );
         reject(
             &mut filing.approve(&plan),
@@ -380,6 +456,100 @@ fn refuses_destinations_occupied_by_either_file_and_unsafe_category_folders() {
     );
 }
 
+fn archive_with(files: &[&str]) -> Fixture {
+    let f = fixture();
+    let archive = f.workspace.join("archive");
+    for name in ["nota.pdf", "nota.pdf.md"] {
+        fs::remove_file(archive.join(name)).unwrap();
+    }
+    for name in files {
+        let file = archive.join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "synthetic").unwrap();
+    }
+    f
+}
+
+#[test]
+fn a_live_original_that_became_notes_cannot_be_planned_or_approved() {
+    for (files, added) in [
+        (&["inbox/scan.md"][..], "inbox/scan"),
+        (&["inbox/a.pdf.md", "inbox/a.pdf.md.md"][..], "inbox/a.pdf"),
+    ] {
+        let filing = Filing::new(archive_with(files), "return 'invoice'");
+        let plan = report(&mut filing.plan());
+        fs::write(
+            filing.f.workspace.join("archive").join(added),
+            "new original",
+        )
+        .unwrap();
+        let before = filing.f.snapshot();
+        reject(&mut filing.plan(), "document_changed", DOCUMENT_CHANGED);
+        reject(
+            &mut filing.approve(&plan),
+            "stale_plan",
+            "Filing plan is stale. Review a new plan.",
+        );
+        assert_eq!(filing.f.snapshot(), before);
+    }
+}
+
+#[test]
+fn destination_must_preserve_roles_and_never_adopt_foreign_notes() {
+    for (files, added) in [
+        (&["inbox/scan.md"][..], &["invoice/scan"][..]),
+        (
+            &["inbox/a.pdf.md", "inbox/a.pdf.md.md"][..],
+            &["invoice/a.pdf"][..],
+        ),
+        (&["inbox/scan"][..], &["invoice/scan.md"][..]),
+        (
+            &["inbox/scan"][..],
+            &["invoice/scan.md", "invoice/scan.md.md"][..],
+        ),
+    ] {
+        let filing = Filing::new(archive_with(files), "return 'invoice'");
+        let plan = report(&mut filing.plan());
+        let archive = filing.f.workspace.join("archive");
+        fs::create_dir(archive.join("invoice")).unwrap();
+        for file in added {
+            fs::write(archive.join(file), "foreign").unwrap();
+        }
+        let before = filing.f.snapshot();
+        reject(
+            &mut filing.plan(),
+            "destination_conflict",
+            DESTINATION_CONFLICT,
+        );
+        reject(
+            &mut filing.approve(&plan),
+            "stale_plan",
+            "Filing plan is stale. Review a new plan.",
+        );
+        assert_eq!(filing.f.snapshot(), before);
+    }
+}
+
+#[test]
+fn source_pairing_ignores_aliases_and_links_that_inventory_ignores() {
+    for neighbour in ["a.pdf.MD", "a.pdf.md"] {
+        let f = archive_with(&["a.pdf"]);
+        let path = f.workspace.join("archive").join(neighbour);
+        if neighbour.ends_with(".MD") {
+            fs::write(path, "separate original").unwrap();
+        } else {
+            symlink("missing", path).unwrap();
+        }
+        let before = snapshot(&f.workspace);
+        let filing = Filing::new(f, "return 'invoice'");
+        let plan = report(&mut filing.plan());
+        assert_eq!(plan["original"]["from"], "a.pdf");
+        assert!(plan["sidecar"].is_null());
+        report(&mut filing.approve(&plan));
+        assert_eq!(snapshot(&filing.f.workspace), before);
+    }
+}
+
 #[test]
 fn destination_aliases_follow_the_filesystem_lookup() {
     for (name, alias, suffix) in [
@@ -414,7 +584,7 @@ fn destination_aliases_follow_the_filesystem_lookup() {
             reject(
                 &mut filing.plan(),
                 "destination_conflict",
-                "The filing destination is occupied or not a directory.",
+                DESTINATION_CONFLICT,
             );
             assert_eq!(filing.f.snapshot(), before);
         } else {
@@ -499,22 +669,59 @@ fn a_current_successful_extraction_supersedes_snapshot_markdown() {
     assert_eq!(snapshot(&filing.f.workspace), workspace);
     fs::write(&original, "replacement").unwrap();
     let before = f.snapshot();
-    reject(
-        &mut filing.plan(),
-        "document_changed",
-        "The document is missing or changed since the last refresh. Run `milton index refresh`.",
-    );
+    reject(&mut filing.plan(), "document_changed", DOCUMENT_CHANGED);
     assert_eq!(f.snapshot(), before);
+}
+
+fn plan_with_child_hook(filing: &Filing, command: &str, paths: &[&Path]) -> milton::IndexError {
+    use milton::{FilingRequest, Generation, OccurrenceId, plan_filing};
+    let f = &filing.f;
+    let wrapper = f.binding.with_file_name("rule-child");
+    let quote = |p: &Path| format!("'{}'", p.to_str().unwrap().replace('\'', "'\\''"));
+    let args = paths.iter().map(|p| quote(p)).collect::<Vec<_>>().join(" ");
+    fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nset -e\n{command} {args}\nexec {} \"$@\"\n",
+            quote(Path::new(env!("CARGO_BIN_EXE_milton")))
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    plan_filing(
+        &f.workspace,
+        &f.binding,
+        &f.state,
+        &FilingRequest {
+            generation: &Generation(filing.generation.clone()),
+            occurrence_id: &OccurrenceId(filing.occurrence.clone()),
+            rule: &filing.rule,
+            categories: &["invoice".into()],
+            executable: &wrapper,
+        },
+    )
+    .unwrap_err()
+}
+
+#[test]
+fn live_source_role_is_rechecked_after_the_rule_child() {
+    let filing = Filing::new(archive_with(&["inbox/scan.md"]), "return 'invoice'");
+    let added = filing.f.workspace.join("archive/inbox/scan");
+    let workspace = snapshot(&filing.f.workspace);
+    let database = fs::read(filing.f.db()).unwrap();
+    let error = plan_with_child_hook(&filing, "/usr/bin/touch", &[&added]);
+    assert_eq!(error.code(), "document_changed");
+    assert!(added.is_file());
+    fs::remove_file(added).unwrap();
+    assert_eq!(snapshot(&filing.f.workspace), workspace);
+    assert_eq!(fs::read(filing.f.db()).unwrap(), database);
 }
 
 #[test]
 fn library_rechecks_original_and_notes_after_running_the_rule_child() {
-    use milton::{FilingRequest, Generation, OccurrenceId, plan_filing};
     let filing = Filing::new(fixture(), "return 'invoice'");
     let f = &filing.f;
-    let wrapper = f.binding.with_file_name("rule-child");
     let replacement = f.binding.with_file_name("replacement");
-    let quote = |p: &Path| format!("'{}'", p.to_str().unwrap().replace('\'', "'\\''"));
     for (name, body) in [("nota.pdf", "original"), ("nota.pdf.md", "notes")] {
         let original = f.workspace.join("archive").join(name);
         let workspace = snapshot(&f.workspace);
@@ -522,30 +729,7 @@ fn library_rechecks_original_and_notes_after_running_the_rule_child() {
         fs::write(&replacement, body).unwrap();
         // The trusted wrapper simulates a concurrent same-byte replacement, then
         // runs the real child. The replacement alone leaves the byte snapshot equal.
-        fs::write(
-            &wrapper,
-            format!(
-                "#!/bin/sh\nset -e\n/bin/mv -f {} {}\nexec {} \"$@\"\n",
-                quote(&replacement),
-                quote(&original),
-                quote(Path::new(env!("CARGO_BIN_EXE_milton")))
-            ),
-        )
-        .unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
-        let error = plan_filing(
-            &f.workspace,
-            &f.binding,
-            &f.state,
-            &FilingRequest {
-                generation: &Generation(filing.generation.clone()),
-                occurrence_id: &OccurrenceId(filing.occurrence.clone()),
-                rule: &filing.rule,
-                categories: &["invoice".into()],
-                executable: &wrapper,
-            },
-        )
-        .unwrap_err();
+        let error = plan_with_child_hook(&filing, "/bin/mv -f", &[&replacement, &original]);
         assert_eq!(error.code(), "document_changed");
         assert!(!replacement.exists());
         assert_eq!(report(&mut filing.cli("list")), json!([]));

@@ -205,10 +205,10 @@ fn raw_evidence_before_index_initialisation() {
     fs::write(archive.join("lost\n\".txt.md"), b"").unwrap();
     let before = f.snapshot();
     let report = milton::capture_baseline(&f.workspace, &f.binding).unwrap();
-    assert_eq!(
-        capture(&f),
-        format!("{}\n", serde_json::to_string(&report).unwrap()).as_bytes()
-    );
+    let expected = serde_json::to_string(&report)
+        .unwrap()
+        .replace(r"lost\n", r"lost\u000a");
+    assert_eq!(capture(&f), format!("{expected}\n").as_bytes());
     assert_eq!(
         serde_json::to_value(report).unwrap(),
         json!({

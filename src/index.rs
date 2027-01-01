@@ -96,12 +96,16 @@ impl std::fmt::Display for IndexError {
             }
             Self::Rule(error) => error.fmt(f),
             Self::StalePlan => f.write_str("Filing plan is stale. Review a new plan."),
-            Self::DocumentChanged => f.write_str("The document is missing or changed since the last refresh. Run `milton index refresh`."),
-            Self::PlanNotFound => f.write_str("No filing plan matches that ID."),
-            Self::AlreadyFiled => f.write_str("The original is already in the category folder."),
-            Self::DestinationConflict => {
-                f.write_str("The filing destination is occupied or not a directory.")
+            Self::DocumentChanged => {
+                f.write_str("The document is missing, changed or not a plain file pair.")
             }
+            Self::PlanNotFound => {
+                f.write_str("No filing plan matches that ID. See `milton filing list`.")
+            }
+            Self::AlreadyFiled => f.write_str("The original is already in the category folder."),
+            Self::DestinationConflict => f.write_str(
+                "The filing destination is occupied, unsafe or would change document pairing.",
+            ),
             _ => write!(f, "index operation failed: {}", self.code()),
         }
     }

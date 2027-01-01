@@ -210,21 +210,35 @@ The rule can use these Lua functions:
 
 ## Plan and approve synthetic filing
 
-Use a [verified synthetic workspace](#verify-synthetic-storage) and [private index store](#initialise-a-synthetic-index-store). Run `index refresh` to publish a generation and upgrade to schema 8. In `index inspect`, choose an original outside the `invoice` folder and copy its generation and occurrence IDs.
+From the repository root, use Python 3 and Cargo to make a new disposable workspace. The demo script refuses existing paths and is not a way to enrol a real archive. It prints shell assignments for the verified workspace, binding, private state and owner-written rule it creates.
 
 ```sh
-milton index inspect "$workspace" --binding "$binding" --state "$state" --json
-# Set generation and occurrence from the report. Choose a new rule path in temporary storage.
-printf '%s\n' 'return "invoice"' > "$rule"
-milton filing plan "$workspace" --binding "$binding" --state "$state" \
+demo=$(mktemp -d)
+setup=$(scripts/demo.sh "$demo/filing")
+eval "$setup"
+cargo run --quiet --locked -- index init "$workspace" --binding "$binding" --state "$state"
+cargo run --quiet --locked -- index refresh "$workspace" --binding "$binding" --state "$state"
+selection=$(cargo run --quiet --locked -- index inspect "$workspace" --binding "$binding" --state "$state" --json)
+printf '%s\n' "$selection"
+generation=$(printf '%s\n' "$selection" | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])')
+occurrence=$(printf '%s\n' "$selection" | python3 -c 'import json,sys; print(json.load(sys.stdin)["occurrences"][0]["occurrence_id"])')
+proposal=$(cargo run --quiet --locked -- filing plan "$workspace" --binding "$binding" --state "$state" \
   --generation "$generation" --occurrence "$occurrence" --rule "$rule" \
-  --category invoice --category statement
-# Review the moves and set plan to the printed plan ID before approving.
-milton filing approve "$workspace" --binding "$binding" --state "$state" --plan "$plan"
-milton filing list "$workspace" --binding "$binding" --state "$state"
+  --category invoice --category statement)
+printf '%s\n' "$proposal"
 ```
 
-A rule suggests only a category. Milton keeps the names and plans moves into that category under the archive root. The report shows the archive-relative paths, their SHA-256 values, and whether the category folder was missing when planned. An empty folder appearing or disappearing does not stale the plan. With `--json`, an abstention returns `null`; otherwise the report is one plan, including `sidecar: null` if there is none. Approval returns `{"plan_id":"…"}` and a repeat returns the same result while the plan still matches. Neither command changes the workspace or archive.
+**Stop and read the plan.** Check the quoted paths and hashes. If you want to approve these exact moves, run the next block in the same shell. It selects the ID from the `Plan:` line.
+
+```sh
+plan=$(printf '%s\n' "$proposal" | awk '/^Plan: / { print $2 }')
+cargo run --quiet --locked -- filing approve "$workspace" --binding "$binding" --state "$state" --plan "$plan"
+cargo run --quiet --locked -- filing list "$workspace" --binding "$binding" --state "$state"
+```
+
+The example ends with an approved plan for `"nota.txt" -> "invoice/nota.txt"`. Remove the temporary `$demo` directory when finished.
+
+A rule suggests only a category. Milton keeps the names and plans moves into that category under the archive root. The report shows the archive-relative paths, their SHA-256 values, and whether the category folder was missing when planned. An empty folder appearing or disappearing does not stale the plan. With `--json`, an abstention returns `null`; otherwise the report is one plan, including `sidecar: null` if there is none. Approval prints the approved plan ID (`{"plan_id":"…"}` with `--json`) and a repeat returns the same result while the plan still matches. Neither command changes the workspace or archive.
 
 List prints the state, plan ID and original move on one line per plan in recorded order (`[{"state":"proposed","plan":{…}}]` with `--json`). It reports `stale` after a refresh, otherwise `proposed` or `approved`; it does not check live document files. Planning reports `document_changed` for missing or changed document files. Approval rechecks the live inputs and destination and refuses stale plans. A local command line cannot prove who typed it. Keep access to the CLI and its store private. [Filing limits](docs/security.md#proposal-and-approval) apply; there is no apply or undo command yet.
 
@@ -237,7 +251,7 @@ cargo test --locked
 scripts/docs.sh
 ```
 
-The docs check verifies the quickstart output in temporary storage and compares two renders of CLI help, including nested commands, with the committed reference. Regenerate it with `scripts/docs.sh --write`.
+The docs check runs the quickstart and the synthetic filing example in temporary storage and compares two renders of CLI help, including nested commands, with the committed reference. Regenerate it with `scripts/docs.sh --write`.
 
 CI uses the ordinary compiled CLI only to observe the test-only recovery in both directions. The test captures an external `baseline` before append intent and a second one before compensation on the same generated fixture. It runs `doctor` twice after each killed writer and after each retry. Intent alone yields no differences, the synced stage appears as an added file, and publication changes the sidecar relative to that direction's baseline. After compensation, `doctor` must also report a clean result against the original baseline. This is read-only byte and path evidence. Separately, the rehearsal checks publication provenance and holds the original open from the first baseline to verify that an identical-byte replacement cannot pass as preservation. It also verifies that ordinary `index status` and `index inspect` reject rehearsal schema 5.
 

@@ -1,7 +1,7 @@
 use super::{
     IndexError, Result, StoreMode, associations::generation, with_checked_store, with_store,
 };
-use crate::{Generation, OccurrenceId, RuleError, baseline, preview, rules, storage};
+use crate::{Generation, OccurrenceId, RuleError, baseline, inventory, preview, rules, storage};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use rustix::{
     fs::{AtFlags, Stat, fstat, statat},
@@ -9,7 +9,7 @@ use rustix::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{fs::File, path::Path};
+use std::{collections::BTreeMap, fs::File, path::Path};
 
 pub(super) const MIGRATION: &str = "
     CREATE TABLE filing_plans (
@@ -127,7 +127,7 @@ pub fn plan_filing(
             .map_err(IndexError::Rule)?;
         let Some(proposal) = preview.preview.proposal else {
             recheck()?;
-            source.recheck(verified)?;
+            source.recheck(verified, None)?;
             return Ok(None);
         };
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -153,8 +153,7 @@ pub fn plan_filing(
         let (plan_id, body) = encode(&evidence)?;
         tx.execute("INSERT INTO filing_plans(plan_id,evidence) VALUES (?,?) ON CONFLICT(plan_id) DO NOTHING", (&plan_id, &body))?;
         recheck()?;
-        source.recheck(verified)?;
-        source.free_destination(verified, &evidence.category)?;
+        source.recheck(verified, Some(&evidence.category))?;
         commit(tx, "filing_plan")?;
         Ok(Some(FilingPlan { plan_id, evidence }))
     })
@@ -207,10 +206,7 @@ pub fn approve_filing(
             [plan_id],
         )?;
         recheck()?;
-        source.recheck(verified).map_err(stale)?;
-        source
-            .free_destination(verified, &e.category)
-            .map_err(stale)?;
+        source.recheck(verified, Some(&e.category)).map_err(stale)?;
         commit(tx, "filing_approval")?;
         Ok(FilingApproval {
             plan_id: plan.plan_id,
@@ -242,7 +238,7 @@ fn stale(error: IndexError) -> IndexError {
         IndexError::StaleGeneration
         | IndexError::OccurrenceNotPresent
         | IndexError::DocumentChanged
-        | IndexError::Rule(RuleError::InvalidInput)
+        | IndexError::Rule(RuleError::InvalidInput | RuleError::LimitExceeded)
         | IndexError::AlreadyFiled
         | IndexError::DestinationConflict => IndexError::StalePlan,
         other => other,
@@ -343,6 +339,38 @@ fn same_dir(a: &File, b: &File) -> Option<bool> {
     Some((a.st_dev, a.st_ino) == (b.st_dev, b.st_ino))
 }
 
+fn check_pairing(
+    verified: &storage::Verified,
+    from: &str,
+    notes: Option<&str>,
+    to: Option<&str>,
+) -> Result<()> {
+    let mut paths =
+        inventory::verified_paths(verified, None).map_err(|_| IndexError::DocumentChanged)?;
+    let pairings = |paths| {
+        inventory::pair_sidecars(paths)
+            .documents
+            .into_iter()
+            .map(|doc| (doc.path, doc.sidecar))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut before = pairings(paths.clone());
+    if before.remove(from).as_ref().map(|path| path.as_deref()) != Some(notes) {
+        return Err(IndexError::DocumentChanged);
+    }
+    if let Some(to) = to {
+        paths.retain(|path| path != from && Some(path.as_str()) != notes);
+        paths.push(to.into());
+        let moved_notes = notes.map(|_| format!("{to}.md"));
+        paths.extend(moved_notes.clone());
+        let mut after = pairings(paths);
+        if after.remove(to) != Some(moved_notes) || before != after {
+            return Err(IndexError::DestinationConflict);
+        }
+    }
+    Ok(())
+}
+
 impl Source {
     fn read(
         db: &Connection,
@@ -359,6 +387,7 @@ impl Source {
             "SELECT path, sidecar, body FROM snapshot JOIN occurrences USING(row_id) WHERE occurrence_id=?",
             [&id.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         ).optional()?.ok_or(IndexError::OccurrenceNotPresent)?;
+        check_pairing(verified, &path, paired.as_deref(), None)?;
         let relative = path
             .strip_prefix(&verified.root)
             .and_then(|p| p.strip_prefix('/'))
@@ -368,10 +397,7 @@ impl Source {
         let (file, original) = named_file(&parent, name).ok_or(InvalidSource)?;
         let sha256 = baseline::hash_file(&file, &original).ok_or(InvalidSource)?;
         let notes = format!("{name}.md");
-        let sidecar = if let Some(paired) = paired {
-            if paired != format!("{path}.md") {
-                return Err(InvalidSource);
-            }
+        let sidecar = if paired.is_some() {
             let (file, stat) = named_file(&parent, &notes).ok_or(InvalidSource)?;
             if usize::try_from(stat.st_size) != Ok(body.len()) {
                 return Err(InvalidSource);
@@ -381,7 +407,7 @@ impl Source {
                 return Err(InvalidSource);
             }
             Some((stat, sha256))
-        } else if vacant(&parent, &notes) && body.is_empty() {
+        } else if body.is_empty() {
             None
         } else {
             return Err(InvalidSource);
@@ -395,6 +421,9 @@ impl Source {
             Some(_) => return Err(InvalidSource),
             None => body,
         };
+        if text.len() > preview::TEXT_LIMIT {
+            return Err(IndexError::Rule(RuleError::LimitExceeded));
+        }
         let context = preview::Context {
             version: 2,
             generation: expected.0.clone(),
@@ -416,7 +445,7 @@ impl Source {
         })
     }
 
-    fn recheck(&self, verified: &storage::Verified) -> Result<()> {
+    fn recheck(&self, verified: &storage::Verified, category: Option<&str>) -> Result<()> {
         use IndexError::DocumentChanged as InvalidSource;
         let dir = parent(verified, &self.relative).ok_or(InvalidSource)?;
         let file_matches = |name, expected| {
@@ -425,14 +454,32 @@ impl Source {
         let notes = format!("{}.md", self.context.name);
         if same_dir(&self.parent, &dir) != Some(true)
             || !file_matches(&self.context.name, &self.original)
-            || !match &self.sidecar {
-                Some((stat, _)) => file_matches(&notes, stat),
-                None => vacant(&dir, &notes),
-            }
+            || self
+                .sidecar
+                .as_ref()
+                .is_some_and(|(stat, _)| !file_matches(&notes, stat))
         {
             return Err(InvalidSource);
         }
+        if let Some(category) = category {
+            self.destination(verified, category)?;
+        } else {
+            self.check_pairing(verified, None)?;
+        }
         Ok(())
+    }
+
+    fn check_pairing(&self, verified: &storage::Verified, to: Option<&str>) -> Result<()> {
+        let from = format!("{}/{}", verified.root, self.relative);
+        let notes = self.sidecar.as_ref().map(|_| format!("{from}.md"));
+        let to = to.map(|path| format!("{}/{path}", verified.root));
+        check_pairing(verified, &from, notes.as_deref(), to.as_deref())
+    }
+
+    fn destination(&self, verified: &storage::Verified, category: &str) -> Result<(bool, String)> {
+        let to = format!("{category}/{}", self.context.name);
+        self.check_pairing(verified, Some(&to))?;
+        Ok((self.free_destination(verified, category)?, to))
     }
 
     fn free_destination(&self, verified: &storage::Verified, category: &str) -> Result<bool> {
@@ -460,8 +507,7 @@ impl Source {
         verified: &storage::Verified,
         category: &str,
     ) -> Result<(bool, FilingMove, Option<FilingMove>)> {
-        let create = self.free_destination(verified, category)?;
-        let to = format!("{category}/{}", self.context.name);
+        let (create, to) = self.destination(verified, category)?;
         let sidecar = self.sidecar.as_ref().map(|(_, sha256)| FilingMove {
             from: format!("{}.md", self.relative),
             to: format!("{to}.md"),

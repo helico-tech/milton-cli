@@ -280,7 +280,7 @@ fn non_utf8_links_are_skipped_but_regular_files_fail_without_partial_output() {
 }
 
 #[test]
-fn controls_are_escaped_only_in_human_paths() {
+fn controls_are_escaped_but_json_decodes_to_the_exact_path() {
     let dir = tempdir().unwrap();
     let root = dir.path();
     fs::write(
@@ -291,7 +291,11 @@ fn controls_are_escaped_only_in_human_paths() {
     fs::create_dir(root.join("Archive")).unwrap();
     let path = "Archive/a\n\x1b[31m.txt";
     fs::write(root.join(path), b"content").unwrap();
-    let report = inventory(root);
+    let output = run(root, INVENTORY_JSON);
+    assert!(output.status.success());
+    let json = String::from_utf8(output.stdout).unwrap();
+    assert!(json.contains(r"Archive/a\u000a\u001b[31m.txt"));
+    let report: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(report["documents"][0]["path"], path);
     assert_eq!(report["missing_sidecars"][0], path);
     let human = run(root, &["docs", "inventory", "."]);

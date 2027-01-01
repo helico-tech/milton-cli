@@ -24,6 +24,7 @@ pub enum PreviewError {
 }
 
 pub(crate) const INPUT_LIMIT: usize = 400 * 1024;
+pub(crate) const TEXT_LIMIT: usize = 64 * 1024;
 pub(crate) const CANDIDATE_LIMIT: usize = 512;
 pub(crate) const CATEGORY_LIMIT: usize = 32;
 
@@ -83,7 +84,7 @@ impl Context {
             || !(1..=255).contains(&input.name.len())
             || matches!(input.name.as_str(), "." | "..")
             || input.name.contains(['/', '\0'])
-            || input.text.len() > 64 * 1024
+            || input.text.len() > TEXT_LIMIT
             || !lower_hex(&input.generation, 32)
             || !lower_hex(&input.occurrence_id, 32)
             || !lower_hex(&input.sha256, 64)

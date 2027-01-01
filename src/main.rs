@@ -196,7 +196,9 @@ fn fail(message: impl std::fmt::Display, status: i32) -> ! {
 
 fn json_error(code: &str, message: String, status: i32) -> ! {
     fail(
-        serde_json::json!({"error": {"code": code, "message": message}}),
+        terminal_json(
+            &serde_json::json!({"error": {"code": code, "message": message}}).to_string(),
+        ),
         status,
     );
 }
@@ -252,6 +254,28 @@ fn index_result<T>(cli: &Cli, result: Result<T, milton::IndexError>) -> Result<T
     }
 }
 
+fn filing_result<T>(cli: &Cli, result: Result<T, milton::IndexError>) -> Result<T> {
+    use milton::IndexError::*;
+    let error = match result {
+        Ok(value) => return Ok(value),
+        Err(error) => error,
+    };
+    let message = match error {
+        NotRefreshed => {
+            "Filing needs a refreshed index. Run `milton index refresh`, then select the document with `milton index inspect`."
+        }
+        StaleGeneration => {
+            "The generation is stale. Run `milton index refresh`, then select the document with `milton index inspect`."
+        }
+        OccurrenceNotPresent => "Select an occurrence with `milton index inspect`.",
+        other => return index_result(cli, Err(other)),
+    };
+    if cli.json {
+        json_error(error.code(), message.into(), 1);
+    }
+    anyhow::bail!("{message}")
+}
+
 fn evidence(cli: &Cli, result: Result<impl serde::Serialize, milton::IndexError>) -> Result<()> {
     print_evidence(cli, index_result(cli, result)?)
 }
@@ -262,8 +286,38 @@ fn print_evidence(cli: &Cli, report: impl serde::Serialize) -> Result<()> {
     } else {
         serde_json::to_string_pretty(&report)?
     };
+    let text = terminal_json(&text);
     write_report(cli, |out| writeln!(out, "{text}"));
     Ok(())
+}
+
+// Keep serialized JSON terminal-safe without changing what it decodes to.
+fn terminal_json(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next().expect("complete JSON escape") {
+                'b' => out.push_str("\\u0008"),
+                't' => out.push_str("\\u0009"),
+                'n' => out.push_str("\\u000a"),
+                'f' => out.push_str("\\u000c"),
+                'r' => out.push_str("\\u000d"),
+                c => {
+                    out.push('\\');
+                    out.push(c);
+                }
+            },
+            c if c >= '\x7f' && c.escape_debug().next() == Some('\\') => {
+                for unit in c.encode_utf16(&mut [0; 2]) {
+                    write!(out, "\\u{unit:04x}").unwrap();
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn write_report(cli: &Cli, emit: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>) {
@@ -361,11 +415,11 @@ fn run(cli: &Cli) -> Result<()> {
                     if attempt.status != milton::ExtractionStatus::Succeeded {
                         if cli.json {
                             fail(
-                                serde_json::json!({"error": {"code": "extraction_failed", "message": "Extraction failed."}, "attempt": attempt}),
+                                terminal_json(&serde_json::json!({"error": {"code": "extraction_failed", "message": "Extraction failed."}, "attempt": attempt}).to_string()),
                                 1,
                             );
                         }
-                        fail(serde_json::to_string_pretty(&attempt)?, 1);
+                        fail(terminal_json(&serde_json::to_string_pretty(&attempt)?), 1);
                     }
                     return print_evidence(cli, attempt);
                 }
@@ -417,7 +471,7 @@ fn run(cli: &Cli) -> Result<()> {
                         ),
                     )?;
                     if cli.json {
-                        println!("{}", serde_json::json!({"hits": hits}));
+                        return print_evidence(cli, serde_json::json!({"hits": hits}));
                     } else {
                         println!("Hits: {}", hits.len());
                         for milton::EnrichedSearchHit {
@@ -445,7 +499,7 @@ fn run(cli: &Cli) -> Result<()> {
             };
             let report = index_result(cli, result)?;
             if cli.json {
-                println!("{}", serde_json::to_string(&report)?);
+                return print_evidence(cli, report);
             } else {
                 println!("Index ready (schema {}).", report.schema_version);
             }
@@ -458,7 +512,7 @@ fn run(cli: &Cli) -> Result<()> {
             rule,
             categories,
         }) => {
-            let report = index_result(
+            let report = filing_result(
                 cli,
                 std::env::current_exe()
                     .map_err(|_| milton::IndexError::Rule(milton::RuleError::RuleFailed))
@@ -492,10 +546,8 @@ fn run(cli: &Cli) -> Result<()> {
                 for file in std::iter::once(&e.original).chain(e.sidecar.as_ref()) {
                     writeln!(
                         out,
-                        "{} -> {} (SHA-256 {})",
-                        file.from.escape_debug(),
-                        file.to.escape_debug(),
-                        file.sha256
+                        "{:?} -> {:?} (SHA-256 {})",
+                        file.from, file.to, file.sha256
                     )?;
                 }
                 writeln!(
@@ -507,7 +559,7 @@ fn run(cli: &Cli) -> Result<()> {
             return Ok(());
         }
         Command::Filing(Filing::Approve { paths: p, plan }) => {
-            let report = index_result(
+            let report = filing_result(
                 cli,
                 milton::approve_filing(&p.workspace, &p.binding, &p.state, plan),
             )?;
@@ -520,7 +572,8 @@ fn run(cli: &Cli) -> Result<()> {
             return Ok(());
         }
         Command::Filing(Filing::List(p)) => {
-            let plans = index_result(cli, milton::list_filing(&p.workspace, &p.binding, &p.state))?;
+            let plans =
+                filing_result(cli, milton::list_filing(&p.workspace, &p.binding, &p.state))?;
             if cli.json {
                 return print_evidence(cli, plans);
             }
@@ -537,10 +590,8 @@ fn run(cli: &Cli) -> Result<()> {
                     let file = &entry.plan.evidence.original;
                     writeln!(
                         out,
-                        "{state} {} {} -> {}",
-                        entry.plan.plan_id,
-                        file.from.escape_debug(),
-                        file.to.escape_debug()
+                        "{state} {} {:?} -> {:?}",
+                        entry.plan.plan_id, file.from, file.to
                     )?;
                 }
                 Ok(())
@@ -602,7 +653,7 @@ fn run(cli: &Cli) -> Result<()> {
                 return Err(error.into());
             }
             if cli.json {
-                println!("{}", serde_json::json!({"verified":true}));
+                return print_evidence(cli, serde_json::json!({"verified":true}));
             } else {
                 println!("Workspace and archive verified.");
             }
@@ -611,7 +662,7 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Docs(Docs::Inventory { workspace }) => {
             let report = milton::inventory(workspace)?;
             if cli.json {
-                println!("{}", serde_json::to_string(&report)?);
+                return print_evidence(cli, report);
             } else {
                 println!("Documents: {}", report.documents.len());
                 for document in &report.documents {
@@ -638,7 +689,7 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Status { path } => (path, Workspace::open(path)?, "Workspace"),
     };
     if cli.json {
-        println!("{}", serde_json::to_string(&workspace)?);
+        return print_evidence(cli, workspace);
     } else {
         println!(
             "{label}: {} (format {})",
