@@ -113,6 +113,48 @@ fn kill(f: &Fixture, stage: &str) {
 }
 
 #[test]
+fn work_does_not_block_or_disturb_unfinished_mail() {
+    use crate::{WorkChange, WorkKind, WorkState, add_work, change_work, list_work, show_work};
+    let f = store();
+    let (w, b, s) = paths(&f);
+    kill(&f, "mail_stage_created");
+    let mail = || serde_json::to_value(list_mail(w, b, s).unwrap()).unwrap();
+    assert_eq!(
+        list_mail(w, b, s).unwrap().messages[0].state,
+        MailState::Pending
+    );
+    let before = mail();
+    let sources = fixture::snapshot(&archive(&f));
+    let item = add_work(w, b, s, WorkKind::Task, "Read later", None, None)
+        .unwrap()
+        .item;
+    assert_eq!(
+        list_work(w, b, s, false).unwrap(),
+        std::slice::from_ref(&item)
+    );
+    let done = change_work(
+        w,
+        b,
+        s,
+        item.number,
+        WorkChange::SetState {
+            state: WorkState::Done,
+            note: None,
+        },
+    )
+    .unwrap()
+    .item;
+    assert_eq!(
+        show_work(w, b, s, item.number).unwrap(),
+        [item, done.clone()]
+    );
+    assert_eq!(mail(), before);
+    assert_eq!(fixture::snapshot(&archive(&f)), sources);
+    assert_eq!(import(&f).unwrap().status, MailImportStatus::Imported);
+    assert_eq!(list_work(w, b, s, true).unwrap(), [done]);
+}
+
+#[test]
 fn kill_at_each_import_boundary_and_resume_exactly_once() {
     let uninterrupted = store();
     let message = import(&uninterrupted).unwrap().message;
@@ -733,7 +775,7 @@ fn schema_nine_refresh_preserves_earlier_records_and_enables_mail() {
     let f = store();
     let (w, b, s) = paths(&f);
     let db = Connection::open(s.join(STORE)).unwrap();
-    db.execute_batch("DROP TABLE mail_imports; PRAGMA user_version=9")
+    db.execute_batch("DROP TABLE work_versions; DROP TABLE mail_imports; PRAGMA user_version=9")
         .unwrap();
     drop(db);
     filing_tests::prepare_rule_child(&f, "invoice");
@@ -761,7 +803,7 @@ fn schema_nine_refresh_preserves_earlier_records_and_enables_mail() {
         "index_not_refreshed"
     );
     let archive_before = fixture::snapshot(&archive(&f));
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 10);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 11);
     assert_eq!(fixture::snapshot(&archive(&f)), archive_before);
     assert_eq!(
         serde_json::to_value(crate::list_filing(w, b, s).unwrap()).unwrap(),
