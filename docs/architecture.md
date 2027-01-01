@@ -70,6 +70,14 @@ The [compiled CLI gate](../README.md#development) captures a `baseline` before e
 
 This tests process death, not power failure. Require trusted, quiescent local trees: advisory locks exclude cooperating writers only and rename is not compare-and-swap. File numbers can be reused; the attribute is not authentication. A party able to copy evidence, relocate the actual stage, roll back trusted state or change and restore bytes can defeat these checks. Missing attributes, conflicting entries and unverifiable storage stop recovery. The fixture preserves Markdown bytes, not filesystem metadata such as ACLs. The rehearsal grants no authority for live use and does not verify an independent backup.
 
+### Rule preview
+
+`rule preview` validates an explicit version 2 observation and sends it and Lua source over bounded pipes to a fresh invocation of the same Milton executable. The restricted child uses bundled standard Lua 5.5 (`mlua`), opens no input files and sees only supplied context. The Lua rule returns a category name or nothing. The child builds the typed candidate using the original validated observation, and the parent checks the category and exact evidence before reporting anything. No index, workspace or archive is consulted, and nothing is persisted.
+
+The input revision binds the validated observation, including its file name and document text. The proposal revision binds the input and chosen category. The rule revision hashes the exact source bytes. The runtime revision is a manually maintained identifier such as `lua-5.5.1-rules-1` and changes when the bundled Lua, offered functions or limits change. These are revision identifiers, not authentication or approval.
+
+The child is **not a sandbox**: a flaw in Lua could bypass its language restrictions. Only owner-written rules are in scope. Rules from others or from agents require a new decision. See the [decision](adr/0004-owner-written-lua-rules.md) and [limits](security.md#pure-filing-rules).
+
 ## Read-only document inventory (0.1)
 
 `milton docs inventory <workspace> [--json]` requires an explicitly configured, existing archive directory relative to the workspace. It rejects absolute paths, escapes and symlink traversal to the root, skips symlinks inside the archive and never creates or prepares the root.

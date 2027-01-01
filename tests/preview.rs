@@ -1,8 +1,8 @@
 use milton::{CategoryProposal, Preview, PreviewError::*, preview_category};
 
 #[test]
-fn both_inputs_require_one_object_of_at_most_512_bytes() {
-    let context = format!("{CONTEXT:512}");
+fn both_inputs_require_one_object_within_their_byte_limits() {
+    let context = format!("{CONTEXT}{}", " ".repeat(400 * 1024 - CONTEXT.len()));
     let candidate = format!("{ONE:512}");
     assert_eq!(
         preview_category(&context, &candidate).unwrap(),
@@ -16,9 +16,9 @@ fn both_inputs_require_one_object_of_at_most_512_bytes() {
         preview_category(CONTEXT, &(candidate + " ")),
         Err(InvalidCandidate)
     );
-    assert_eq!(preview_category(CONTEXT, "[1,true]"), Err(InvalidCandidate));
+    assert_eq!(preview_category(CONTEXT, "[2,true]"), Err(InvalidCandidate));
     let positional = format!(
-        r#"[1,"{}","{}","{}",["invoice"]]"#,
+        r#"[2,"{}","{}","{}",["invoice"],"sample.txt","synthetic invoice"]"#,
         "a".repeat(32),
         "b".repeat(32),
         "c".repeat(64)
@@ -26,16 +26,21 @@ fn both_inputs_require_one_object_of_at_most_512_bytes() {
     assert_eq!(preview_category(&positional, NONE), Err(InvalidContext));
 }
 
-const CONTEXT: &str = r#"{"version":1,"generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","occurrence_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","categories":["invoice","statement"]}"#;
-const ONE: &str = r#"{"version":1,"category":"invoice","generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","occurrence_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}"#;
-const INPUT: &str = "7572a9ce779649d39f9a1483c79d8cfa548311bcb4219feb3ef137d3b337ce90";
+const CONTEXT: &str = r#"{"version":2,"generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","occurrence_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","categories":["invoice","statement"],"name":"sample.txt","text":"synthetic invoice"}"#;
+const ONE: &str = r#"{"version":2,"category":"invoice","generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","occurrence_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}"#;
+const INPUT: &str = "8bfe5a77e715e94aa49f26d50121c5cd684b7ca51783c3b28f4c084b83c91a2a";
 
-const NONE: &str = r#"{"version":1,"none":true}"#;
+const NONE: &str = r#"{"version":2,"none":true}"#;
 
 #[test]
 fn even_abstention_requires_a_valid_observation_and_category_list() {
     for (field, invalid) in [
-        ("version", serde_json::json!([0, 2, 1.0, "1"])),
+        ("version", serde_json::json!([0, 1, 2.0, "2"])),
+        (
+            "name",
+            serde_json::json!(["", ".", "..", "a/b", "a\0b", "é".repeat(128), 0]),
+        ),
+        ("text", serde_json::json!(["é".repeat(32769), 0])),
         (
             "generation",
             serde_json::json!(["a".repeat(31), "A".repeat(32)]),
@@ -88,10 +93,10 @@ fn only_explicit_abstention_returns_no_proposal() {
         }
     );
     for invalid in [
-        r#"{"version":1}"#,
-        r#"{"version":1,"none":false}"#,
-        r#"{"version":2,"none":true}"#,
-        r#"{"version":1,"none":true,"category":"invoice"}"#,
+        r#"{"version":2}"#,
+        r#"{"version":2,"none":false}"#,
+        r#"{"version":1,"none":true}"#,
+        r#"{"version":2,"none":true,"category":"invoice"}"#,
     ] {
         assert!(preview_category(CONTEXT, invalid).is_err());
     }
@@ -119,7 +124,7 @@ fn rejects_missing_or_foreign_evidence_and_unassigned_categories() {
         one[field] = saved;
     }
     for invalid in [
-        ONE.replace(":1", ":2"),
+        ONE.replace(":2", ":1"),
         ONE.replace("invoice", "../invoice"),
         format!("[{ONE},{ONE}]"),
         format!("{ONE}{NONE}"),
@@ -131,8 +136,8 @@ fn rejects_missing_or_foreign_evidence_and_unassigned_categories() {
 #[test]
 fn rejects_extra_authority_and_duplicate_keys_before_collapsing_json() {
     for field in [
-        r#""version":1"#,
-        r#""\u0076ersion":1"#,
+        r#""version":2"#,
+        r#""\u0076ersion":2"#,
         r#""approval":true"#,
         r#""execute":false"#,
         r#""path":"file""#,
@@ -161,9 +166,15 @@ fn revision_tracks_values_not_json_formatting() {
     assert_eq!(preview.input_revision, other.input_revision);
     let revision = preview.proposal.unwrap().revision;
     assert_ne!(revision, other.proposal.unwrap().revision);
-    let changed = preview_category(&CONTEXT.replace(r#","statement""#, ""), ONE).unwrap();
-    assert_ne!(preview.input_revision, changed.input_revision);
-    assert_ne!(revision, changed.proposal.unwrap().revision);
+    for changed in [
+        CONTEXT.replace(r#","statement""#, ""),
+        CONTEXT.replace("sample.txt", "other.txt"),
+        CONTEXT.replace("synthetic invoice", "different text"),
+    ] {
+        let changed = preview_category(&changed, ONE).unwrap();
+        assert_ne!(preview.input_revision, changed.input_revision);
+        assert_ne!(revision, changed.proposal.unwrap().revision);
+    }
 }
 
 #[test]
@@ -175,7 +186,7 @@ fn proposal_pins_the_assigned_observation_and_category() {
             generation: milton::Generation("a".repeat(32)),
             occurrence_id: milton::OccurrenceId("b".repeat(32)),
             sha256: "c".repeat(64),
-            revision: "2dd668ec2ba6045e350e0332defb64e79c205517ef95e31706870de1d2a379eb".into(),
+            revision: "de1bdf41417a918e4b60305548462f6c2244a84cfdacb3b63b5a7f7401aa31ba".into(),
         }),
     };
     assert_eq!(preview_category(CONTEXT, ONE).unwrap(), expected);

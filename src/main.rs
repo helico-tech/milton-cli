@@ -37,6 +37,11 @@ enum Command {
     /// Manage a local index for verified synthetic storage.
     #[command(subcommand)]
     Index(Index),
+    /// Preview owner-written filing rules without changing anything.
+    #[command(subcommand)]
+    Rule(Rule),
+    #[command(name = milton::RULE_CHILD_COMMAND, hide = true)]
+    RuleChild,
     /// Check existing storage without changing it.
     #[command(subcommand)]
     Storage(Storage),
@@ -117,6 +122,19 @@ enum Storage {
 }
 
 #[derive(Subcommand)]
+enum Rule {
+    /// Evaluate one rule against an explicit synthetic observation.
+    Preview {
+        /// Version 2 observation JSON.
+        #[arg(long, value_name = "INPUT_JSON")]
+        input: PathBuf,
+        /// Owner-written Lua source.
+        #[arg(long, value_name = "RULE_LUA")]
+        rule: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
 enum Docs {
     /// List originals, paired sidecars and possible orphans in the configured archive.
     Inventory { workspace: PathBuf },
@@ -140,8 +158,9 @@ fn main() -> Result<()> {
         let args = || std::env::args_os().skip(1).take_while(|arg| arg != "--");
         let command = args().find(|arg| arg != "--json");
         if error.use_stderr()
-            && let Some(name @ ("index" | "baseline" | "doctor")) =
-                command.as_ref().and_then(|arg| arg.to_str())
+            && let Some(
+                name @ ("index" | "baseline" | "doctor" | "rule" | milton::RULE_CHILD_COMMAND),
+            ) = command.as_ref().and_then(|arg| arg.to_str())
         {
             let message = format!("Invalid {name} arguments. See 'milton {name} --help'.");
             if args().any(|arg| arg == "--json") {
@@ -347,6 +366,40 @@ fn run(cli: &Cli) -> Result<()> {
                 println!("{}", serde_json::to_string(&report)?);
             } else {
                 println!("Index ready (schema {}).", report.schema_version);
+            }
+            return Ok(());
+        }
+        Command::Rule(Rule::Preview { input, rule }) => {
+            let result = std::env::current_exe()
+                .map_err(|_| milton::RuleError::RuleFailed)
+                .and_then(|executable| milton::preview_rule_files(&executable, input, rule));
+            let report = match result {
+                Err(error) if cli.json => json_error(error.code(), error.to_string(), 1),
+                Err(error) => fail(
+                    format_args!("Rule preview failed ({}): {error}", error.code()),
+                    1,
+                ),
+                Ok(report) => report,
+            };
+            if cli.json {
+                return print_evidence(cli, report);
+            }
+            write_report(cli, |out| match report.preview.proposal {
+                Some(proposal) => writeln!(
+                    out,
+                    "Suggested category: {}\nEvidence: generation {}, occurrence {}, SHA-256 {}",
+                    proposal.category,
+                    proposal.generation.0,
+                    proposal.occurrence_id.0,
+                    proposal.sha256
+                ),
+                None => writeln!(out, "Rule suggests nothing."),
+            });
+            return Ok(());
+        }
+        Command::RuleChild => {
+            if milton::run_rule_child(io::stdin().lock(), io::stdout().lock()).is_err() {
+                fail(milton::RuleError::RuleFailed, 1);
             }
             return Ok(());
         }
