@@ -559,8 +559,8 @@ def check_preflight(root, expected, listing, paths):
     for trace in (first + b'\n' + row + b'\n' + rest, row + b'\n' + row + b'\n' + listing):
         rejects(lambda: check_libraries(root, expected, trace, False, listing=True), reason)
     rejects(lambda: check_libraries(root, expected, row + b'\n', False, listing=True), 'missing runtime trace')
-    for bad in (row[:-2] + b')', row[:-1] + b'0)', row.replace(b'a', b'A'), row[1:], row + b'\r',
-                row + b'\x1b', b'unknown'):
+    for bad in (row[:-2] + b')', row[:-1] + b'0)', row.replace(b'a', b'A'), row[1:], row.replace(b' ', b''),
+                row + b' ', row + b'\r', row + b'\x1b', b'unknown'):
         rejects(lambda: check_libraries(root, expected, bad + b'\n' + listing, False, listing=True), reason)
 
     for machine, loader in (('aarch64', '/lib/ld-linux-aarch64.so.1'), ('x86_64', '/lib64/ld-linux-x86-64.so.2')):
@@ -568,6 +568,9 @@ def check_preflight(root, expected, listing, paths):
         run = Mock(return_value=(row + b'\n' + listing, b'private'))
         require(preflight(root, expected, root, machine, run) == paths, 'target admission')
         run.assert_called_once_with(root, root, args, b'')
+
+        run = Mock(return_value=(listing + b'\nlibpng.so => not found', b''))
+        rejects(lambda: preflight(root, expected, root, machine, run), 'missing dependency: libpng.so')
 
         run = Mock(side_effect=ValueError('private diagnostic'))
         with redirect_stdout(io.StringIO()) as log, redirect_stderr(io.StringIO()) as errors:
