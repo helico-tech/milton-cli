@@ -2,7 +2,7 @@
 
 *Paperwork. Sorted.*
 
-Milton is a local-first Rust CLI for personal and business administration. It creates and validates workspace configuration and reports originals and Markdown sidecars in a configured archive. In verified synthetic workspaces it can index paths and paired Markdown for local search. In ordinary builds `baseline`, `doctor` and the filing commands that plan, approve or move files read original contents. Explicit scan extraction requires a separate trusted qualification build. Milton can import an explicit synthetic EML file, but does not access mailboxes.
+Milton is a local-first Rust CLI for personal and business administration. It creates and validates workspace configuration and reports originals and Markdown sidecars in a configured archive. In verified synthetic workspaces it can index paths and paired Markdown for local search. In ordinary builds `baseline`, `doctor` and the filing commands that plan, approve or move files read original contents. Explicit scan extraction requires a separate trusted qualification build. Milton can import a synthetic EML file, or fetch synthetic mail through an external tool without changing the mailbox.
 
 **Development preview.** Use disposable, synthetic data only. See the [security model](docs/security.md), [roadmap](docs/roadmap.md) and [contribution guide](CONTRIBUTING.md). This repository distributes source under [Apache-2.0](LICENSE); see [third-party dependencies](THIRD_PARTY.md).
 
@@ -322,7 +322,7 @@ Retry an interrupted import with the same EML. If a database commit was interrup
 
 ## Fetch from a synthetic mailbox
 
-`milton mail fetch <workspace> --binding <binding> --state <state> --program <absolute-path-to-himalaya> --config <absolute-config-path> --account <name> [--mailbox <name>] [--limit <n>] [--timeout <seconds>] [--json]` fetches the first page in the mailbox's listing order (usually newest first), using the account's inbox unless you name a mailbox. The default limit is 25, the maximum 100. Listing and each message may take two minutes unless you set `--timeout`. It reports the listed subject, archive folder and outcome for each message, without body text, and says when more messages remain. With `--json`, check `messages`, `listing_errors` and `more`. Message and partial-listing failures leave a report on stdout and exit nonzero; an archive or index error stops the fetch.
+`milton mail fetch <workspace> --binding <binding> --state <state> --program <absolute-path-to-himalaya> --config <absolute-config-path> --account <name> [--mailbox <name>] [--limit <n>] [--timeout <seconds>] [--json]` fetches the first page in the mailbox's listing order (usually newest first), using the account's inbox unless you name a mailbox. The default limit is 25, the maximum 100. Listing and each message may take two minutes unless you set `--timeout`. It reports the listed subject, archive folder and outcome for each message, without body text, and says when more messages remain. With `--json`, check `messages`, `listing_errors` and `more`. Message and partial-listing failures leave a report on stdout and exit nonzero. A message that the archive cannot name is reported, and its unfinished import is cancelled. An archive or index error stops the fetch (`stopped` in JSON); what was already handled is still reported.
 
 This example runs a stand-in for Himalaya v3.0.0 against disposable Maildir-shaped data. This integration is tested with synthetic mail only, not yet with the real tool. Himalaya can send and change mail when used outside Milton's two read commands; use a read-only login or token where the provider offers one. See [fetch limits](docs/security.md#provider-mail-fetch).
 
@@ -351,7 +351,7 @@ fetch
 fetch --json
 ```
 
-Fetch re-downloads the page each time but keeps only messages with new bytes, using the same import and attachment provenance as `mail import`. Milton keeps the exact bytes the tool returns: for mbox these are the message without the additions of that format, and the same mail from different sources counts as two messages if their returned bytes differ. Retry an interrupted fetch with the same message still in the page; Milton finishes it before importing anything new. If it is no longer listed, see `milton mail list` and retry with the original EML or cancel before publication.
+Fetch re-downloads the page each time but keeps only messages with new bytes, using the same import and attachment provenance as `mail import`. Milton keeps the exact bytes the tool returns: for mbox these are the message without the additions of that format, and the same mail from different sources counts as two messages if their returned bytes differ. Retry an interrupted fetch with the same message still in the page; Milton finishes it before importing anything new. If its folder was already published, the message no longer has to be listed. Otherwise see `milton mail list` and retry with the original EML or cancel before publication.
 
 ## Development
 

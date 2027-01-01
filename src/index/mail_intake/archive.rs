@@ -379,8 +379,12 @@ fn write_file(dir: &File, name: &str, exists: bool, bytes: &[u8]) -> Result<()> 
         } else {
             "mail_half_attachment"
         });
-        if std::env::var_os("MILTON_TEST_MAIL_WRITE_FAIL").is_some() {
-            return Err(MailIo);
+        if let Some(kind) = std::env::var_os("MILTON_TEST_MAIL_WRITE_FAIL") {
+            return Err(if kind == "name" {
+                MailNameCollision
+            } else {
+                MailIo
+            });
         }
         rest
     };

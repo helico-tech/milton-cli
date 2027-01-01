@@ -459,6 +459,9 @@ fn print_mail_fetch(out: &mut impl Write, report: &milton::MailFetch) -> io::Res
     } else if report.messages.is_empty() {
         writeln!(out, "No messages listed.")?;
     }
+    if report.stopped.is_some() {
+        writeln!(out, "Stopped before handling every listed message.")?;
+    }
     if report.more {
         writeln!(
             out,
@@ -934,6 +937,9 @@ fn run(cli: &Cli) -> Result<()> {
                 print_evidence(cli, &report)?;
             } else {
                 write_report(cli, |out| print_mail_fetch(out, &report));
+            }
+            if let Some(error) = report.stopped {
+                return mail_evidence(cli, Err::<(), _>(error), |_, ()| Ok(()));
             }
             if report.has_failures() {
                 std::process::exit(1);

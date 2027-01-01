@@ -213,7 +213,8 @@ fn exchange(
     nonblocking(stdin.as_ref().unwrap())?;
     nonblocking(&stdout)?;
     nonblocking(&stderr)?;
-    let mut output = Vec::new();
+    // Growing step by step leaves large freed blocks behind when called repeatedly on macOS.
+    let mut output = Vec::with_capacity(limits.stdout);
     let mut buffer = [0; 16384];
     let mut stderr_bytes = 0;
     // Give each pipe one turn per deadline check, including while stdin stalls.

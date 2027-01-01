@@ -288,7 +288,7 @@ fn import_bytes(
                 .prepare("SELECT 1 FROM mail_imports WHERE folder=? AND outcome<>'cancelled'")?
                 .exists([&message.folder])?
             {
-                return Err(MailConflict);
+                return Err(MailNameCollision);
             }
             start(db, v, message, recheck)?
         }
@@ -317,16 +317,22 @@ pub fn cancel_mail_import(
     binding: &Path,
     state: &Path,
 ) -> Result<MailCancellation> {
-    writer(workspace, binding, state, |db, v, recheck| {
-        let Some(record) = pending(db)? else {
-            return Ok(MailCancellation::NothingPending);
-        };
-        Locations::new(v, &record)?.cancel(&record.message.expected()?, recheck)?;
-        finish(db, record.sequence, "cancelled", "mail_cancel_commit")?;
-        checkpoint("mail_cancelled");
-        Ok(MailCancellation::Cancelled {
-            sha256: record.message.sha256,
-        })
+    writer(workspace, binding, state, cancel_pending)
+}
+
+fn cancel_pending(
+    db: &mut Connection,
+    v: &storage::Verified,
+    recheck: &dyn Fn() -> Result<()>,
+) -> Result<MailCancellation> {
+    let Some(record) = pending(db)? else {
+        return Ok(MailCancellation::NothingPending);
+    };
+    Locations::new(v, &record)?.cancel(&record.message.expected()?, recheck)?;
+    finish(db, record.sequence, "cancelled", "mail_cancel_commit")?;
+    checkpoint("mail_cancelled");
+    Ok(MailCancellation::Cancelled {
+        sha256: record.message.sha256,
     })
 }
 

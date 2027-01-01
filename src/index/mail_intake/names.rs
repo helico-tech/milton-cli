@@ -49,7 +49,12 @@ pub(super) fn component(name: &str) -> bool {
 }
 
 pub(super) fn key(name: &str) -> String {
-    name.to_lowercase().nfc().collect()
+    // By way of upper case, because filesystems that ignore case can treat `ß`, `ẞ` and `ss` as equal.
+    name.to_lowercase()
+        .to_uppercase()
+        .to_lowercase()
+        .nfc()
+        .collect()
 }
 
 pub(super) fn attachment(name: &str) -> String {

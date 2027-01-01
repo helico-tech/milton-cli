@@ -1,11 +1,14 @@
-use super::{ImportedMessage, MailImport, MailImportStatus, import_bytes, pending, writer};
+use super::{
+    ImportedMessage, MailImport, MailImportStatus, cancel_pending, import_bytes, pending, writer,
+};
 use crate::{IndexError, MailBytes, MailError, adapter, mail};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::{
     collections::BTreeSet,
     env,
     ffi::OsString,
     fmt,
+    os::unix::ffi::OsStrExt,
     path::Path,
     process::{Command, ExitStatus},
     time::Duration,
@@ -28,6 +31,13 @@ pub struct MailFetch {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub listing_diagnostic: Option<String>,
     pub more: bool,
+    /// An archive or index error that ended the fetch before every listed message was handled.
+    #[serde(serialize_with = "code", skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<IndexError>,
+}
+
+fn code<S: Serializer>(error: &Option<IndexError>, serializer: S) -> Result<S::Ok, S::Error> {
+    error.as_ref().map(IndexError::code).serialize(serializer)
 }
 
 #[derive(Debug, Serialize)]
@@ -48,7 +58,8 @@ pub enum MailFetchOutcome {
 
 impl MailFetch {
     pub fn has_failures(&self) -> bool {
-        self.listing_errors != 0
+        self.stopped.is_some()
+            || self.listing_errors != 0
             || self
                 .messages
                 .iter()
@@ -76,13 +87,14 @@ impl MailFetchError {
 }
 
 const LIST_COMMAND: &str = "\"$program\" --config=\"$config\" --account=\"$account\" envelope list --mailbox=\"$mailbox\" --page=1 --page-size=\"$limit\" --json";
-const READ_ERROR: &str = "Himalaya did not finish reading the message. Use `--timeout` to allow more time. To diagnose, run `\"$program\" --config=\"$config\" --account=\"$account\" message read --mailbox=\"$mailbox\" --raw -- \"$id\" >/dev/null` with your own values.";
+const NAME_ERROR: &str = "The filesystem rejected a name from this message as invalid or already in use. Nothing from it was saved. Other messages are not affected.";
+const READ_ERROR: &str = "Himalaya did not finish reading the message. Use `--timeout` to allow more time. To diagnose, run `\"$program\" --config=\"$config\" --account=\"$account\" message read --mailbox=\"$mailbox\" --raw -- \"$id\" >/dev/null` with your own values. `envelope list` shows the ID.";
 
 impl fmt::Display for MailFetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidRequest => f.write_str("Use absolute program and config paths, nonempty account and mailbox names, and a limit from 1 to 100 and a timeout above zero."),
-            Self::ListFailed => write!(f, "Himalaya could not list the mailbox. Use `--timeout` to allow more time. To diagnose, run `{LIST_COMMAND}` with your own values."),
+            Self::InvalidRequest => f.write_str("Use absolute program and config paths (no `$` in the config path), nonempty account and mailbox names, a limit from 1 to 100 and a timeout above zero."),
+            Self::ListFailed => write!(f, "Himalaya could not list the mailbox. Use `--timeout` to allow more time or a lower `--limit` for a shorter list. To diagnose, run `{LIST_COMMAND}` with your own values."),
             Self::InvalidListing => write!(f, "Himalaya returned an invalid mailbox listing. To diagnose, run `{LIST_COMMAND}` with your own values."),
             Self::Index(error) => error.fmt(f),
         }
@@ -202,12 +214,50 @@ impl MailFetchRequest<'_> {
     fn read(&self, id: &str) -> Result<Vec<u8>, MailFetchOutcome> {
         match self.run(Some(id), mail::FILE_LIMIT) {
             Ok((raw, status)) if status.success() => Ok(raw),
-            Err(adapter::AdapterError::StdoutLimit) => Err(mail_failure(MailError::SizeLimit)),
-            _ => Err(MailFetchOutcome::Failed {
-                code: "mail_fetch_read_failed",
-                error: READ_ERROR.into(),
-            }),
+            Err(adapter::AdapterError::StdoutLimit) => {
+                let error = MailError::SizeLimit;
+                Err(failure(error.code(), error.to_string()))
+            }
+            _ => Err(failure("mail_fetch_read_failed", READ_ERROR.into())),
         }
+    }
+
+    /// Fill one outcome per listed message. Only an archive or index error stops early.
+    fn import_page(
+        &self,
+        envelopes: &[Envelope],
+        outcomes: &mut [Option<MailFetchOutcome>],
+        pending: Option<String>,
+        import: impl Fn(Vec<u8>) -> Result<MailFetchOutcome, IndexError>,
+    ) -> Result<(), IndexError> {
+        if let Some(hash) = pending {
+            let mut found = false;
+            // Retry only earlier nonmatches after the pending import finishes; do
+            // not buffer a whole page of raw messages just for interrupted recovery.
+            for (envelope, outcome) in envelopes.iter().zip(&mut *outcomes) {
+                match self.read(&envelope.id) {
+                    Ok(raw) if MailBytes::of(&raw).sha256 == hash => {
+                        *outcome = Some(import(raw)?);
+                        found = true;
+                        break;
+                    }
+                    Ok(_) => (),
+                    Err(error) => *outcome = Some(error),
+                }
+            }
+            if !found {
+                return Err(IndexError::MailInProgress);
+            }
+        }
+        for (envelope, outcome) in envelopes.iter().zip(outcomes) {
+            if outcome.is_none() {
+                *outcome = Some(match self.read(&envelope.id) {
+                    Ok(raw) => import(raw)?,
+                    Err(error) => error,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -221,11 +271,8 @@ impl From<MailImport> for MailFetchOutcome {
     }
 }
 
-fn mail_failure(error: MailError) -> MailFetchOutcome {
-    MailFetchOutcome::Failed {
-        code: error.code(),
-        error: error.to_string(),
-    }
+fn failure(code: &'static str, error: String) -> MailFetchOutcome {
+    MailFetchOutcome::Failed { code, error }
 }
 
 /// Fetch one bounded page from an owner-trusted Himalaya v3.0.0 program.
@@ -238,6 +285,8 @@ pub fn fetch_mail(
 ) -> Result<MailFetch, MailFetchError> {
     if !(request.program.is_absolute()
         && request.config.is_absolute()
+        // Himalaya expands variables in this path.
+        && !request.config.as_os_str().as_bytes().contains(&b'$')
         && !request.account.is_empty()
         && !request.account.contains('\0')
         && request
@@ -248,8 +297,16 @@ pub fn fetch_mail(
     {
         return Err(MailFetchError::InvalidRequest);
     }
-    let pending_hash = writer(workspace, binding, state, |db, _, _| {
-        Ok(pending(db)?.map(|record| record.message.sha256))
+    // A published folder is enough to finish its import; its message may no longer be listed.
+    let pending_hash = writer(workspace, binding, state, |db, v, recheck| {
+        let Some(record) = pending(db)? else {
+            return Ok(None);
+        };
+        match import_bytes(db, v, recheck, None) {
+            Ok(_) => Ok(None),
+            Err(IndexError::MailInProgress) => Ok(Some(record.message.sha256)),
+            Err(error) => Err(error),
+        }
     })?;
     let Page {
         envelopes,
@@ -260,55 +317,44 @@ pub fn fetch_mail(
     let listing_errors = errors.len();
     let more = next_page.is_some()
         || total.is_some_and(|count| count > (envelopes.len() + listing_errors) as u64);
-    let mut outcomes: Vec<_> = (0..envelopes.len()).map(|_| None).collect();
-    let import = |raw: Vec<u8>| {
-        writer(workspace, binding, state, |db, verified, recheck| {
-            import_bytes(db, verified, recheck, Some(&raw))
-        })
-    };
-    if let Some(hash) = pending_hash {
-        let mut found = false;
-        // Retry only earlier nonmatches after the pending import finishes; do
-        // not buffer a whole page of raw messages just for interrupted recovery.
-        for (envelope, outcome) in envelopes.iter().zip(&mut outcomes) {
-            match request.read(&envelope.id) {
-                Ok(raw) if MailBytes::of(&raw).sha256 == hash => {
-                    *outcome = Some(import(raw)?.into());
-                    found = true;
-                    break;
+    let mut outcomes: Vec<_> = envelopes.iter().map(|_| None).collect();
+    let stopped = request
+        .import_page(&envelopes, &mut outcomes, pending_hash, |raw| {
+            writer(workspace, binding, state, |db, v, recheck| {
+                match import_bytes(db, v, recheck, Some(&raw)) {
+                    Ok(imported) => Ok(imported.into()),
+                    Err(IndexError::Mail(error)) => Ok(failure(error.code(), error.to_string())),
+                    // This message would block every later fetch, so clear its unpublished import.
+                    Err(error @ IndexError::MailNameCollision) => {
+                        cancel_pending(db, v, recheck)?;
+                        Ok(failure(error.code(), NAME_ERROR.into()))
+                    }
+                    Err(error) => Err(error),
                 }
-                Ok(_) => (),
-                Err(error) => *outcome = Some(error),
-            }
-        }
-        if !found {
-            return Err(IndexError::MailInProgress.into());
-        }
+            })
+        })
+        .err();
+    let messages: Vec<_> = envelopes
+        .into_iter()
+        .zip(outcomes)
+        .enumerate()
+        .filter_map(|(i, (envelope, outcome))| {
+            Some(FetchedMail {
+                position: i + 1,
+                subject: envelope.subject,
+                outcome: outcome?,
+            })
+        })
+        .collect();
+    match stopped {
+        Some(error) if messages.is_empty() => Err(error.into()),
+        stopped => Ok(MailFetch {
+            messages,
+            listing_errors,
+            listing_diagnostic: (listing_errors != 0)
+                .then(|| format!("To diagnose, run `{LIST_COMMAND}` with your own values.")),
+            more,
+            stopped,
+        }),
     }
-    let mut messages = Vec::with_capacity(envelopes.len());
-    for (i, (envelope, outcome)) in envelopes.into_iter().zip(outcomes).enumerate() {
-        let outcome = match outcome {
-            Some(outcome) => outcome,
-            None => match request.read(&envelope.id) {
-                Ok(raw) => match import(raw) {
-                    Ok(imported) => imported.into(),
-                    Err(IndexError::Mail(error)) => mail_failure(error),
-                    Err(error) => return Err(error.into()),
-                },
-                Err(error) => error,
-            },
-        };
-        messages.push(FetchedMail {
-            position: i + 1,
-            subject: envelope.subject,
-            outcome,
-        });
-    }
-    Ok(MailFetch {
-        messages,
-        listing_errors,
-        listing_diagnostic: (listing_errors != 0)
-            .then(|| format!("To diagnose, run `{LIST_COMMAND}` with your own values.")),
-        more,
-    })
 }

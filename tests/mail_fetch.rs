@@ -342,6 +342,41 @@ fn per_message_failures_and_partial_listings_still_report_the_other_imports() {
 }
 
 #[test]
+fn a_message_that_cannot_be_imported_does_not_hold_back_older_mail() {
+    let m = Mailbox::new();
+    // The SHA-256 values of these two start with the same eight digits, so they share a folder name.
+    for n in [10141, 40413] {
+        let raw = format!("Subject: Same day\r\nDate: 3 Jan 2027 00:00:00 +0000\r\n\r\n{n}\r\n");
+        m.put(&format!("new/{n}"), raw.as_bytes());
+    }
+    m.put("new/old", &simple("Old", 1));
+    for expected in [
+        ["imported", "failed", "imported"],
+        ["already_imported", "failed", "already_imported"],
+    ] {
+        let out = m.fetch().arg("--json").output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let report = parse(&out.stdout);
+        assert_eq!(statuses(&report), expected);
+        assert_eq!(report["messages"][1]["code"], "mail_name_collision");
+        success(m.cli("index", "refresh").output().unwrap());
+    }
+
+    // Filesystems that ignore case can treat these names as equal.
+    let raw = "Subject: Names\r\nDate: 2 Jan 2027 00:00:00 +0000\r\nContent-Type: multipart/mixed; boundary=x\r\n\r\n\
+        --x\r\nContent-Disposition: attachment; filename*=utf-8''stra%C3%9Fe.pdf\r\n\r\none\r\n\
+        --x\r\nContent-Disposition: attachment; filename*=utf-8''STRA%E1%BA%9EE.pdf\r\n\r\ntwo\r\n\
+        --x\r\nContent-Disposition: attachment; filename=strasse.pdf\r\n\r\nthree\r\n--x--\r\n";
+    m.put("new/names", raw.as_bytes());
+    let report = parse(&m.fetch().arg("--json").output().unwrap().stdout);
+    assert_eq!(report["messages"][2]["status"], "imported");
+    let parts = report["messages"][2]["message"]["parts"]
+        .as_array()
+        .unwrap();
+    assert!(parts.iter().all(|part| part["action"] == "saved"));
+}
+
+#[test]
 fn malformed_listings_and_bad_tools_stop_before_import() {
     let m = Mailbox::new();
     let archive = snapshot(&m.archive());
@@ -360,6 +395,16 @@ fn malformed_listings_and_bad_tools_stop_before_import() {
             .unwrap(),
         "mail_fetch_invalid_request",
     );
+    let out = failed(
+        m.cli("mail", "fetch")
+            .arg("--program")
+            .arg(&m.program)
+            .args(["--config=/synthetic-$HOME/config", "--account=a", "--json"])
+            .output()
+            .unwrap(),
+        "mail_fetch_invalid_request",
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no `$`"));
     for fault in ["fail", "large", "hang"] {
         m.faults(json!({"list":fault}));
         failed(
@@ -488,7 +533,12 @@ fn retry_after_download_or_between_imports_and_after_archive_disappears() -> io:
     let offline = m.root().join("offline");
     fs::rename(m.archive(), &offline)?;
     fs::write(m.root().join("release"), b"")?;
-    failed(child.wait_with_output()?, "unverified_archive");
+    let out = child.wait_with_output()?;
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(parse(&out.stderr)["error"]["code"], "unverified_archive");
+    let report = parse(&out.stdout);
+    assert_eq!(statuses(&report), ["imported"]);
+    assert_eq!(report["stopped"], "unverified_archive");
     assert!(!m.archive().exists());
     assert_eq!(m.calls().len(), 3);
     fs::rename(offline, m.archive())?;
