@@ -42,6 +42,9 @@ The editable companion to an archived **File** containing its descriptive metada
 **Provenance**:
 The history of where evidence came from and how it was transformed. A forwarded attachment has another source even when its bytes are unchanged.
 
+**Mail Import**:
+The intake of one message into the **Archive**. It preserves the message and records its attachment **Provenance**, even when a **File** already carries the same bytes.
+
 ### Work and evidence
 
 **Party**:

@@ -85,7 +85,9 @@ fn inventory_with(
         verify_directory(&parent, name, &dir)?;
         dir = parent;
     }
-    Ok(pair_sidecars(paths))
+    Ok(pair_sidecars(
+        paths.into_iter().map(|(path, _)| path).collect(),
+    ))
 }
 
 pub(crate) fn verified_inventory(storage: &crate::storage::Verified) -> Result<Inventory> {
@@ -98,6 +100,16 @@ pub(crate) fn verified_paths(
     storage: &crate::storage::Verified,
     strict: Option<&mut BTreeMap<String, rustix::fs::Stat>>,
 ) -> Result<Vec<String>> {
+    Ok(verified_files(storage, strict)?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect())
+}
+
+pub(crate) fn verified_files(
+    storage: &crate::storage::Verified,
+    strict: Option<&mut BTreeMap<String, rustix::fs::Stat>>,
+) -> Result<Vec<(String, rustix::fs::Stat)>> {
     let mut paths = scan(
         Dir::read_from(&storage.archive)?,
         storage.root.clone(),
@@ -107,7 +119,7 @@ pub(crate) fn verified_paths(
     let marker = format!("{}/.milton-id", storage.root);
     let position = paths
         .iter()
-        .position(|path| *path == marker)
+        .position(|(path, _)| *path == marker)
         .context("missing archive marker")?;
     paths.swap_remove(position);
     Ok(paths)
@@ -164,7 +176,7 @@ fn scan(
     root: String,
     mut opened: impl FnMut(&str, BorrowedFd<'_>),
     mut strict: Option<&mut BTreeMap<String, rustix::fs::Stat>>,
-) -> Result<Vec<String>> {
+) -> Result<Vec<(String, rustix::fs::Stat)>> {
     let mut paths = Vec::new();
     let mut stack = vec![(dir, root)];
     while let Some((dir, prefix)) = stack.last_mut() {
@@ -196,7 +208,7 @@ fn scan(
             );
         }
         if kind == FileType::RegularFile {
-            paths.push(path);
+            paths.push((path, stat));
         } else {
             let child = openat(dir.fd()?, name, DIRECTORY, Mode::empty())
                 .with_context(|| format!("cannot open {path:?}"))?;

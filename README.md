@@ -106,7 +106,7 @@ A leftover rollback journal stops every other index command that reaches the sto
 milton index recover "$workspace" --binding "$binding" --state "$state" --json
 ```
 
-SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":9,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
+SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":10,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
 
 If verification fails, Milton stops. An interrupted initialisation holds no history; preserve that state and initialise a new store in an empty private directory. SQLite may discard a damaged or incomplete journal, or replay only part of it. If the damage was not from an interrupted commit, integrity checks cannot catch every resulting error, and a verified backup is the way back.
 
@@ -114,7 +114,7 @@ If verification fails, Milton stops. An interrupted initialisation holds no hist
 
 ### Refresh, search and rebuild
 
-Only `index refresh` upgrades schemas 1–4 and 6–8 to 9, skipping the isolated rehearsal schema 5. It returns `{"schema_version":9}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact.
+Only `index refresh` upgrades schemas 1–4 and 6–9 to 10, skipping the isolated rehearsal schema 5. It returns `{"schema_version":10}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact.
 
 `index search` is read-only and requires a successful refresh (`index_not_refreshed` otherwise). It searches the last snapshot, not pending edits. Supply a nonblank UTF-8 query of at most 4096 bytes without NUL (`invalid_query`). The query is one literal FTS5 `unicode61` token phrase, not a substring or expression: case and many Latin accents fold, punctuation separates tokens, and `OR` is a word, not an operator.
 
@@ -124,7 +124,7 @@ On schemas 7–9, a matching successful extraction adds `extraction_match` to th
 
 The Rust library’s `search_index` returns `SearchHit` for path and sidecar matches only. The CLI uses `search_index_with_extractions`, which returns `EnrichedSearchHit` with `hit` and optional `extraction_match`. An extraction-only match has both path and sidecar flags set to false.
 
-`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":9}` after a new refresh, or 2, 3, 4, 6, 7 or 8 for a legacy snapshot). Paths, paired text and IDs come from the last refresh, so pending archive edits stay invisible until you refresh again. Rebuild restores extraction terms from retained current successes on schemas 7–9. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage.
+`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":10}` after a new refresh, or 2, 3, 4, 6, 7, 8 or 9 for a legacy snapshot). Paths, paired text and IDs come from the last refresh, so pending archive edits stay invisible until you refresh again. Rebuild restores extraction terms from retained current successes on schemas 7–10. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage.
 
 ### Inspect and assert document relationships
 
@@ -253,11 +253,11 @@ A rule suggests only a category. Milton keeps the names and plans moves into tha
 
 Apply rechecks the exact approval and current inputs, then renames files within the same filesystem without replacing anything. Undo requires the recorded files to be unchanged and the original locations free. Both report the moves made by that invocation (`{"plan_id":"…","moves":[…]}` with `--json`); an interrupted operation may finish with no new moves. Run the same command again to continue, or run `filing undo` to reverse an interrupted apply. If a database commit was interrupted (`interrupted_commit`), run `milton index recover` first (it never moves files), then rerun apply or undo. If a file was edited, replaced or moved while its operation was unfinished, both commands stop with `filing_conflict` and refresh stays blocked until the recorded files are back at one of their recorded locations. Milton has no command to abandon an operation.
 
-List prints one line per plan in recording order (`[{"state":"proposed","plan":{…}}]` with `--json`). It shows `proposed`, `approved`, `interrupted`, `applied`, `undone` or `stale` without checking live files. Refresh makes unexecuted plans stale, not completed history. An unfinished operation blocks refresh, planning, approval and applying or undoing a different plan. A completed plan cannot be applied or undone twice. After undo, refresh and make a new plan to file that occurrence again.
+List prints one line per plan in recording order (`[{"state":"proposed","plan":{…}}]` with `--json`). It shows `proposed`, `approved`, `interrupted`, `applied`, `undone` or `stale` without checking live files. Refresh makes unexecuted plans stale, not completed history. An unfinished filing operation blocks mail import and cancel, refresh, planning, approval and applying or undoing a different plan. A completed plan cannot be applied or undone twice. After undo, refresh and make a new plan to file that occurrence again.
 
 Apply and undo do not refresh search. Apply other approved plans from the same generation before running `milton index refresh` to publish the new locations. The `<category>/<file name>` layout can still change in a later version. Keep access to the CLI and its store private and use only quiescent synthetic storage. Milton does not protect against hostile changes during an operation or promise recovery from power loss beyond its sync calls. Undo is not a backup. See [filing limits](docs/security.md#proposal-and-approval).
 
-## Inspect a synthetic mail file
+## Inspect and import a synthetic mail file
 
 `milton mail inspect <file.eml> [--json]` reports the exact file's size and SHA-256, decoded headers, body types (not body text), and attachment and inline-part evidence. It does not need a workspace or access a mailbox. Try it with a generated message:
 
@@ -274,6 +274,23 @@ cargo run --quiet --locked -- mail inspect "$demo/example.eml" --json
 ```
 
 Each header is an array in occurrence order: missing is `[]`, and an empty field is `[""]`. Part positions start at `[1]` for the root and append one-based child numbers, including a forwarded message's own root. Hashes of parts cover transfer-decoded bytes, with no charset conversion. A body part of another type, such as a calendar invitation, is listed among the parts. Problems have a position too: a damaged listed part has `decoded: null`, and a damaged body may have only a problem entry. A report with problems still exits 0 and is not evidence that the mail was complete. Refusals (including non-mail input and limits) exit nonzero; with `--json` their fixed error codes are on stderr. See [mail inspection limits](docs/security.md#local-mail-inspection).
+
+To import the same sample outside the archive, create a verified synthetic workspace with the demo script. The first refresh upgrades the store for mail; refresh again after import to make the new files available for normal filing.
+
+```sh
+setup=$(scripts/demo.sh "$demo/import")
+eval "$setup"
+cargo run --quiet --locked -- index init "$workspace" --binding "$binding" --state "$state"
+cargo run --quiet --locked -- index refresh "$workspace" --binding "$binding" --state "$state"
+cargo run --quiet --locked -- mail import "$workspace" --binding "$binding" --state "$state" --file "$demo/example.eml" --json
+cargo run --quiet --locked -- mail import "$workspace" --binding "$binding" --state "$state" --file "$demo/example.eml" --json
+cargo run --quiet --locked -- mail list "$workspace" --binding "$binding" --state "$state" --json
+cargo run --quiet --locked -- index refresh "$workspace" --binding "$binding" --state "$state"
+```
+
+The first result is `imported`; the second is `already_imported` and changes nothing. Import keeps `message.eml` byte for byte and separately saves intact parts explicitly marked as attachments, including attachments inside forwarded mail. Inline images, forwarded messages themselves, unmarked parts and damaged parts stay in the EML; check `parts` and `problems` even when import succeeds. A nonempty attachment matching an existing file is marked `reused`; another message carrying it adds a source, not a copy. List reports attachment SHA-256 values with all their source message hashes. Recorded file paths are archive-relative observations at import time, not live paths after filing.
+
+Retry an interrupted import with the same EML. If a database commit was interrupted, run `milton index recover` first. Once the final folder is verified, retry can finish even if the input is gone (the CLI still takes `--file`). Before publication, `milton mail cancel <workspace> --binding <binding> --state <state>` safely discards only the expected staging files and may leave empty parent folders. If a location or entry is unexpected, preserve it and resolve the conflict before retrying or cancelling. An unfinished import blocks refresh and filing changes in that store. This is synthetic local intake only: no mailbox access, batch import, body indexing, or undo or removal of a published import. See [mail intake limits](docs/security.md#local-mail-intake).
 
 ## Development
 

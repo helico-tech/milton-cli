@@ -127,6 +127,7 @@ fn execute(
             if version < 9 {
                 return Err(IndexError::NotRefreshed);
             }
+            super::super::mail_intake::require_no_pending(db, version)?;
             if let Some((id, error)) = unfinished(db)?
                 && id != plan_id
             {
@@ -229,7 +230,7 @@ fn execute(
             if changed != 1 {
                 return Err(IndexError::Database);
             }
-            commit(tx, "filing_completion_commit")?;
+            commit_checkpoint(tx, "filing_completion_commit")?;
             #[cfg(test)]
             super::super::tests::checkpoint("filing_completed");
             Ok(FilingResult {
@@ -276,7 +277,7 @@ fn record_intent(db: &mut Connection, plan_id: &str, undo: bool, ids: &Identitie
          VALUES (?,?,?,'pending',?,?)",
         (plan_id, generation(&tx)?.0, undo, ids.original, ids.sidecar),
     )?;
-    commit(tx, "filing_intent_commit")
+    commit_checkpoint(tx, "filing_intent_commit")
 }
 
 impl FilingEvidence {

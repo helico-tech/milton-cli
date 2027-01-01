@@ -24,7 +24,7 @@ pub(super) fn plan(w: &Path, b: &Path, s: &Path) -> Result<FilingPlan> {
     .unwrap())
 }
 
-fn prepare_rule_child(f: &Fixture, category: &str) {
+pub(super) fn prepare_rule_child(f: &Fixture, category: &str) {
     let (w, b, s) = (&f.workspace, &f.binding, &f.state);
     let view = crate::inspect_index(w, b, s).unwrap();
     let exe = b.with_file_name("rule-child");
@@ -112,7 +112,7 @@ fn planned_archive() -> (Fixture, FilingPlan) {
     (f, plan)
 }
 
-fn kill_filing(f: &Fixture, plan: &FilingPlan, stage: &str, undo: bool) {
+pub(super) fn kill_filing(f: &Fixture, plan: &FilingPlan, stage: &str, undo: bool) {
     let mut cmd = initializer(f, stage);
     cmd.env("MILTON_TEST_FILING_PLAN", &plan.plan_id);
     if undo {
@@ -414,7 +414,7 @@ fn unfinished_filing_blocks_other_writers_and_can_switch_to_undo() {
         let message = error.to_string();
         assert!(message.contains("milton filing apply") && message.contains("milton filing undo"));
     }
-    assert_eq!(index_status(w, b, s).unwrap().schema_version, 9);
+    assert_eq!(index_status(w, b, s).unwrap().schema_version, 10);
     assert_eq!(
         search_index(w, b, s, "notes").unwrap()[0].path,
         "archive/nota.pdf"
@@ -471,7 +471,9 @@ fn schema_eight_refresh_keeps_exact_plans_and_approvals() {
     refresh_index(w, b, s).unwrap();
     Connection::open(s.join(STORE))
         .unwrap()
-        .execute_batch("DROP TABLE filing_operations; PRAGMA user_version=8")
+        .execute_batch(
+            "DROP TABLE mail_imports; DROP TABLE filing_operations; PRAGMA user_version=8",
+        )
         .unwrap();
     prepare_rule_child(&f, "invoice");
     let approved = propose(&f);
@@ -487,7 +489,7 @@ fn schema_eight_refresh_keeps_exact_plans_and_approvals() {
         apply_filing(w, b, s, &approved.plan_id).unwrap_err().code(),
         "index_not_refreshed"
     );
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 9);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 10);
     let listed = list_filing(w, b, s).unwrap();
     for (entry, expected) in listed.iter().zip([&approved, &proposed]) {
         assert_eq!(entry.state, FilingState::Stale);
@@ -553,7 +555,7 @@ fn schema_seven_refresh_adds_filing_without_losing_history() {
             .len(),
         1
     );
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 9);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 10);
     let after = crate::inspect_index(w, b, s).unwrap();
     assert_ne!(after.generation, view.generation);
     assert_eq!(

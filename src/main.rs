@@ -40,7 +40,7 @@ enum Command {
     /// Plan, approve, apply and undo filing in a synthetic archive.
     #[command(subcommand)]
     Filing(Filing),
-    /// Inspect local mail without writing or accessing a mailbox.
+    /// Inspect or import local synthetic mail without accessing a mailbox.
     #[command(subcommand)]
     Mail(Mail),
     /// Evaluate owner-written filing rules without changing anything.
@@ -199,6 +199,18 @@ enum Mail {
         #[arg(value_name = "FILE.EML")]
         file: PathBuf,
     },
+    /// Archive one local EML file or finish an interrupted import.
+    Import {
+        #[command(flatten)]
+        paths: IndexPaths,
+        /// Single-link EML file outside the archive.
+        #[arg(long, value_name = "FILE.EML")]
+        file: PathBuf,
+    },
+    /// List message records and the source of each attachment.
+    List(IndexPaths),
+    /// Cancel an interrupted mail import that has not been published.
+    Cancel(IndexPaths),
 }
 
 #[derive(Subcommand)]
@@ -315,6 +327,36 @@ fn print_evidence(cli: &Cli, report: impl serde::Serialize) -> Result<()> {
     let text = terminal_json(&text);
     write_report(cli, |out| writeln!(out, "{text}"));
     Ok(())
+}
+
+fn mail_evidence(
+    cli: &Cli,
+    result: Result<impl serde::Serialize, milton::IndexError>,
+) -> Result<()> {
+    use milton::{IndexError::*, MailError};
+    let error = match result {
+        Ok(report) => return print_evidence(cli, report),
+        Err(error) => error,
+    };
+    let message = match error {
+        NotRefreshed => "Run `milton index refresh` to enable mail intake in this store.".into(),
+        Empty => "Check the state directory. For a new store, run `milton index init` and `milton index refresh`.".into(),
+        Busy => "The workspace or index is busy. Wait for the other command to finish and retry.".into(),
+        Verification(_) => "Check that the verified workspace, archive and trusted binding are available, then retry.".into(),
+        State | Database => "Check the private index state and its backups. Do not initialize a replacement for an existing store.".into(),
+        Mail(MailError::InvalidFile) => "Use the physical path to a readable, single-link EML file outside the archive, with no symlink components.".into(),
+        Mail(error @ (MailError::SizeLimit | MailError::PartLimit | MailError::DepthLimit | MailError::HeaderLimit)) => {
+            format!("{error} Use a smaller synthetic EML file.")
+        }
+        _ => error.to_string(),
+    };
+    if cli.json {
+        json_error(error.code(), message, 1);
+    }
+    fail(
+        format_args!("Mail intake failed ({}): {message}", error.code()),
+        1,
+    );
 }
 
 fn print_mail(cli: &Cli, report: milton::MailInspection) -> Result<()> {
@@ -701,6 +743,21 @@ fn run(cli: &Cli) -> Result<()> {
                 Ok(())
             });
             return Ok(());
+        }
+        Command::Mail(Mail::Import { paths: p, file }) => {
+            return mail_evidence(
+                cli,
+                milton::import_mail(&p.workspace, &p.binding, &p.state, file),
+            );
+        }
+        Command::Mail(Mail::List(p)) => {
+            return mail_evidence(cli, milton::list_mail(&p.workspace, &p.binding, &p.state));
+        }
+        Command::Mail(Mail::Cancel(p)) => {
+            return mail_evidence(
+                cli,
+                milton::cancel_mail_import(&p.workspace, &p.binding, &p.state),
+            );
         }
         Command::Mail(Mail::Inspect { file }) => {
             let report = match milton::inspect_mail(file) {

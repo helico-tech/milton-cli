@@ -1,0 +1,349 @@
+#[path = "index/fixture.rs"]
+#[allow(dead_code)]
+mod fixture;
+
+use fixture::{Fixture, fixture};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{fs, path::Path, process::Command};
+
+fn command(f: &Fixture, group: &str, action: &str, args: &[&str]) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_milton"));
+    cmd.current_dir(f.binding.parent().unwrap())
+        .args([
+            group,
+            action,
+            "work",
+            "--binding",
+            "binding",
+            "--state",
+            "private",
+            "--json",
+        ])
+        .args(args);
+    cmd
+}
+
+fn run(f: &Fixture, group: &str, action: &str, args: &[&str]) -> Value {
+    let out = command(f, group, action, args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{group} {action}: {:?}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.stderr.is_empty());
+    serde_json::from_slice(&out.stdout).unwrap()
+}
+
+fn store() -> Fixture {
+    let f = fixture();
+    run(&f, "index", "init", &[]);
+    run(&f, "index", "refresh", &[]);
+    f
+}
+
+fn input(f: &Fixture, name: &str, raw: &str) {
+    fs::write(f.binding.with_file_name(name), raw).unwrap();
+}
+
+fn import(f: &Fixture, name: &str) -> Value {
+    run(f, "mail", "import", &["--file", name])
+}
+
+fn attachment(name: &str, content: &str) -> String {
+    format!(
+        "Content-Type: application/octet-stream\nContent-Disposition: attachment; filename=\"{name}\"\n\n{content}"
+    )
+}
+
+fn message(headers: &str, parts: &[&str]) -> String {
+    let mut raw = format!(
+        "From: test@example.test\n{headers}Content-Type: multipart/mixed; boundary=example\n\n"
+    );
+    for part in parts {
+        raw.push_str(&format!("--example\n{part}\n"));
+    }
+    raw.push_str("--example--\n");
+    raw
+}
+
+fn forwarded(raw: &str) -> String {
+    let nested = format!(
+        "Content-Type: message/rfc822\nContent-Disposition: attachment; filename=forward.eml\n\n{raw}"
+    );
+    format!(
+        "From: forward@example.test\nSubject: Forwarded\nContent-Type: multipart/mixed; boundary=outer\n\n--outer\n{nested}\n--outer--\n"
+    )
+}
+
+fn hash(raw: impl AsRef<[u8]>) -> String {
+    Sha256::digest(raw)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn path<'a>(value: &'a Value, key: &str) -> &'a Path {
+    Path::new(value[key].as_str().unwrap())
+}
+
+#[test]
+fn keeps_exact_mail_two_attachments_and_both_sources_after_filing_and_undo() {
+    let f = store();
+    let raw = message(
+        "Subject: Synthetic example\nDate: Fri, 1 Jan 2027 00:00:00 +0000\n",
+        &[
+            "Content-Type: text/plain\n\nNot stored in SQLite.",
+            &attachment("first.bin", "synthetic attachment"),
+            "Content-Type: application/octet-stream\nContent-Disposition: attachment; filename=second.bin\nContent-Transfer-Encoding: base64\n\nAP8K",
+            "Content-Type: image/png\nContent-Disposition: inline; filename=example.png\n\nimage data",
+        ],
+    ).replace('\n', "\r\n");
+    input(&f, "example.eml", &raw);
+    let first = import(&f, "example.eml");
+    let archive = f.workspace.join("archive");
+    let hash_of_message = hash(&raw);
+    let folder = archive.join(format!(
+        "mail/2027/2027-01-01 Synthetic example ({})",
+        &hash_of_message[..8]
+    ));
+    assert_eq!(first["status"], "imported");
+    assert_eq!(first["message"]["sha256"], hash_of_message);
+    assert_eq!(
+        fs::read(folder.join("message.eml")).unwrap(),
+        raw.as_bytes()
+    );
+    assert_eq!(
+        fs::read(folder.join("first.bin")).unwrap(),
+        b"synthetic attachment"
+    );
+    assert_eq!(fs::read(folder.join("second.bin")).unwrap(), [0, 255, 10]);
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 3);
+    assert_eq!(first["message"]["parts"][2]["action"], "inline");
+    let body = b"Not stored in SQLite.";
+    let db = fs::read(f.state.join("index/store.sqlite3")).unwrap();
+    assert!(!db.windows(body.len()).any(|window| window == body));
+    let snapshot = f.snapshot();
+    assert_eq!(import(&f, "example.eml")["status"], "already_imported");
+    assert_eq!(f.snapshot(), snapshot);
+
+    run(&f, "index", "refresh", &[]);
+    let index = run(&f, "index", "inspect", &[]);
+    let first_path = folder.join("first.bin");
+    let occurrence = index["occurrences"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| {
+            row["path"]
+                .as_str()
+                .is_some_and(|p| f.workspace.join(p) == first_path)
+        })
+        .unwrap();
+    input(&f, "rule.lua", "return 'invoice'\n");
+    let plan = run(
+        &f,
+        "filing",
+        "plan",
+        &[
+            "--generation",
+            index["generation"].as_str().unwrap(),
+            "--occurrence",
+            occurrence["occurrence_id"].as_str().unwrap(),
+            "--rule",
+            "rule.lua",
+            "--category",
+            "invoice",
+        ],
+    );
+    let args = ["--plan", plan["plan_id"].as_str().unwrap()];
+    run(&f, "filing", "approve", &args);
+    run(&f, "filing", "apply", &args);
+    assert!(!first_path.exists());
+    assert_eq!(
+        fs::read(archive.join("invoice/first.bin")).unwrap(),
+        b"synthetic attachment"
+    );
+    run(&f, "filing", "undo", &args);
+    assert_eq!(fs::read(&first_path).unwrap(), b"synthetic attachment");
+
+    let forward = forwarded(&raw);
+    input(&f, "forward.eml", &forward);
+    let second = import(&f, "forward.eml");
+    let second_folder = archive.join(path(&second["message"], "folder"));
+    assert_eq!(
+        fs::read(second_folder.join("message.eml")).unwrap(),
+        forward.as_bytes()
+    );
+    assert_eq!(fs::read_dir(&second_folder).unwrap().count(), 1);
+    let parts = second["message"]["parts"].as_array().unwrap();
+    assert_eq!(parts[0]["action"], "forwarded");
+    assert_eq!(parts[1]["action"], "reused");
+    assert_eq!(parts[2]["action"], "reused");
+    let list = run(&f, "mail", "list", &[]);
+    assert_eq!(list["messages"].as_array().unwrap().len(), 2);
+    for bytes in [b"synthetic attachment".as_slice(), &[0, 255, 10]] {
+        let digest = hash(bytes);
+        let item = list["attachments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["sha256"] == digest)
+            .unwrap();
+        assert_eq!(
+            item["messages"],
+            serde_json::json!([hash_of_message, hash(&forward)])
+        );
+    }
+    assert_eq!(
+        fs::read(f.binding.with_file_name("example.eml")).unwrap(),
+        raw.as_bytes()
+    );
+}
+
+#[test]
+fn deduplicates_archive_bytes_but_not_empty_files_or_different_messages() {
+    let f = store();
+    let archive = f.workspace.join("archive");
+    fs::create_dir(archive.join("filed")).unwrap();
+    fs::write(archive.join("filed/elsewhere.bin"), b"already filed").unwrap();
+    let headers = "Subject: Reused subject\nDate: Thu, 4 Feb 2027 00:15:00 +0300\nMessage-ID: <a@example.test>\n";
+    let raw = message(
+        headers,
+        &[
+            &attachment("same.bin", "already filed"),
+            &attachment("same.bin", "new content"),
+            &attachment("repeat.bin", "new content"),
+            &attachment("SAME.BIN", "different content"),
+            &attachment("empty.bin", ""),
+            &attachment("empty.bin", ""),
+        ],
+    );
+    input(&f, "first.eml", &raw);
+    let first = import(&f, "first.eml");
+    let one = &first["message"];
+    let parts = one["parts"].as_array().unwrap();
+    assert_eq!(parts[0]["path"], "filed/elsewhere.bin");
+    assert_eq!(parts[0]["action"], "reused");
+    assert_eq!(parts[2]["path"], parts[1]["path"]);
+    assert_eq!(parts[2]["action"], "reused");
+    assert_ne!(parts[3]["path"], parts[1]["path"]);
+    assert_ne!(parts[4]["path"], parts[5]["path"]);
+    for (part, bytes) in parts.iter().zip([
+        "already filed",
+        "new content",
+        "new content",
+        "different content",
+        "",
+        "",
+    ]) {
+        assert_eq!(
+            fs::read(archive.join(path(part, "path"))).unwrap(),
+            bytes.as_bytes()
+        );
+    }
+    let two = message(headers, &[&attachment("other.bin", "ordinary content")]);
+    input(&f, "second.eml", &two);
+    let other = &import(&f, "second.eml")["message"];
+    assert_ne!(other["folder"], one["folder"]);
+    for record in [one, other] {
+        assert!(
+            record["folder"]
+                .as_str()
+                .unwrap()
+                .starts_with("mail/2027/2027-02-04 Reused subject (")
+        );
+    }
+}
+
+#[test]
+fn sanitizes_names_and_reports_damage_without_publishing_ambiguous_parts() {
+    let f = store();
+    let long = format!("{}.bin", "界".repeat(150));
+    let encoded = |name| {
+        format!(
+            "Content-Type: application/octet-stream\nContent-Disposition: attachment; filename*=utf-8''{name}\n\nUnicode"
+        )
+    };
+    let raw = message(
+        &format!(
+            "Subject: ../../.\u{202e} Sécure\u{200b} {}\nDate: Wed, 31 Feb 2027 00:00:00 +0000\n",
+            "界".repeat(150)
+        ),
+        &[
+            &attachment("../escape", "not outside"),
+            &attachment(&long, "long name"),
+            &attachment("CON", "DOS device name"),
+            &attachment("message.EML", "not the message"),
+            &attachment("fake.PDF.MD", "not notes"),
+            &encoded("%C3%89t%C3%A9.pdf"),
+            "Content-Type: application/octet-stream\nContent-Disposition: attachment; filename*=utf-8''E%CC%81te%CC%81.PDF\n\nUnicode collision",
+            "Content-Type: application/octet-stream\nContent-Disposition: attachment; filename=damaged.bin\nContent-Transfer-Encoding: base64\n\n!!",
+            "Content-Type: application/octet-stream; name=unmarked.bin\n\nUnmarked",
+        ],
+    );
+    input(&f, "hostile.eml", &raw);
+    let report = import(&f, "hostile.eml");
+    let record = &report["message"];
+    let folder = path(record, "folder");
+    assert_eq!(folder.parent().unwrap(), Path::new("mail/undated"));
+    let subject = folder.file_name().unwrap().to_str().unwrap();
+    assert!(subject.contains("Sécure") && subject.len() <= 255);
+    assert!(!subject.starts_with('.') && !subject.contains(['\u{202e}', '\u{200b}']));
+    let parts = record["parts"].as_array().unwrap();
+    for part in &parts[..7] {
+        let file = path(part, "path");
+        assert_eq!(file.parent().unwrap(), folder);
+        let name = file.file_name().unwrap().to_str().unwrap();
+        assert!(name.len() <= 255);
+        assert!(
+            !name.starts_with(['.', ' '])
+                && !name.ends_with(['.', ' '])
+                && !name.contains(['\\', ':'])
+        );
+    }
+    assert!(parts[1]["path"].as_str().unwrap().ends_with(".bin"));
+    assert_ne!(path(&parts[2], "path").file_name().unwrap(), "CON");
+    assert_ne!(path(&parts[3], "path").file_name().unwrap(), "message.EML");
+    assert!(parts[4]["path"].as_str().unwrap().ends_with(".MD.txt"));
+    assert!(parts[5]["path"].as_str().unwrap().ends_with("Été.pdf"));
+    assert_ne!(
+        parts[5]["path"].as_str().unwrap().to_lowercase(),
+        parts[6]["path"].as_str().unwrap().to_lowercase()
+    );
+    assert_eq!(parts[7]["action"], "damaged");
+    assert_eq!(parts[8]["action"], "embedded");
+    assert_eq!(record["problems"][0]["kind"], "malformed_transfer_encoding");
+    assert_eq!(
+        fs::read_dir(f.workspace.join("archive").join(folder))
+            .unwrap()
+            .count(),
+        8
+    );
+    let source = f.workspace.join("archive/source.eml");
+    fs::write(&source, &raw).unwrap();
+    let before = f.snapshot();
+    let out = command(&f, "mail", "import", &["--file", "work/archive/source.eml"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let error: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(error["error"]["code"], "mail_invalid_file");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("source.eml"));
+    assert_eq!(f.snapshot(), before);
+}
+
+#[test]
+fn repeated_dates_and_missing_subject_use_fallbacks_and_cancel_is_a_noop() {
+    let f = store();
+    let raw = "From: test@example.test\nDate: Thu, 4 Feb 2027 00:15:00 +0300\nDate: Fri, 5 Feb 2027 00:15:00 +0300\n\nSynthetic body\n";
+    input(&f, "undated.eml", raw);
+    let imported = import(&f, "undated.eml");
+    assert_eq!(
+        imported["message"]["folder"],
+        format!("mail/undated/No subject ({})", &hash(raw)[..8])
+    );
+    let before = f.snapshot();
+    assert_eq!(run(&f, "mail", "cancel", &[])["status"], "nothing_pending");
+    assert_eq!(f.snapshot(), before);
+}

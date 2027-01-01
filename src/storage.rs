@@ -1,4 +1,4 @@
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, open, openat, statat};
+use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, open, openat, statat};
 use std::{
     fs::File,
     io::Read,
@@ -86,13 +86,20 @@ pub(crate) fn directory(path: &Path, exclude: Option<&File>) -> Option<File> {
 }
 
 pub(crate) fn regular(dir: &File, name: &Path) -> Option<File> {
+    let file = regular_entry(dir, name)?;
+    (file.metadata().ok()?.nlink() == 1).then_some(file)
+}
+
+fn regular_entry(dir: &File, name: &Path) -> Option<File> {
     let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
         return None;
     }
     let file = File::from(openat(dir, name, READ, Mode::empty()).ok()?);
-    let meta = file.metadata().ok()?;
-    (meta.is_file() && meta.nlink() == 1).then_some(file)
+    let held = fstat(&file).ok()?;
+    (FileType::from_raw_mode(held.st_mode) == FileType::RegularFile
+        && (held.st_dev, held.st_ino) == (stat.st_dev, stat.st_ino))
+        .then_some(file)
 }
 
 fn fixed<const N: usize>(mut file: File) -> Option<[u8; N]> {
@@ -162,9 +169,16 @@ pub(crate) struct Verified {
 impl Verified {
     pub fn open_file(&self, path: &str) -> Option<File> {
         let relative = path.strip_prefix(&self.root)?.strip_prefix('/')?;
+        let file = self.open_regular(relative)?;
+        (file.metadata().ok()?.nlink() == 1).then_some(file)
+    }
+
+    pub fn open_regular(&self, relative: &str) -> Option<File> {
         match relative.rsplit_once('/') {
-            Some((parent, name)) => regular(&descend(&self.archive, parent)?, Path::new(name)),
-            None => regular(&self.archive, Path::new(relative)),
+            Some((parent, name)) => {
+                regular_entry(&descend(&self.archive, parent)?, Path::new(name))
+            }
+            None => regular_entry(&self.archive, Path::new(relative)),
         }
     }
 

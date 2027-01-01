@@ -16,6 +16,7 @@ pub use index::associations::*;
 pub use index::extraction::*;
 pub use index::filing::*;
 pub use index::intent::*;
+pub use index::mail_intake::*;
 pub use index::scan::{VerifiedScan, verify_scan};
 pub use index::{
     EnrichedSearchHit, ExtractionMatch, IndexError, IndexRecovery, IndexStatus, SearchHit,
