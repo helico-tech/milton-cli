@@ -82,7 +82,7 @@ impl<'a> Locations<'a> {
         if self.stage(false)?.is_some() {
             return Err(MailConflict);
         }
-        verify_folder(&dir, expected, false)?;
+        verify_folder(&dir, expected)?;
         Ok(true)
     }
 
@@ -91,7 +91,7 @@ impl<'a> Locations<'a> {
             return Ok(MailState::Published);
         }
         if let Some(stage) = self.stage(false)? {
-            folder_entries(&stage, expected, true)?;
+            folder_entries(&stage, expected)?;
         }
         Ok(MailState::Pending)
     }
@@ -114,7 +114,7 @@ impl<'a> Locations<'a> {
         recheck()?;
         let stage = self.stage(true)?.ok_or(MailConflict)?;
         checkpoint("mail_stage_created");
-        let entries = folder_entries(&stage, expected, true)?;
+        let entries = folder_entries(&stage, expected)?;
         for (name, bytes) in files {
             let existing = entries.get(*name);
             write_file(
@@ -127,7 +127,7 @@ impl<'a> Locations<'a> {
         checkpoint("mail_files_written");
         sync(&stage)?;
         checkpoint("mail_stage_synced");
-        verify_folder(&stage, expected, true)?;
+        verify_folder(&stage, expected)?;
         checkpoint("mail_stage_verified");
 
         recheck()?;
@@ -167,11 +167,16 @@ impl<'a> Locations<'a> {
             return Err(MailPublished);
         }
         if let Some(stage) = self.stage(false)? {
-            let entries = folder_entries(&stage, expected, true)?;
+            let entries = folder_entries(&stage, expected)?;
             recheck()?;
             checkpoint("mail_cancel_verified");
-            for name in entries.into_values() {
-                match unlinkat(&stage, name, AtFlags::empty()) {
+            for (name, actual) in entries {
+                let removed = match unlinkat(&stage, actual, AtFlags::empty()) {
+                    // exFAT lists decomposed names but only removes the composed spelling.
+                    Err(Errno::NOENT) => unlinkat(&stage, name, AtFlags::empty()),
+                    removed => removed,
+                };
+                match removed {
                     // Removing a file can also remove its `._` companion.
                     Ok(()) | Err(Errno::NOENT) => (),
                     Err(_) => return Err(MailIo),
@@ -249,11 +254,8 @@ fn rename_error(error: Errno) -> IndexError {
     }
 }
 
-fn folder_entries(
-    dir: &File,
-    expected: &Evidence<'_>,
-    staging: bool,
-) -> Result<BTreeMap<String, String>> {
+/// Map recorded names to the names on disk, allowing `._` companions of expected files.
+fn folder_entries(dir: &File, expected: &Evidence<'_>) -> Result<BTreeMap<String, String>> {
     let mut names = BTreeMap::new();
     for entry in Dir::read_from(dir).map_err(|_| MailIo)? {
         let entry = entry.map_err(|_| MailIo)?;
@@ -263,10 +265,9 @@ fn folder_entries(
         }
         let name: String = actual.nfc().collect();
         if !(expected.contains_key(name.as_str())
-            || staging
-                && name
-                    .strip_prefix("._")
-                    .is_some_and(|base| expected.contains_key(base)))
+            || name
+                .strip_prefix("._")
+                .is_some_and(|base| expected.contains_key(base)))
         {
             return Err(MailConflict);
         }
@@ -281,8 +282,8 @@ fn folder_entries(
     Ok(names)
 }
 
-fn verify_folder(dir: &File, expected: &Evidence<'_>, staging: bool) -> Result<()> {
-    let entries = folder_entries(dir, expected, staging)?;
+fn verify_folder(dir: &File, expected: &Evidence<'_>) -> Result<()> {
+    let entries = folder_entries(dir, expected)?;
     for (name, evidence) in expected {
         let actual = entries.get(*name).ok_or(MailConflict)?;
         let file = storage::regular(dir, Path::new(actual)).ok_or(MailConflict)?;

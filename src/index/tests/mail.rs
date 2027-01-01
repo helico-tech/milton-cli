@@ -421,6 +421,26 @@ fn mail_stage_accepts_and_cancels_only_safe_appledouble_companions() {
     assert!(!staging.exists());
 }
 
+#[test]
+fn appledouble_companions_do_not_block_a_published_import() {
+    let f = store();
+    let (w, b, s) = paths(&f);
+    kill(&f, "mail_files_written");
+    fs::write(stage(&f).join("._message.eml"), b"synthetic metadata").unwrap();
+    kill(&f, "mail_renamed");
+    assert_eq!(
+        list_mail(w, b, s).unwrap().messages[0].state,
+        MailState::Published
+    );
+    let imported = import(&f).unwrap();
+    let folder = archive(&f).join(imported.message.folder);
+    assert_eq!(
+        fs::read(folder.join("._message.eml")).unwrap(),
+        b"synthetic metadata"
+    );
+    refresh_index(w, b, s).unwrap();
+}
+
 fn reused_file(f: &Fixture) -> std::path::PathBuf {
     let path = archive(f).join("already-filed.bin");
     fs::write(&path, b"synthetic attachment bytes").unwrap();
