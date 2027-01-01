@@ -16,8 +16,10 @@ use std::{
 };
 
 mod archive;
+mod fetch;
 mod names;
 use archive::{Locations, checkpoint};
+pub use fetch::*;
 
 pub(super) const MIGRATION: &str = "
     CREATE TABLE mail_imports (
@@ -204,102 +206,116 @@ pub fn import_mail(
     state: &Path,
     file: &Path,
 ) -> Result<MailImport> {
-    use MailImportStatus::*;
     writer(workspace, binding, state, |db, v, recheck| {
-        let pending = pending(db)?;
         let raw = mail::read_mail(file, Some(&v.archive))?;
-        let digest = raw.as_deref().map(MailBytes::of);
-        if let Some(record) = &pending {
-            if digest
-                .as_ref()
-                .is_some_and(|digest| digest.sha256 != record.message.sha256)
-            {
-                return Err(MailInProgress);
-            }
-            let locations = Locations::new(v, record)?;
-            let expected = record.message.expected()?;
-            if locations.published(&expected)? {
-                locations.sync_publication()?;
-                recheck()?;
-                if !locations.published(&expected)? {
-                    return Err(MailConflict);
-                }
-                return complete(db, pending.unwrap());
-            }
-        } else {
-            let digest = digest.ok_or(mail::MailError::InvalidFile)?;
-            if let Some(record) = db
-                .query_one(
-                    &format!(
-                        "SELECT {ROW} FROM mail_imports WHERE sha256=? AND outcome='completed'"
-                    ),
-                    [&digest.sha256],
-                    row,
-                )
-                .optional()?
-            {
-                return Ok(MailImport {
-                    status: AlreadyImported,
-                    message: record.message,
-                });
-            }
-        }
-        let raw = raw.ok_or(MailInProgress)?;
-
-        // A retry uses the recorded decision, even if the selection policy has changed.
-        let prior_files = pending.as_ref().map(|record| {
-            record
-                .message
-                .parts
-                .iter()
-                .filter(|part| part.action == MailPartAction::Saved)
-                .map(|part| part.position.as_slice())
-                .collect::<BTreeSet<_>>()
-        });
-        let mut payloads = Payloads::new();
-        let mut inline_images = BTreeSet::new();
-        let inspection = mail::inspect_bytes(&raw, &mut |position, bytes, selection| {
-            if prior_files
-                .as_ref()
-                .map_or(matches!(selection, mail::Separation::File), |files| {
-                    files.contains(position)
-                })
-            {
-                payloads.insert(position.to_vec(), bytes.to_vec());
-            } else if matches!(selection, mail::Separation::InlineImage) {
-                inline_images.insert(position.to_vec());
-            }
-        })?;
-        let record = match pending {
-            Some(record) => record,
-            None => {
-                let message = plan(v, inspection, &payloads, &inline_images)?;
-                if db
-                    .prepare("SELECT 1 FROM mail_imports WHERE folder=? AND outcome<>'cancelled'")?
-                    .exists([&message.folder])?
-                {
-                    return Err(MailConflict);
-                }
-                start(db, v, message, recheck)?
-            }
-        };
-        let locations = Locations::new(v, &record)?;
-        record.message.verify_reused(v)?;
-        let expected = record.message.expected()?;
-        let mut files = BTreeMap::from([("message.eml", raw.as_slice())]);
-        for part in &record.message.parts {
-            if part.action == MailPartAction::Saved {
-                files.insert(
-                    record.message.filename(part)?,
-                    payloads.get(&part.position).ok_or(Database)?.as_slice(),
-                );
-            }
-        }
-        locations.stage_and_publish(&files, &expected, recheck, &|| {
-            record.message.verify_reused(v)
-        })?;
-        complete(db, record)
+        import_bytes(db, v, recheck, raw.as_deref())
     })
+}
+
+fn import_bytes(
+    db: &mut Connection,
+    v: &storage::Verified,
+    recheck: &dyn Fn() -> Result<()>,
+    raw: Option<&[u8]>,
+) -> Result<MailImport> {
+    use MailImportStatus::*;
+    let pending = pending(db)?;
+    let digest = raw.map(MailBytes::of);
+    if let Some(record) = &pending {
+        if digest
+            .as_ref()
+            .is_some_and(|digest| digest.sha256 != record.message.sha256)
+        {
+            return Err(MailInProgress);
+        }
+        let locations = Locations::new(v, record)?;
+        let expected = record.message.expected()?;
+        if locations.published(&expected)? {
+            locations.sync_publication()?;
+            recheck()?;
+            if !locations.published(&expected)? {
+                return Err(MailConflict);
+            }
+            return complete(db, pending.unwrap());
+        }
+    } else {
+        let digest = digest.ok_or(mail::MailError::InvalidFile)?;
+        if let Some(record) = db
+            .query_one(
+                &format!("SELECT {ROW} FROM mail_imports WHERE sha256=? AND outcome='completed'"),
+                [&digest.sha256],
+                row,
+            )
+            .optional()?
+        {
+            return Ok(MailImport {
+                status: AlreadyImported,
+                message: record.message,
+            });
+        }
+    }
+    let raw = raw.ok_or(MailInProgress)?;
+
+    // A retry uses the recorded decision, even if the selection policy has changed.
+    let prior_files = pending.as_ref().map(|record| {
+        record
+            .message
+            .parts
+            .iter()
+            .filter(|part| part.action == MailPartAction::Saved)
+            .map(|part| part.position.as_slice())
+            .collect::<BTreeSet<_>>()
+    });
+    let mut payloads = Payloads::new();
+    let mut inline_images = BTreeSet::new();
+    let inspection = mail::inspect_bytes(raw, &mut |position, bytes, selection| {
+        if prior_files
+            .as_ref()
+            .map_or(matches!(selection, mail::Separation::File), |files| {
+                files.contains(position)
+            })
+        {
+            payloads.insert(position.to_vec(), bytes.to_vec());
+        } else if matches!(selection, mail::Separation::InlineImage) {
+            inline_images.insert(position.to_vec());
+        }
+    })?;
+    let record = match pending {
+        Some(record) => record,
+        None => {
+            let message = plan(v, inspection, &payloads, &inline_images)?;
+            // Folder names end in these eight digits, so only equal ones can clash.
+            let mut folders = db.prepare(
+                "SELECT folder FROM mail_imports \
+                 WHERE substr(sha256,1,8)=? AND outcome<>'cancelled'",
+            )?;
+            for folder in
+                folders.query_map([&message.sha256[..8]], |row| row.get::<_, String>(0))?
+            {
+                if names::key(&folder?) == names::key(&message.folder) {
+                    return Err(MailNameCollision);
+                }
+            }
+            drop(folders);
+            start(db, v, message, recheck)?
+        }
+    };
+    let locations = Locations::new(v, &record)?;
+    record.message.verify_reused(v)?;
+    let expected = record.message.expected()?;
+    let mut files = BTreeMap::from([("message.eml", raw)]);
+    for part in &record.message.parts {
+        if part.action == MailPartAction::Saved {
+            files.insert(
+                record.message.filename(part)?,
+                payloads.get(&part.position).ok_or(Database)?.as_slice(),
+            );
+        }
+    }
+    locations.stage_and_publish(&files, &expected, recheck, &|| {
+        record.message.verify_reused(v)
+    })?;
+    complete(db, record)
 }
 
 /// Cancel unpublished mail intake without changing the source or any published file.
@@ -308,16 +324,22 @@ pub fn cancel_mail_import(
     binding: &Path,
     state: &Path,
 ) -> Result<MailCancellation> {
-    writer(workspace, binding, state, |db, v, recheck| {
-        let Some(record) = pending(db)? else {
-            return Ok(MailCancellation::NothingPending);
-        };
-        Locations::new(v, &record)?.cancel(&record.message.expected()?, recheck)?;
-        finish(db, record.sequence, "cancelled", "mail_cancel_commit")?;
-        checkpoint("mail_cancelled");
-        Ok(MailCancellation::Cancelled {
-            sha256: record.message.sha256,
-        })
+    writer(workspace, binding, state, cancel_pending)
+}
+
+fn cancel_pending(
+    db: &mut Connection,
+    v: &storage::Verified,
+    recheck: &dyn Fn() -> Result<()>,
+) -> Result<MailCancellation> {
+    let Some(record) = pending(db)? else {
+        return Ok(MailCancellation::NothingPending);
+    };
+    Locations::new(v, &record)?.cancel(&record.message.expected()?, recheck)?;
+    finish(db, record.sequence, "cancelled", "mail_cancel_commit")?;
+    checkpoint("mail_cancelled");
+    Ok(MailCancellation::Cancelled {
+        sha256: record.message.sha256,
     })
 }
 

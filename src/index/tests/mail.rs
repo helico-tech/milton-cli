@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
-    MailCancellation, MailImport, MailImportStatus, MailState, cancel_mail_import, import_mail,
-    list_mail,
+    MailCancellation, MailFetch, MailFetchOutcome, MailFetchRequest, MailImport, MailImportStatus,
+    MailState, cancel_mail_import, fetch_mail, import_mail, list_mail,
 };
 use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -37,6 +37,18 @@ pub(super) fn child_operation(stage: &str) {
     );
     if stage.starts_with("mail_cancel") {
         cancel_mail_import(w, b, s).unwrap();
+    } else if stage == "mail_fetch_refused_name" {
+        let report = fetch(
+            &std::env::current_dir().unwrap(),
+            r#"{"id":"1","subject":null,"size":null}"#,
+        );
+        assert!(matches!(
+            report.messages[0].outcome,
+            MailFetchOutcome::Failed {
+                code: "mail_name_collision",
+                ..
+            }
+        ));
     } else {
         let result = import_mail(w, b, s, Path::new("sample.eml"));
         match stage {
@@ -438,6 +450,74 @@ fn appledouble_companions_do_not_block_a_published_import() {
         fs::read(folder.join("._message.eml")).unwrap(),
         b"synthetic metadata"
     );
+    refresh_index(w, b, s).unwrap();
+}
+
+/// Fetch through a tool that lists `envelopes` and returns the sample message for any ID.
+fn fetch(root: &Path, envelopes: &str) -> MailFetch {
+    let program = root.join("mailbox");
+    fs::write(
+        &program,
+        format!(
+            "#!/bin/sh\ncase \"$3\" in\n\
+             envelope) echo '{{\"envelopes\":[{envelopes}],\"nextPage\":null,\"total\":null,\"errors\":[]}}' ;;\n\
+             message) cat '{}' ;;\nesac\n",
+            root.join("sample.eml").display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let request = MailFetchRequest {
+        program: &program,
+        config: &program,
+        account: "synthetic",
+        mailbox: None,
+        limit: 25,
+        timeout: std::time::Duration::from_secs(30),
+    };
+    fetch_mail(
+        &root.join("work"),
+        &root.join("binding"),
+        &root.join("private"),
+        &request,
+    )
+    .unwrap()
+}
+
+#[test]
+fn fetch_finishes_a_published_import_that_the_mailbox_no_longer_lists() {
+    let f = store();
+    let (w, b, s) = paths(&f);
+    kill(&f, "mail_renamed");
+    assert!(fetch(f.binding.parent().unwrap(), "").messages.is_empty());
+    assert_eq!(
+        list_mail(w, b, s).unwrap().messages[0].state,
+        MailState::Imported
+    );
+}
+
+#[test]
+fn fetch_clears_a_message_whose_name_the_filesystem_refuses() {
+    let f = store();
+    let (w, b, s) = paths(&f);
+    let output = watched(
+        initializer(&f, "mail_fetch_refused_name").env("MILTON_TEST_MAIL_WRITE_FAIL", "name"),
+        |_| {},
+    );
+    assert!(
+        output.status.success()
+            && String::from_utf8_lossy(&output.stdout)
+                .contains("MAIL CHECKED mail_fetch_refused_name"),
+        "{output:?}"
+    );
+    assert_eq!(
+        list_mail(w, b, s).unwrap().messages[0].state,
+        MailState::Cancelled
+    );
+    assert!(fs::read_dir(archive(&f)).unwrap().all(|entry| {
+        let name = entry.unwrap().file_name();
+        name != "mail" && !name.to_string_lossy().starts_with(".milton-mail-")
+    }));
     refresh_index(w, b, s).unwrap();
 }
 

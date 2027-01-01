@@ -1,13 +1,14 @@
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use AdapterError::*;
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+use rustix::process::{Pid, Signal, kill_process_group};
 
 /// Failure categories never carry paths, input, partial text or diagnostics.
 #[derive(Debug, PartialEq, Eq)]
@@ -134,15 +135,32 @@ impl Profile<'_> {
 }
 
 pub(crate) fn run_bounded(
-    mut command: Command,
+    command: Command,
     input: &[u8],
     limits: &Limits,
     delivered: &mut bool,
 ) -> Result<String, AdapterError> {
+    let (output, status) = run_bounded_bytes(command, input, limits, delivered, false)?;
+    if !status.success() {
+        return Err(UnsuccessfulExit);
+    }
+    String::from_utf8(output).map_err(|_| InvalidUtf8)
+}
+
+pub(crate) fn run_bounded_bytes(
+    mut command: Command,
+    input: &[u8],
+    limits: &Limits,
+    delivered: &mut bool,
+    process_group: bool,
+) -> Result<(Vec<u8>, ExitStatus), AdapterError> {
     if input.len() > limits.input {
         return Err(InputLimit);
     }
     let deadline = Instant::now() + limits.time;
+    if process_group {
+        command.process_group(0);
+    }
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -151,6 +169,10 @@ pub(crate) fn run_bounded(
         .map_err(|_| Invocation)?;
     let result = exchange(&mut child, input, deadline, limits, delivered);
     if result.is_err() {
+        if process_group {
+            let pid = Pid::from_child(&child);
+            let _ = kill_process_group(pid, Signal::KILL);
+        }
         let _ = child.kill();
         child.wait().map_err(|_| Invocation)?;
     }
@@ -184,14 +206,15 @@ fn exchange(
     deadline: Instant,
     limits: &Limits,
     delivered: &mut bool,
-) -> Result<String, AdapterError> {
+) -> Result<(Vec<u8>, ExitStatus), AdapterError> {
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     nonblocking(stdin.as_ref().unwrap())?;
     nonblocking(&stdout)?;
     nonblocking(&stderr)?;
-    let mut output = Vec::new();
+    // Growing step by step leaves large freed blocks behind when called repeatedly on macOS.
+    let mut output = Vec::with_capacity(limits.stdout);
     let mut buffer = [0; 16384];
     let mut stderr_bytes = 0;
     // Give each pipe one turn per deadline check, including while stdin stalls.
@@ -232,10 +255,7 @@ fn exchange(
             && err == Some(0)
             && let Some(status) = child.try_wait().map_err(|_| Invocation)?
         {
-            if !status.success() {
-                return Err(UnsuccessfulExit);
-            }
-            return String::from_utf8(output).map_err(|_| InvalidUtf8);
+            return Ok((output, status));
         }
         if !progress {
             std::thread::sleep(Duration::from_millis(1));
