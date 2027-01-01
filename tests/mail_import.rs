@@ -270,9 +270,9 @@ fn saves_files_by_mime_shape_not_just_by_disposition() {
         (
             "Content-Type: image/png\nContent-Disposition: attachment; filename=attachment.png\nContent-ID: <marked@example.test>\n\nExplicit attachment with a CID",
             &[1, 8],
-            "inline",
-            None,
-            "",
+            "saved",
+            Some("attachment.png"),
+            "Explicit attachment with a CID",
         ),
         (
             "Content-Type: application/pdf; name=damaged.pdf\nContent-Transfer-Encoding: base64\n\n!!",
@@ -331,7 +331,7 @@ fn saves_files_by_mime_shape_not_just_by_disposition() {
         fs::read(folder.join("message.eml")).unwrap(),
         raw.as_bytes()
     );
-    assert_eq!(fs::read_dir(&folder).unwrap().count(), 7);
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 8);
 }
 
 #[test]

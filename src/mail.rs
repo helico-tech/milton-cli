@@ -190,16 +190,19 @@ fn separation(part: &MessagePart<'_>, container: bool) -> Separation {
         return Separation::Embedded;
     }
     let disposition = part.content_disposition();
+    // Some mail programs give ordinary attachments a Content-ID too.
+    if disposition.as_ref().is_some_and(|d| d.is_attachment()) {
+        return Separation::File;
+    }
     if part
         .content_type()
         .is_some_and(|ty| ty.ctype().eq_ignore_ascii_case("image"))
         && (disposition.as_ref().is_some_and(|d| d.is_inline()) || part.content_id().is_some())
     {
         Separation::InlineImage
-    } else if disposition.is_some_and(|d| d.is_attachment())
-        || part
-            .attachment_name()
-            .is_some_and(|name| !name.trim().is_empty())
+    } else if part
+        .attachment_name()
+        .is_some_and(|name| !name.trim().is_empty())
     {
         Separation::File
     } else {
