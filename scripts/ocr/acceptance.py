@@ -22,6 +22,7 @@ MODEL = Path('model/eng.traineddata')
 ADAPTER = 'edebcd091c3ace3a402eea5aa6a6c80cc6b6dd80bc3d3f9ea4785346f343b7c5'
 PROFILE = 'p5-stdin-utf8-v1'
 SCAN = 'archive/scan.pgm'
+OTHER = 'archive/other.bin'
 CLI_LIMIT = 64 * 1024
 
 
@@ -110,7 +111,7 @@ def setup(work, binding, image):
     (work / 'milton.toml').write_bytes(b"format_version = 1\n[archive]\nroot = 'archive'\n")
     (work / SCAN).write_bytes(image)
     (work / (SCAN + '.md')).write_bytes(b'witness')
-    (archive / 'other.bin').write_bytes(b'unrelated')
+    (work / OTHER).write_bytes(b'unrelated')
     evidence = b'MILTON\0\1'
     for directory, token in [(work, b'W' * 16), (archive, b'A' * 16)]:
         (directory / '.milton-id').write_bytes(token)
@@ -194,44 +195,50 @@ def exercise(invocation, root, pins, base, word, image, phase):
     def index(action, *args, **kwargs):
         return cli('index', action, work, '--state', state, *args, **kwargs)
 
-    baseline = cli('baseline', work)
-    saved = base / 'baseline.json'
-    saved.write_text(json.dumps(baseline))
-    index('init')
-    witness = (state / 'witness').read_bytes()
-    index('refresh')
-    view = index('inspect')
-    generation = view['generation']
-    occurrence, = [item['occurrence_id'] for item in view['occurrences'] if item['path'] == SCAN]
-    sha = IMAGES[word]
-    selection = ('--generation', generation, '--occurrence', occurrence, '--input-sha256', sha)
-    common = dict(generation=generation, occurrence_id=occurrence, input_sha256=sha, profile=PROFILE,
-                  expected_adapter=ADAPTER, observed_adapter=ADAPTER, expected_engine=pins[ENGINE],
-                  observed_engine=pins[ENGINE], expected_model=pins[MODEL])
-    hit = dict(path=SCAN, sidecar=SCAN + '.md', occurrence_id=occurrence, path_match=False)
-    history = []
-    second = None
-
-    def checkpoint(active=False):
-        if history:
-            retained(state, first, second, word)
-        require((state / 'witness').read_bytes() == witness, 'store witness changed')
-        require(index('attempts') == history, 'history changed')
-        require(index('search', 'witness') == {'hits': [dict(hit, sidecar_match=True)]}, 'witness')
-        for query in IMAGES:
-            hits = []
-            if active and query == word:
-                source = dict(attempt_id=second, generation=generation, profile=PROFILE,
-                              adapter_sha256=ADAPTER, engine_sha256=pins[ENGINE], model_sha256=pins[MODEL])
-                hits.append(dict(hit, sidecar_match=False, extraction_match=source))
-            require(index('search', query) == {'hits': hits}, 'search mismatch')
-        require(cli('baseline', work) == baseline and cli('doctor', work, '--baseline', saved)
-                == {'findings': []}, 'baseline drift')
-        require(snapshot(work) == before and os.path.samestat(os.fstat(held.fileno()), original.stat()),
-                'original replaced or workspace changed')
-
     original = work / SCAN
     with original.open('rb') as held:
+        baseline = cli('baseline', work)
+        saved = base / 'baseline.json'
+        saved.write_text(json.dumps(baseline))
+        index('init')
+        witness = (state / 'witness').read_bytes()
+        index('refresh')
+        view = index('inspect')
+        generation = view['generation']
+        occurrence, = [item['occurrence_id'] for item in view['occurrences'] if item['path'] == SCAN]
+        sha = IMAGES[word]
+        selection = ('--generation', generation, '--occurrence', occurrence, '--input-sha256', sha)
+        common = dict(generation=generation, occurrence_id=occurrence, input_sha256=sha, profile=PROFILE,
+                      expected_adapter=ADAPTER, observed_adapter=ADAPTER, expected_engine=pins[ENGINE],
+                      observed_engine=pins[ENGINE], expected_model=pins[MODEL])
+        hit = dict(path=SCAN, sidecar=SCAN + '.md', occurrence_id=occurrence, path_match=False)
+        history = []
+        second = None
+
+        def checkpoint(active=False, refreshed=False):
+            if history:
+                retained(state, first, second, word)
+            view = index('inspect')
+            require([(item['path'], item['sidecar']) for item in view['occurrences']]
+                    == [(OTHER, None), (SCAN, SCAN + '.md')], 'index locations changed')
+            if refreshed:
+                require(view['generation'] != generation, 'refresh failed')
+            require((state / 'witness').read_bytes() == witness, 'store witness changed')
+            require(index('attempts') == history, 'history changed')
+            require(index('search', 'witness') == {'hits': [dict(hit, sidecar_match=True)]}, 'witness')
+            for query in IMAGES:
+                hits = []
+                if active and query == word:
+                    source = dict(attempt_id=second, generation=generation, profile=PROFILE,
+                                  adapter_sha256=ADAPTER, engine_sha256=pins[ENGINE], model_sha256=pins[MODEL])
+                    hits.append(dict(hit, sidecar_match=False, extraction_match=source))
+                require(index('search', query) == {'hits': hits},
+                        'extraction hit after refresh' if refreshed else 'search mismatch')
+            require(cli('baseline', work) == baseline and cli('doctor', work, '--baseline', saved)
+                    == {'findings': []}, 'baseline drift')
+            require(snapshot(work) == before and os.path.samestat(os.fstat(held.fileno()), original.stat()),
+                    'original replaced or workspace changed')
+
         phase('initial-observation')
         checkpoint()
         phase('missing-model')
@@ -272,8 +279,7 @@ def exercise(invocation, root, pins, base, word, image, phase):
             checkpoint(active=True)
             phase('refresh')
             index('refresh')
-            require(index('inspect')['generation'] != generation, 'refresh failed')
-            checkpoint()
+            checkpoint(refreshed=True)
         phase('restore-engine')
         descriptor(root, pins)
     return sha
@@ -330,7 +336,11 @@ def check(base):
 fn main() {
     let mut image = Vec::new();
     std::io::stdin().read_to_end(&mut image).unwrap();
-    if image == include_bytes!("0") { print!("PAPER\\r\\n\\x0c"); }
+    if image == include_bytes!("0") {
+        let model_dir = std::path::PathBuf::from(std::env::args_os().nth(4).unwrap());
+        if model_dir.join("wrong-text").exists() { println!("PAPER!"); }
+        else { print!("PAPER\\r\\n\\x0c"); }
+    }
     else if image == include_bytes!("1") { println!("WATER"); }
     else { std::process::exit(1); }
     eprintln!("generated engine diagnostic");
@@ -375,14 +385,72 @@ os.execve(sys.argv[1], sys.argv[1:], {})
                         'unsafe rejection')
             else:
                 raise ValueError('final admission failure accepted')
-    # Status returns the same schema report without rebuilding any terms.
-    noop = [sys.executable, '-IBc', '''import os, sys
-args = sys.argv[1:]
-if args[1:3] == ['index', 'rebuild']:
-    args[2] = 'status'
-os.execv(args[0], args)
-''', binary]
-    rejects(lambda: cases((noop, {}), root, pins), 'search mismatch')
+    real_capture = capture
+
+    def bad_case(fault):
+        stage = 'case-setup'
+        bad_store = False
+        prior_hit = None
+
+        def phase(name):
+            nonlocal stage
+            stage = name
+
+        def run(command, cwd, env):
+            nonlocal bad_store, prior_hit
+            # The next CLI would reject the invalid store for a different reason.
+            if bad_store:
+                raise RuntimeError('negative control accepted: failed attempt retained text')
+            action = command[2] if command[1] == 'index' else None
+            event = (fault, stage, action)
+            if event == ('implicit-retry', 'implicit-retry', 'extract'):
+                return subprocess.CompletedProcess(command, 0, b'{}\n', b'')
+            if event == ('wrong-text', 'explicit-retry', 'extract'):
+                marker = (root / MODEL).with_name('wrong-text')
+                marker.touch()
+                try:
+                    return real_capture(command, cwd, env)
+                finally:
+                    marker.unlink()
+            if event == ('noop-rebuild', 'rebuild', 'rebuild'):
+                command = [*command[:2], 'status', *command[3:]]
+            result = real_capture(command, cwd, env)
+            if event == ('replace-original', 'case-setup', 'refresh'):
+                original = cwd / 'work' / SCAN
+                copy = cwd / 'replacement'
+                copy.write_bytes(original.read_bytes())
+                copy.replace(original)
+            if event == ('failed-text', 'missing-model', 'extract'):
+                uri = (cwd / 'state/index/store.sqlite3').as_uri() + '?mode=rw'
+                with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as db:
+                    db.execute('PRAGMA ignore_check_constraints=ON')
+                    db.execute("UPDATE extraction_attempts SET retained_text='leaked' WHERE status='failed'")
+                bad_store = True
+            if event == ('missing-location', 'explicit-retry', 'inspect'):
+                view = json.loads(result.stdout)
+                view['occurrences'] = [item for item in view['occurrences'] if item['path'] != OTHER]
+                result.stdout = json.dumps(view).encode()
+            if fault == 'stale-hit' and action == 'search' and 'PAPER' in command:
+                if stage == 'rebuild':
+                    prior_hit = result
+                elif stage == 'refresh':
+                    return prior_hit
+            return result
+
+        with (tempfile.TemporaryDirectory(dir=root.parent) as directory,
+              patch(__name__ + '.capture', run)):
+            exercise(([binary], {}), root, pins, Path(directory), *next(fixtures()), phase)
+
+    for fault, reason in (
+        ('wrong-text', 'retained text mismatch'),
+        ('failed-text', 'failed attempt retained text'),
+        ('replace-original', 'original replaced or workspace changed'),
+        ('missing-location', 'index locations changed'),
+        ('implicit-retry', 'unexpected CLI result: extract'),
+        ('stale-hit', 'extraction hit after refresh'),
+        ('noop-rebuild', 'search mismatch'),
+    ):
+        rejects(lambda: bad_case(fault), reason)
     # Reject duplicate or partial cases, and run the actual workflow comparison.
     rejects(lambda: receipt('intel', [IMAGES['PAPER']]))
     rejects(lambda: receipt('intel', [IMAGES['PAPER']] * 2))

@@ -12,7 +12,7 @@ For the standalone probe, require the same reviewed SHA in all three hosted job 
 
 After `recognize` on each runner, the workflow prepares locked Rust dependencies online, then builds a fresh debug `milton` offline using independently verified engine-member and model digests. It readmits the pinned runtime before and after the cases. A separate launcher applies the same inherited network denial and 1 MiB per-file limit to every CLI command, with no inherited environment or loader traces. The CLI step reports failures by stage only.
 
-Each generated scan gets a separate private workspace with neutral metadata. The rehearsal checks initial search misses, a missing-model failure with NULL text, refusal of implicit retry, explicit same-pin retry, exact retained text (using the probe's normalization) and public match provenance. With the engine absent it deletes only derived extraction terms, checks that the hit vanishes and rebuild restores it, then refreshes and verifies retirement with history intact. Baseline, doctor, workspace bytes, the original's held-open identity and store witness must remain unchanged across the checks.
+Each generated scan gets a separate private workspace with neutral metadata. The rehearsal checks initial search misses, a missing-model failure with NULL text, refusal of implicit retry, explicit same-pin retry, exact retained text (using the probe's normalization) and public match provenance. With the engine absent it deletes only derived extraction terms, checks that the hit vanishes and rebuild restores it, then refreshes and verifies retirement with history intact. Baseline, doctor, workspace bytes, both indexed locations, the original's held-open identity and store witness must remain unchanged across the checks.
 
 Require `cli_intel=2`, `cli_arm=2` and `cli_apple=2` in the same successful run as the three direct receipts; no skipped or partial result qualifies. Record the reviewed SHA and run URL, never stores or process streams. No hosted CLI result has been recorded yet.
 
@@ -31,6 +31,8 @@ For an update review the upstream build recipes ([Tesseract](https://github.com/
 3. Run synthetic checks and review before merge. Only the subsequent hosted run can establish artifact availability, ABI compatibility, network enforcement and legibility. No platform substitution.
 
 ## Trust boundary
+
+The CLI step trusts the current stable Rust toolchain from rustup and the crates pinned by `Cargo.lock`. Build scripts run with normal network access; only the `milton` and engine runs are denied network.
 
 Trust the reviewed checkout, publishers, disposable GitHub runner image, compiler, Python, kernel, loader and base OS runtimes (Apple system libraries; Ubuntu glibc and compiler runtimes). These are not reproducible OS images. The probe checks native binary headers, then checks actual dyld or glibc initialization traces for both OCR libraries and rejects unexpected non-system paths on version and every recognition. It compares the exact resolved package paths with the version run and reports them alongside their independently derived member hashes. This is a provenance check for trusted packages, not pre-execution malware detection. There must be no concurrent writers or sensitive files on the runner.
 
