@@ -172,13 +172,17 @@ impl Verified {
 }
 
 pub(crate) fn external(workspace: &File, path: &Path) -> Option<File> {
+    explicit_file(path, Some(workspace))
+}
+
+pub(crate) fn explicit_file(path: &Path, exclude: Option<&File>) -> Option<File> {
     // Path::file_name strips trailing slashes and `/.`, which require a directory.
     let name = path.file_name()?;
     if !path.as_os_str().as_bytes().ends_with(name.as_bytes()) {
         return None;
     }
     let absolute = std::path::absolute(path).ok()?;
-    let parent = directory(absolute.parent()?, Some(workspace))?;
+    let parent = directory(absolute.parent()?, exclude)?;
     regular(&parent, Path::new(name))
 }
 

@@ -157,6 +157,33 @@ The report distinguishes unfinished starts, sanitized failures and successes. It
 
 `extract_scan(workspace, binding, state, &request)` runs one [trusted synthetic fixture](docs/architecture.md#extraction-history) under exclusive guards. Supply a current generation and occurrence, trusted input SHA-256 and independently approved adapter, embedded engine and model SHA-256 pins. Start with `prior_id: None`. Only an explicit retry naming the latest failed or interrupted attempt with the same evidence is allowed. Check the returned status: a recorded failure also returns an attempt. After an error inspect history before taking any action. `cargo test --locked --test index scan::extraction` exercises this path, including process death. This is not an OCR qualification.
 
+## Preview a filing rule
+
+Preview a rule you wrote yourself against two explicit synthetic files. Milton reads only the observation JSON and Lua source; it needs no workspace or index and writes nothing. From the repository root:
+
+```sh
+(
+  set -eu
+  demo=$(mktemp -d)
+  trap 'rm -rf "$demo"' EXIT
+  demo=$(cd "$demo" && pwd -P)
+  printf '%s\n' '{"version":2,"name":"sample.txt","text":"synthetic invoice","generation":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","occurrence_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sha256":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc","categories":["invoice","statement"]}' > "$demo/input.json"
+  printf '%s\n' 'if input.text:find("invoice", 1, true) then
+    return {version = input.version, category = "invoice",
+            generation = input.generation, occurrence_id = input.occurrence_id,
+            sha256 = input.sha256}
+  end' > "$demo/rule.lua"
+  cargo run --quiet --locked -- rule preview --input "$demo/input.json" --rule "$demo/rule.lua"
+)
+```
+
+```text
+Suggested category: invoice
+Evidence: generation aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, occurrence bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, SHA-256 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc
+```
+
+Without a match the rule returns nothing. Add `--json` for `proposal` (or `null`), input, rule and runtime revisions, and the proposal's own revision when present. The evidence is caller-supplied, not independently verified. Suggestions do not confer approval. See [rule limits and trust assumptions](docs/security.md#pure-filing-rules) before running a rule.
+
 ## Development
 
 ```sh

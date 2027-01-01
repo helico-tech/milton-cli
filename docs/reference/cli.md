@@ -14,6 +14,7 @@ Commands:
   doctor    Compare a protected baseline with a verified synthetic archive without writing
   docs      Inspect documents without changing them
   index     Manage a local index for verified synthetic storage
+  rule      Preview owner-written filing rules without changing anything
   storage   Check existing storage without changing it
   init      Create milton.toml in an existing directory without overwriting it
   status    Read and validate a workspace without changing it
@@ -285,6 +286,36 @@ Options:
       --state <PRIVATE_EXTERNAL_DIRECTORY>
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
+```
+
+## `milton rule --help`
+
+```text
+Preview owner-written filing rules without changing anything
+
+Usage: milton rule [OPTIONS] <COMMAND>
+
+Commands:
+  preview  Evaluate one rule against an explicit synthetic observation
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  Print machine-readable results to stdout
+  -h, --help  Print help
+```
+
+## `milton rule preview --help`
+
+```text
+Evaluate one rule against an explicit synthetic observation
+
+Usage: milton rule preview [OPTIONS] --input <INPUT_JSON> --rule <RULE_LUA>
+
+Options:
+      --input <INPUT_JSON>  Version 2 observation JSON
+      --rule <RULE_LUA>     Owner-written Lua source
+      --json                Print machine-readable results to stdout
+  -h, --help                Print help
 ```
 
 ## `milton storage --help`

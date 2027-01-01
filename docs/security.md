@@ -1,6 +1,6 @@
 # Security boundaries
 
-Workspace bootstrap, read-only inventory, storage verification, explicit synthetic baseline capture and comparison, and synthetic index initialisation, status, refresh, search, rebuild, inspection, document assertions and read-only extraction history are available today. Verification is separate from inventory and does not provision markers or bindings, repair storage or index files. The proposal, approval and filing controls below are requirements for future features, not guarantees of the current CLI.
+Workspace bootstrap, read-only inventory, storage verification, explicit synthetic baseline capture and comparison, and synthetic index initialisation, status, refresh, search, rebuild, inspection, document assertions and read-only extraction history are available today. Verification is separate from inventory and does not provision markers or bindings, repair storage or index files. Owner-written rules can preview a category suggestion from explicit synthetic files. Approval and filing controls below are requirements for future features, not guarantees of the current CLI.
 
 ## Inventory containment
 
@@ -50,6 +50,10 @@ Before delegation, enforce OS-level restrictions on filesystem, credentials, pro
 
 ## Pure filing rules
 
-Keep static settings in TOML. For deterministic proposals, plan a versioned, bundled standard Lua runtime (candidate: Lua 5.5 via `mlua`). Accept source only, with explicitly approved, versioned dependencies; no bytecode, native extensions or ambient module loading.
+Run only rules you wrote yourself, against disposable synthetic data. `rule preview` opens only two explicitly named single-link regular files (no symlink components), reads no workspace or state, and writes nothing. Keep those files and their paths trusted and unchanged during reads; reads can update access times. A rule sees the supplied document text and file name as data, together with the allowed categories and observation evidence. It can suggest at most one category, never choose a final path, perform a change or approve one.
 
-Evaluate in a fresh, restricted child process with explicit input context and budgets for CPU/instructions, elapsed time, memory and output. Deny ambient filesystem, network, environment, clock, randomness and process access. Limit the exposed standard library; language restrictions alone are not a sandbox. Reject invalid output, budget overruns and child failures without side effects. Require fixture evaluations and a dry-run proposal diff before activating a rule revision. A rule cannot choose a final path, execute a change or approve one.
+Milton sends the validated observation and UTF-8 Lua source through pipes to a fresh child of the same executable with an empty environment. The child opens no input files. Bundled standard Lua 5.5 runs with a restricted environment: no bytecode, modules, native extensions, filesystem, network, environment, clock or process functions. The rule cannot iterate maps in unspecified order, obtain object addresses or draw random numbers. Use dense arrays for sequences.
+
+Limits are 400 KiB of input JSON, 64 KiB of decoded UTF-8 document text, 255 bytes for the file name, 32 KiB of rule source, 512 bytes of serialized result and no child stderr. The Lua allocator is capped at 4 MiB, and the VM stops at a 100,000-instruction hook. A one-second parent deadline covers exchange and child exit, including time spent inside native functions such as pattern matching; it is not a hard bound on OS scheduling, spawn, kill or reap. The parent kills and reaps on transport failure. Errors are fixed codes: `invalid_input`, `invalid_rule`, `rule_failed`, `limit_exceeded` and `invalid_result`. They disclose no paths, source, document text or Lua messages.
+
+**This is not a sandbox.** The child runs with the caller's OS privileges. A flaw in the Lua interpreter could bypass the restrictions. Rules from other people or agents require a new decision. There is no rule discovery, activation or automatic execution.

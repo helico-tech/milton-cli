@@ -23,14 +23,19 @@ pub enum PreviewError {
     InvalidCandidate,
 }
 
+pub(crate) const INPUT_LIMIT: usize = 400 * 1024;
+pub(crate) const CANDIDATE_LIMIT: usize = 512;
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Context {
-    version: u8,
-    generation: String,
-    occurrence_id: String,
-    sha256: String,
-    categories: Vec<String>,
+pub(crate) struct Context {
+    pub version: u8,
+    pub generation: String,
+    pub occurrence_id: String,
+    pub sha256: String,
+    pub categories: Vec<String>,
+    pub name: String,
+    pub text: String,
 }
 
 #[derive(Deserialize)]
@@ -49,9 +54,9 @@ enum Candidate {
     },
 }
 
-fn object<T: serde::de::DeserializeOwned>(json: &str) -> Option<T> {
+fn object<T: serde::de::DeserializeOwned>(json: &str, limit: usize) -> Option<T> {
     // Serde also accepts positional arrays for structs.
-    if json.len() > 512 || !json.trim_start().starts_with('{') {
+    if json.len() > limit || !json.trim_start().starts_with('{') {
         return None;
     }
     serde_json::from_str(json).ok()
@@ -64,16 +69,14 @@ fn lower_hex(value: &str, len: usize) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Check a synthetic Observed File and a candidate, each one JSON object ≤512 bytes.
-/// Version 1 assigns a generation and occurrence_id (32 lowercase hex each),
-/// sha256 (64 lowercase hex) and 1–8 strictly sorted categories (1–32 ASCII
-/// lowercase letters). Return `{"version":1,"none":true}` or repeat version,
-/// generation, occurrence_id and sha256 with one assigned `category`.
-/// Revisions identify validated values, not JSON spelling, authenticity or approval.
-pub fn preview_category(context: &str, candidate: &str) -> Result<Preview, PreviewError> {
-    use PreviewError::*;
-    let input: Context = object(context).ok_or(InvalidContext)?;
-    if input.version != 1
+pub(crate) fn parse_context(json: &str) -> Result<Context, PreviewError> {
+    use PreviewError::InvalidContext;
+    let input: Context = object(json, INPUT_LIMIT).ok_or(InvalidContext)?;
+    if input.version != 2
+        || !(1..=255).contains(&input.name.len())
+        || matches!(input.name.as_str(), "." | "..")
+        || input.name.contains(['/', '\0'])
+        || input.text.len() > 64 * 1024
         || !lower_hex(&input.generation, 32)
         || !lower_hex(&input.occurrence_id, 32)
         || !lower_hex(&input.sha256, 64)
@@ -86,44 +89,62 @@ pub fn preview_category(context: &str, candidate: &str) -> Result<Preview, Previ
     {
         return Err(InvalidContext);
     }
-    let result: Candidate = object(candidate).ok_or(InvalidCandidate)?;
-    let input_revision = hex(&Sha256::new()
-        .chain_update(b"milton:observation:v1\0")
-        .chain_update(serde_json::to_vec(&input).map_err(|_| InvalidContext)?)
-        .finalize());
-    let proposal = match result {
-        Candidate::Abstain {
-            version: 1,
-            none: true,
-        } => None,
-        Candidate::Suggest {
-            version: 1,
-            category,
-            generation,
-            occurrence_id,
-            sha256,
-        } if generation == input.generation
-            && occurrence_id == input.occurrence_id
-            && sha256 == input.sha256
-            && input.categories.contains(&category) =>
-        {
-            let revision = hex(&Sha256::new()
-                .chain_update(b"milton:category:v1\0")
-                .chain_update(&input_revision)
-                .chain_update(&category)
-                .finalize());
-            Some(CategoryProposal {
+    Ok(input)
+}
+
+/// Check a synthetic Observed File (JSON ≤400 KiB) and candidate (JSON ≤512 bytes).
+/// Version 2 assigns a generation and occurrence_id (32 lowercase hex each),
+/// sha256 (64 lowercase hex), 1–8 strictly sorted categories (1–32 ASCII lowercase
+/// letters), a file name (1–255 UTF-8 bytes) and text (≤64 KiB of UTF-8).
+/// Accept `{"version":2,"none":true}` or repeat version, generation,
+/// occurrence_id and sha256 with one assigned `category`.
+/// Revisions identify validated values, not JSON spelling, authenticity or approval.
+pub fn preview_category(context: &str, candidate: &str) -> Result<Preview, PreviewError> {
+    parse_context(context)?.preview(candidate)
+}
+
+impl Context {
+    pub(crate) fn preview(&self, candidate: &str) -> Result<Preview, PreviewError> {
+        use PreviewError::*;
+        let result: Candidate = object(candidate, CANDIDATE_LIMIT).ok_or(InvalidCandidate)?;
+        let input_revision = hex(&Sha256::new()
+            .chain_update(b"milton:observation:v2\0")
+            .chain_update(serde_json::to_vec(self).map_err(|_| InvalidContext)?)
+            .finalize());
+        let proposal = match result {
+            Candidate::Abstain {
+                version: 2,
+                none: true,
+            } => None,
+            Candidate::Suggest {
+                version: 2,
                 category,
-                generation: Generation(generation),
-                occurrence_id: OccurrenceId(occurrence_id),
+                generation,
+                occurrence_id,
                 sha256,
-                revision,
-            })
-        }
-        _ => return Err(InvalidCandidate),
-    };
-    Ok(Preview {
-        input_revision,
-        proposal,
-    })
+            } if generation == self.generation
+                && occurrence_id == self.occurrence_id
+                && sha256 == self.sha256
+                && self.categories.contains(&category) =>
+            {
+                let revision = hex(&Sha256::new()
+                    .chain_update(b"milton:category:v2\0")
+                    .chain_update(&input_revision)
+                    .chain_update(&category)
+                    .finalize());
+                Some(CategoryProposal {
+                    category,
+                    generation: Generation(generation),
+                    occurrence_id: OccurrenceId(occurrence_id),
+                    sha256,
+                    revision,
+                })
+            }
+            _ => return Err(InvalidCandidate),
+        };
+        Ok(Preview {
+            input_revision,
+            proposal,
+        })
+    }
 }

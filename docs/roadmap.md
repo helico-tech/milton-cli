@@ -33,7 +33,7 @@ Make scans searchable through external adapters. **Exit:** prove a derived resul
 
 ## 0.6 — Rule evaluation
 
-Preview versioned Lua proposals. **Exit:** repeat fixture evaluations deterministically, diff two revisions in dry-run mode and reject unapproved dependencies, forbidden access, excessive resource use and malformed proposals without mutation.
+Preview versioned proposals from owner-written Lua in a restricted child, not an OS sandbox. **Exit:** repeat fixture evaluations deterministically, diff two revisions in dry-run mode and reject external dependencies, forbidden access, excessive resource use and malformed proposals without mutation.
 
 ## 0.7 — Supervised filing
 

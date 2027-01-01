@@ -56,6 +56,20 @@ const AFTER_DIR: [&str; 8] = ["-l", "eng", "--oem", "1", "--psm", "7", "--dpi", 
 const ENV: [(&str, &str); 2] = [("LC_ALL", "C"), ("OMP_THREAD_LIMIT", "1")];
 const MODEL: &str = "eng.traineddata";
 
+pub(crate) struct Limits {
+    pub input: usize,
+    pub stdout: usize,
+    pub stderr: usize,
+    pub time: Duration,
+}
+
+const ADAPTER_LIMITS: Limits = Limits {
+    input: 8 * 1024 * 1024,
+    stdout: 1024 * 1024,
+    stderr: 64 * 1024,
+    time: Duration::from_secs(5),
+};
+
 impl Profile<'_> {
     pub(crate) fn model(self, executable: &Path) -> PathBuf {
         match self {
@@ -97,7 +111,7 @@ impl Profile<'_> {
         if !executable.is_absolute() {
             return Err(AbsolutePathRequired);
         }
-        if input.len() > 8 * 1024 * 1024 {
+        if input.len() > ADAPTER_LIMITS.input {
             return Err(InputLimit);
         }
         let mut command = Command::new(executable);
@@ -115,20 +129,32 @@ impl Profile<'_> {
                 .envs(ENV)
                 .current_dir(scratch.path());
         }
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|_| Invocation)?;
-        let result = exchange(&mut child, input, deadline, delivered);
-        if result.is_err() {
-            let _ = child.kill();
-            child.wait().map_err(|_| Invocation)?;
-        }
-        result
+        run_bounded(command, input, &ADAPTER_LIMITS, delivered)
     }
+}
+
+pub(crate) fn run_bounded(
+    mut command: Command,
+    input: &[u8],
+    limits: &Limits,
+    delivered: &mut bool,
+) -> Result<String, AdapterError> {
+    if input.len() > limits.input {
+        return Err(InputLimit);
+    }
+    let deadline = Instant::now() + limits.time;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| Invocation)?;
+    let result = exchange(&mut child, input, deadline, limits, delivered);
+    if result.is_err() {
+        let _ = child.kill();
+        child.wait().map_err(|_| Invocation)?;
+    }
+    result
 }
 
 fn nonblocking(pipe: &impl AsFd) -> Result<(), AdapterError> {
@@ -156,6 +182,7 @@ fn exchange(
     child: &mut Child,
     mut input: &[u8],
     deadline: Instant,
+    limits: &Limits,
     delivered: &mut bool,
 ) -> Result<String, AdapterError> {
     let mut stdin = child.stdin.take();
@@ -186,7 +213,7 @@ fn exchange(
         }
         let out = read_pipe(&mut stdout, &mut buffer)?;
         if let Some(n) = out {
-            if output.len() + n > 1024 * 1024 {
+            if output.len() + n > limits.stdout {
                 return Err(StdoutLimit);
             }
             output.extend_from_slice(&buffer[..n]);
@@ -195,7 +222,7 @@ fn exchange(
         let err = read_pipe(&mut stderr, &mut buffer)?;
         if let Some(n) = err {
             stderr_bytes += n;
-            if stderr_bytes > 64 * 1024 {
+            if stderr_bytes > limits.stderr {
                 return Err(StderrLimit);
             }
             progress |= n > 0;
