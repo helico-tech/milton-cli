@@ -59,6 +59,23 @@ enum Index {
     Refresh(IndexPaths),
     /// Inspect published locations and explicit document assertions.
     Inspect(IndexPaths),
+    /// List extraction attempts in recorded order without paths or text.
+    Attempts(IndexPaths),
+    /// Extract one verified synthetic P5 scan (trusted qualification builds only).
+    Extract {
+        #[command(flatten)]
+        paths: IndexPaths,
+        #[arg(long)]
+        generation: String,
+        #[arg(long)]
+        occurrence: String,
+        /// Independently trusted lowercase SHA-256 of the entire original.
+        #[arg(long)]
+        input_sha256: String,
+        /// Explicit retry of the latest failed or interrupted attempt.
+        #[arg(long)]
+        prior_id: Option<String>,
+    },
     /// Assert one document with one or more explicitly selected forms.
     AssertDocument {
         #[command(flatten)]
@@ -221,6 +238,42 @@ fn run(cli: &Cli) -> Result<()> {
                 Index::Status(p) => milton::index_status(&p.workspace, &p.binding, &p.state),
                 Index::Refresh(p) => milton::refresh_index(&p.workspace, &p.binding, &p.state),
                 Index::Rebuild(p) => milton::rebuild_index(&p.workspace, &p.binding, &p.state),
+                Index::Extract {
+                    paths: p,
+                    generation,
+                    occurrence,
+                    input_sha256,
+                    prior_id,
+                } => {
+                    let attempt = index_result(
+                        cli,
+                        milton::extract_configured_scan(
+                            &p.workspace,
+                            &p.binding,
+                            &p.state,
+                            &milton::Generation(generation.clone()),
+                            &milton::OccurrenceId(occurrence.clone()),
+                            input_sha256,
+                            prior_id.clone().map(milton::AttemptId).as_ref(),
+                        ),
+                    )?;
+                    if attempt.status != milton::ExtractionStatus::Succeeded {
+                        if cli.json {
+                            fail(
+                                serde_json::json!({"error": {"code": "extraction_failed", "message": "Extraction failed."}, "attempt": attempt}),
+                                1,
+                            );
+                        }
+                        fail(serde_json::to_string_pretty(&attempt)?, 1);
+                    }
+                    return print_evidence(cli, attempt);
+                }
+                Index::Attempts(p) => {
+                    return evidence(
+                        cli,
+                        milton::inspect_extraction_attempts(&p.workspace, &p.binding, &p.state),
+                    );
+                }
                 Index::Inspect(p) => {
                     return evidence(
                         cli,

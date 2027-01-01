@@ -7,7 +7,11 @@ use std::{
 
 fn main() {
     let exe = env::current_exe().unwrap();
-    let models = exe.with_file_name("english model");
+    let models = if exe.ends_with("bin/tesseract") {
+        exe.parent().unwrap().parent().unwrap().join("model")
+    } else {
+        exe.with_file_name("english model")
+    };
     let args: Vec<_> = env::args_os().skip(1).collect();
     assert_eq!(args[..3], ["stdin", "stdout", "--tessdata-dir"]);
     assert_eq!(PathBuf::from(&args[3]), models);
