@@ -56,6 +56,9 @@ int main(int argc, char **argv) {
     const char *actions = getenv("GITHUB_ACTIONS");
     if (argc < 2 || !actions || strcmp(actions, "true")) return 125;
     struct rlimit cap = {1048576, 1048576};
+#ifndef __linux__
+    if (setenv("DYLD_PRINT_LIBRARIES", "1", 1)) return 125;
+#endif
     if (setrlimit(RLIMIT_FSIZE, &cap)) return 125;
     unsetenv("GITHUB_ACTIONS");
     offline();
