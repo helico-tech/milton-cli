@@ -21,15 +21,21 @@ def output(value):
 
 
 def message_id(path):
-    return path.name.split(":2,", 1)[0]
+    return path.name.rsplit(":", 1)[0]
 
 
 def envelope(path):
     with path.open("rb") as message:
         hdrs = email.parser.BytesHeaderParser().parsebytes(message.read(4096))
+    _, _, info = path.name.rpartition(":")
+    info = info[2:] if info.startswith("2,") else ""
+    flags = [{"raw": raw, "iana": iana} for letter, raw, iana in (
+        ("S", r"\Seen", "seen"), ("R", r"\Answered", "answered"),
+        ("F", r"\Flagged", "flagged"), ("D", r"\Draft", "draft"),
+        ("T", r"\Deleted", "deleted"), ("P", "$Forwarded", "forwarded"),
+    ) if letter in info]
     return {"id": message_id(path), "subject": hdrs.get("Subject"),
-            "size": path.stat().st_size, "date": hdrs.get("Date"),
-            "flags": [r"\Seen"] if ":2,S" in path.name else []}
+            "size": path.stat().st_size, "date": hdrs.get("Date"), "flags": flags}
 
 
 def date(row):

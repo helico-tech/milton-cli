@@ -1,0 +1,43 @@
+name: Native synthetic mail fetch probe
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    if: github.repository == 'helico-tech/milton-cli' && github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            cases: 12
+          - runner: ubuntu-24.04-arm
+            cases: 12
+          - runner: macos-15
+            cases: 6
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    env:
+      MAIL_RUNNER: ${{ matrix.runner }}
+      EXPECTED_CASES: ${{ matrix.cases }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Download and verify Himalaya
+        run: python3 -IB scripts/mail/probe.py download
+      - name: Install Ubuntu's IMAP server without starting its system service
+        if: runner.os == 'Linux'
+        run: |
+          sudo systemctl mask dovecot.service
+          sudo apt-get update
+          sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends dovecot-imapd
+      - name: Build debug Milton
+        run: cargo +stable build --locked
+      - name: Fetch and verify the synthetic mailbox
+        shell: bash
+        run: |
+          python3 -IB scripts/mail/probe.py hosted | tee "$RUNNER_TEMP/mail-cases.log"
+          test "$(grep -c '^PASS ' "$RUNNER_TEMP/mail-cases.log")" = "$EXPECTED_CASES"
+          test "$(tail -n 1 "$RUNNER_TEMP/mail-cases.log")" = "MAIL CASES $EXPECTED_CASES"

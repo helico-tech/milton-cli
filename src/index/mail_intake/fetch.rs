@@ -121,6 +121,7 @@ struct Page {
     errors: Vec<ItemError>,
 }
 
+// Provider flags are deliberately ignored; only the bytes read identify an import.
 #[derive(Deserialize)]
 struct Envelope {
     id: String,
