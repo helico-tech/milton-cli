@@ -1,13 +1,17 @@
 use std::fs;
 use std::os::unix::fs::symlink;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use rustix::process::Signal;
 use serde_json::{Value, json};
 
 const MILTON: &str = env!("CARGO_BIN_EXE_milton");
 const RULE: &str = r#"if input.text:find("invoice", 1, true) then return "invoice" end"#;
+const SLOW_PATTERN: &str =
+    "local match = ('a'):rep(100):match('a*a*a*a*a*a*a*a*a*a*b'); return nil";
 
 fn context(text: &str) -> Value {
     json!({
@@ -76,7 +80,7 @@ fn suggests_with_evidence_and_revisions_without_writing_anything() {
     ] {
         assert_eq!(suggested["proposal"][field], ch.repeat(length));
     }
-    for key in ["input_revision", "rule_revision", "runtime_revision"] {
+    for key in ["input_revision", "rule_revision"] {
         let revision = suggested[key].as_str().unwrap();
         assert_eq!(revision.len(), 64);
         assert!(
@@ -126,10 +130,32 @@ fn fixture() -> tempfile::TempDir {
 fn assert_error(output: Output, code: &str) {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
+    let message = match code {
+        "invalid_input" => "The observation could not be read or is not valid.",
+        "invalid_rule" => "The rule could not be read or is not valid Lua source.",
+        "rule_failed" => "The rule could not be run successfully.",
+        "limit_exceeded" => {
+            "The rule used too much time, memory or steps, or the input, rule or result was too large."
+        }
+        "invalid_result" => "The rule must return one allowed category or nothing.",
+        _ => panic!("unexpected rule error code: {code}"),
+    };
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stderr).unwrap(),
-        json!({"error": {"code": code, "message": code}}),
+        json!({"error": {"code": code, "message": message}}),
     );
+}
+
+#[test]
+fn runtime_revision_names_the_locked_lua_release() {
+    let (_, package) = include_str!("../Cargo.lock")
+        .split_once("\nname = \"lua-src\"\n")
+        .unwrap();
+    // lua-src 551.1.1 bundles Lua 5.5.1; review the runtime revision on upgrade.
+    assert_eq!(package.lines().next(), Some("version = \"551.1.1\""));
+    let input = context("synthetic invoice").to_string();
+    let report = milton::preview_rule(Path::new(MILTON), &input, RULE.as_bytes()).unwrap();
+    assert!(report.runtime_revision.starts_with("lua-5.5.1-rules-"));
 }
 
 #[test]
@@ -170,6 +196,7 @@ fn rule_only_sees_the_allowed_functions_and_data() {
         assert(string.pack == nil and string.packsize == nil and string.unpack == nil)
         assert(math.random == nil and math.randomseed == nil and table.sort == nil)
         assert(type(input.text) == "string" and tostring(tonumber("3")) == "3")
+        assert(string.lower("ÉA") == "Éa" and string.upper("Éa") == "ÉA")
         assert(table.concat(input.categories, ",") == "invoice,statement")
         assert(input.name == "sample.txt")
         assert(math.floor(2.5) == 2 and input.text:match("invoice") == "invoice")
@@ -185,6 +212,21 @@ fn rule_only_sees_the_allowed_functions_and_data() {
         fs::write(root.join("rule.lua"), rule).unwrap();
         assert_error(preview(root), "rule_failed");
     }
+}
+
+#[test]
+fn rule_can_count_every_byte_of_the_largest_allowed_text() {
+    let input = context(&"a".repeat(64 * 1024)).to_string();
+    let rule = b"
+        local count = 0
+        for i = 1, #input.text do
+            if input.text:byte(i) == 97 then count = count + 1 end
+        end
+        assert(count == 65536)
+        return 'invoice'
+    ";
+    let report = milton::preview_rule(Path::new(MILTON), &input, rule).unwrap();
+    assert!(report.preview.proposal.is_some());
 }
 
 #[test]
@@ -205,14 +247,69 @@ fn instruction_memory_and_output_limits_fail_without_partial_results() {
 #[test]
 fn deadline_stops_work_in_a_single_native_pattern_call() {
     let root = fixture();
-    fs::write(
-        root.path().join("rule.lua"),
-        "local match = ('a'):rep(100):match('a*a*a*a*a*a*a*a*a*a*b'); return nil",
-    )
-    .unwrap();
+    fs::write(root.path().join("rule.lua"), SLOW_PATTERN).unwrap();
     let start = Instant::now();
     assert_error(preview(root.path()), "limit_exceeded");
     assert!(start.elapsed() >= Duration::from_secs(2));
+}
+
+#[test]
+fn rule_child_stops_a_slow_pattern_without_the_preview_parent() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("payload");
+    fs::write(&path, format!("{}\n{SLOW_PATTERN}", context("synthetic"))).unwrap();
+    let mut child = Command::new(MILTON)
+        .arg(milton::RULE_CHILD_COMMAND)
+        .current_dir(root.path())
+        .env_clear()
+        .stdin(fs::File::open(path).unwrap())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(
+                [Signal::XCPU.as_raw(), Signal::KILL.as_raw()]
+                    .into_iter()
+                    .any(|signal| status.signal() == Some(signal)),
+                "expected CPU limit, got {status}"
+            );
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            child.wait().unwrap();
+            panic!("the rule child did not stop on its own");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn hidden_rule_child_redacts_bad_arguments() {
+    let root = tempfile::tempdir().unwrap();
+    let output = Command::new(MILTON)
+        .current_dir(root.path())
+        .args([milton::RULE_CHILD_COMMAND, "private-argument"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        output.stderr,
+        b"Invalid __rule-child arguments. See 'milton __rule-child --help'.\n"
+    );
+}
+
+#[test]
+fn source_that_nests_too_deeply_is_an_invalid_rule() {
+    let input = context("synthetic invoice").to_string();
+    let rule = format!("return {}nil{}", "(".repeat(1024), ")".repeat(1024));
+    assert_eq!(
+        milton::preview_rule(Path::new(MILTON), &input, rule.as_bytes()),
+        Err(milton::RuleError::InvalidRule)
+    );
 }
 
 #[test]
@@ -248,7 +345,10 @@ fn rejects_bytecode_and_redacts_syntax_runtime_and_result_errors() {
     let human = run(root, &["--input", "input.json", "--rule", "rule.lua"]);
     assert!(!human.status.success());
     assert!(human.stdout.is_empty());
-    assert_eq!(human.stderr, b"Rule preview failed: invalid_result\n");
+    assert_eq!(
+        human.stderr,
+        b"Rule preview failed (invalid_result): The rule must return one allowed category or nothing.\n"
+    );
 }
 
 #[test]

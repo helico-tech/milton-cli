@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use mlua::chunk::ChunkMode;
 use mlua::{Function, HookTriggers, Lua, LuaOptions, MultiValue, StdLib, Table, Value};
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -49,15 +50,25 @@ impl RuleError {
 
 impl std::fmt::Display for RuleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.code())
+        f.write_str(match self {
+            InvalidInput => "The observation could not be read or is not valid.",
+            InvalidRule => "The rule could not be read or is not valid Lua source.",
+            RuleFailed => "The rule could not be run successfully.",
+            LimitExceeded => {
+                "The rule used too much time, memory or steps, or the input, rule or result was too large."
+            }
+            InvalidResult => "The rule must return one allowed category or nothing.",
+        })
     }
 }
 
 impl std::error::Error for RuleError {}
 
+// Update this by hand when the bundled Lua, offered functions or limits change.
+const RUNTIME_REVISION: &str = "lua-5.5.1-rules-1";
 const RULE_LIMIT: usize = 32 * 1024;
 const MEMORY_LIMIT: usize = 4 * 1024 * 1024;
-const INSTRUCTION_LIMIT: u32 = 100_000;
+const INSTRUCTION_LIMIT: u32 = 5_000_000;
 const CHILD_LIMITS: Limits = Limits {
     input: INPUT_LIMIT + 1 + RULE_LIMIT,
     stdout: CANDIDATE_LIMIT,
@@ -126,27 +137,31 @@ pub fn preview_rule(executable: &Path, input: &str, rule: &[u8]) -> Result<RuleP
         return Err(serde_json::from_str(&output).unwrap_or(RuleFailed));
     }
     let preview = context.preview(&output).map_err(|_| InvalidResult)?;
-    let runtime_revision = hex(&Sha256::new()
-        .chain_update(b"milton:rule-runtime:v1\0")
-        .chain_update(include_bytes!("../Cargo.toml"))
-        .chain_update([0])
-        .chain_update(include_bytes!("../Cargo.lock"))
-        .chain_update([0])
-        .chain_update(include_bytes!("rules.rs"))
-        .chain_update([0])
-        .chain_update(include_bytes!("preview.rs"))
-        .chain_update([0])
-        .chain_update(include_bytes!("adapter.rs"))
-        .finalize());
     Ok(RulePreview {
         rule_revision: hex(&Sha256::digest(rule)),
-        runtime_revision,
+        runtime_revision: RUNTIME_REVISION.into(),
         preview,
     })
 }
 
+/// Only call in the rule child: this lowers the calling process's CPU limit.
 #[doc(hidden)]
 pub fn run_rule_child(input: impl Read, mut output: impl Write) -> io::Result<()> {
+    // Stop native work even if the parent is no longer there to enforce its deadline.
+    let seconds = CHILD_LIMITS.time.as_secs() + 1;
+    let cap = Some(
+        getrlimit(Resource::Cpu)
+            .current
+            .unwrap_or(seconds)
+            .min(seconds),
+    );
+    setrlimit(
+        Resource::Cpu,
+        Rlimit {
+            current: cap,
+            maximum: cap,
+        },
+    )?;
     let result = read_up_to(input, CHILD_LIMITS.input, InvalidInput).and_then(|bytes| {
         let split = bytes.iter().position(|&b| b == b'\n').ok_or(InvalidInput)?;
         let input = std::str::from_utf8(&bytes[..split]).map_err(|_| InvalidInput)?;
@@ -168,9 +183,8 @@ pub fn run_rule_child(input: impl Read, mut output: impl Write) -> io::Result<()
 }
 
 fn lua_error(error: mlua::Error) -> RuleError {
-    match error {
-        mlua::Error::MemoryError(_) | mlua::Error::StackError => LimitExceeded,
-        mlua::Error::SyntaxError { .. } => InvalidRule,
+    match error.chain().last().and_then(|cause| cause.downcast_ref()) {
+        Some(mlua::Error::MemoryError(_) | mlua::Error::StackError) => LimitExceeded,
         _ if error.downcast_ref::<RuleError>() == Some(&LimitExceeded) => LimitExceeded,
         _ => RuleFailed,
     }
@@ -194,7 +208,10 @@ fn evaluate(context: Context, source: &str) -> Result<String, RuleError> {
         .set_mode(ChunkMode::Text)
         .set_environment(env)
         .into_function()
-        .map_err(lua_error)?;
+        .map_err(|error| match error {
+            mlua::Error::MemoryError(_) => LimitExceeded,
+            _ => InvalidRule,
+        })?;
     let mut values: MultiValue = chunk.call(()).map_err(lua_error)?;
     if values.len() > 1 {
         return Err(InvalidResult);

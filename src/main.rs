@@ -158,8 +158,9 @@ fn main() -> Result<()> {
         let args = || std::env::args_os().skip(1).take_while(|arg| arg != "--");
         let command = args().find(|arg| arg != "--json");
         if error.use_stderr()
-            && let Some(name @ ("index" | "baseline" | "doctor" | "rule")) =
-                command.as_ref().and_then(|arg| arg.to_str())
+            && let Some(
+                name @ ("index" | "baseline" | "doctor" | "rule" | milton::RULE_CHILD_COMMAND),
+            ) = command.as_ref().and_then(|arg| arg.to_str())
         {
             let message = format!("Invalid {name} arguments. See 'milton {name} --help'.");
             if args().any(|arg| arg == "--json") {
@@ -374,7 +375,10 @@ fn run(cli: &Cli) -> Result<()> {
                 .and_then(|executable| milton::preview_rule_files(&executable, input, rule));
             let report = match result {
                 Err(error) if cli.json => json_error(error.code(), error.to_string(), 1),
-                Err(error) => fail(format_args!("Rule preview failed: {error}"), 1),
+                Err(error) => fail(
+                    format_args!("Rule preview failed ({}): {error}", error.code()),
+                    1,
+                ),
                 Ok(report) => report,
             };
             if cli.json {

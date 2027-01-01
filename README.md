@@ -180,6 +180,15 @@ Evidence: generation aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, occurrence bbbbbbbbbbbbbb
 
 Return one allowed category name as a string, or return nothing (including `nil`). Milton attaches evidence from the observation. Add `--json` for `proposal` (or `null`), input, rule and runtime revisions, and the proposal's own revision when present. The evidence is caller-supplied, not independently verified. Suggestions do not confer approval. See [rule limits and trust assumptions](docs/security.md#pure-filing-rules) before running a rule.
 
+The rule can use these Lua functions:
+
+- Basic: `assert`, `error`, `ipairs`, `select`, `tonumber`, `tostring` (scalars only), `type`.
+- `string`: `byte`, `char`, `find`, `gmatch`, `gsub`, `len`, `lower`, `match`, `rep`, `reverse`, `sub`, `upper`.
+- `table`: `concat`, `create`, `insert`, `move`, `pack`, `remove`, `unpack`.
+- `math`: `abs`, `ceil`, `floor`, `max`, `min`, `modf`, `tointeger`, `type`, `ult`, plus the constants `maxinteger` and `mininteger`.
+
+`string.lower` and `string.upper` change only ASCII letters: `É` stays `É`. Use dense arrays for sequences. The result of `#` on a table with gaps can differ between runs.
+
 ## Development
 
 ```sh
