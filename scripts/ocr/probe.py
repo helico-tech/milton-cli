@@ -346,10 +346,13 @@ def load_edges(path, output, names):
 
 
 def verify_image(root, expected, path):
-    require(path.resolve() == path and path.is_file(), 'unverified image')
-    with path.open('rb') as image:
-        data = image.read(MEMBER_CAP + 1)
-    require(len(data) <= MEMBER_CAP and digest(data) == expected.get(path.relative_to(root)), 'unverified image')
+    try:
+        require(path.resolve() == path and path.is_file(), 'unverified image')
+        with path.open('rb') as image:
+            data = image.read(MEMBER_CAP + 1)
+        require(len(data) <= MEMBER_CAP and digest(data) == expected.get(path.relative_to(root)), 'unverified image')
+    except (ValueError, OSError, RuntimeError):
+        raise TraceError('image', 'unverified image') from None
 
 
 def declared_edges(root, expected, seen, names, tool, incomplete):
@@ -378,58 +381,80 @@ def declared_edges(root, expected, seen, names, tool, incomplete):
     return '; declared=' + ','.join(edges[:8]) + status, pairs, incomplete
 
 
+def require_binding(ok, category):
+    if not ok:
+        raise TraceError(category, 'binding diagnostic failed')
+
+
 def binding_rows(trace):
     pid = None
     for raw in io.BytesIO(trace):
-        line = raw.decode()
+        try:
+            line = raw.decode()
+        except UnicodeDecodeError:
+            raise TraceError('framing', 'invalid binding record') from None
         if 'dyld[' not in line:
             continue
         row = re.fullmatch(r'dyld\[([0-9]+)\]: ([ -~]+)\n', line)
-        require(row and 'dyld[' not in row[2] and pid in (None, row[1]), 'invalid binding record')
+        require_binding(row and 'dyld[' not in row[2] and pid in (None, row[1]), 'framing')
         pid = row[1]
         yield row[2]
 
 
 def binding_status(row, address):
-    return (re.fullmatch(r'<[^/]+/bind#[0-9]+> -> missing-weak-bind \(.+\)', row) or
-            re.fullmatch(rf'(?:cache (?:GOT |singleton )?)?fixup: \*{address} '
+    # Shared cache ranges describe the cache as a whole, not individual images.
+    return (re.fullmatch(rf'(?:cache (?:GOT |singleton )?)?fixup: \*{address} '
                          rf'(?:= {address}|\(skipping missing weak bind\))(?: <.+>| \(.+\))?', row) or
-            re.fullmatch(rf'dyld cache function variant patch: \*{address} = {address}', row) or
-            re.fullmatch(rf'cache patch: {address} = {address}', row) or
+            row in ('Mapping the shared cache system wide', 'mapped dyld cache file system wide',
+                    'mapped cache does not contain dynamic config data') or
+            re.fullmatch(r'(?:re-using existing shared cache|mapped dyld cache file private to process) \(.*\):', row) or
+            re.fullmatch(rf'        {address}->{address} init=[0-9a-fA-F]+, max=[0-9a-fA-F]+ .+', row) or
+            re.fullmatch(rf'marking shared cache range {address} permissions: {address} -> {address}', row) or
+            re.fullmatch(r'Setting up kernel page-in linking for subcache [0-9]+', row) or
+            re.fullmatch(r'__map_with_linking_np\((?:/.+|subcache [0-9]+)\) failed, falling back to linking in-process',
+                         row) or
+            re.fullmatch(r'(?:set vm\.footprint_suspend=[01]|vm\.footprint_suspend => -?[0-9]+, errno=[0-9]+)', row) or
+            re.fullmatch(rf'(?:dyld cache function variant patch: \*|cache patch: ){address} = {address}', row) or
             re.fullmatch(rf'mprotect {address}->{address} to read-(?:only|write) \(.+\)', row) or
-            re.fullmatch(r'__map_with_linking_np\(/.+\) failed, falling back to linking in-process', row))
+            re.fullmatch(r"looking for weak-def symbol .+|  using .+ from (?:libc\+\+\.dylib|(?:self|dependent) .+)|"
+                         r"  using (?:non-weak )?'.+' in .+|"
+                         r"  found .+ in map, using impl from .+|  found use of '.+' in cache, need to override: .+|"
+                         r"  did not find unhidden '.+', trying self \(.+\)", row))
 
 
 def binding_targets(trace, images, names):
     ranges = []
     binds = []
+    unrecognized = 0
     mapped = set()
     page_in = False
     image = None
     address = r'0x[0-9a-fA-F]{1,16}'
     segment = re.compile(rf' *([A-Za-z0-9_]{{1,16}}) \([r.][w.][x.]\) ({address})->({address})'
                          rf'( \(fileOffset={address}, size=[0-9]+KB\))? ?')
-    bind = re.compile(rf'<([^/]+)/bind#[0-9]+> -> ({address}) \(([^/]+)/.+\)')
+    bind = re.compile(rf'<([^/]+)/bind#[0-9]+> -> (?:missing-weak-bind(?: \(.+\))?|'
+                      rf'({address})(?: \(([^/]+)(?:/.+|\+{address})\))?)')
     for row in binding_rows(trace):
         header = re.fullmatch(r'(Mapping|Kernel mapped|Using mapping in dyld cache for|'
                               r'Setting up kernel page-in linking for) (/.+?)( \(slice offset=0x[0-9a-fA-F]+\))?', row)
         if header:
-            require(not header[3] or header[1] == 'Mapping', 'invalid slice')
+            require_binding(not header[3] or header[1] == 'Mapping', 'invalid mapping')
             # Page-in linking lists subranges again, not new mappings.
             page_in = header[1].startswith('Setting up')
             image = None if page_in else header[2]
             if image in images:
-                require(image not in mapped and header[1] != 'Kernel mapped' and
-                        (header[1] == 'Mapping' or images[image][1] == 'system'), 'invalid mapping')
+                require_binding(image not in mapped, 'repeated mapping')
+                require_binding(header[1] != 'Kernel mapped' and
+                                (header[1] == 'Mapping' or images[image][1] == 'system'), 'invalid mapping')
                 mapped.add(image)
                 segments = set()
             continue
         match = segment.fullmatch(row)
-        if match:
+        if match and (image or page_in):
             start, end = int(match[2], 16), int(match[3], 16)
-            require((image or page_in) and page_in == bool(match[4]) and start < end, 'invalid segment')
+            require_binding(page_in == bool(match[4]) and start < end, 'invalid mapping')
             if image in images:
-                require(match[1] not in segments, 'repeated segment')
+                require_binding(match[1] not in segments, 'repeated mapping')
                 segments.add(match[1])
                 if match[1] not in ('__PAGEZERO', '__LINKEDIT'):
                     ranges.append((start, end, image))
@@ -441,23 +466,23 @@ def binding_targets(trace, images, names):
             if match[3] in names:
                 binds.append((match[1], match[3], int(match[2], 16)))
             continue
-        require(binding_status(row, address), 'unknown binding record')
-    require({path for _, _, path in ranges} == images.keys(), 'missing mapping')
+        if not binding_status(row, address):
+            unrecognized += 1
+    require_binding({path for _, _, path in ranges} == images.keys(), 'missing mapping')
     ranges.sort()
     for previous, current in zip(ranges, ranges[1:]):
-        require(previous[1] <= current[0], 'overlapping mappings')
-    return ranges, binds
+        require_binding(previous[1] <= current[0], 'overlapping ranges')
+    return ranges, binds, unrecognized
 
 
 def binding_summary(ranges, binds, images, sources, names, pairs, incomplete):
     counts = defaultdict(Counter)
     others = {}
     for source, target, address in binds:
-        require(re.fullmatch(r'[A-Za-z0-9.+_-]{1,79}', source), 'invalid source')
         if source in names:
             source = f'ambiguous:{source}'
             incomplete = True
-        elif source in sources:
+        elif source in sources and re.fullmatch(r'[A-Za-z0-9.+_-]{1,79}', source):
             source = sources[source]
         else:
             source = others.setdefault(source, f'other:{len(others) + 1}')
@@ -484,10 +509,13 @@ def providers(root, expected, seen, overlaps, pairs, incomplete, diagnostic):
             sources[path.name] = 'main' if path == root / 'bin/tesseract' else path.name
             if path.name in names:
                 images[str(path)] = (path.name, 'packaged')
-        ranges, binds = binding_targets(trace, images, names)
-        return binding_summary(ranges, binds, images, sources, names, pairs, incomplete)
+        ranges, binds, unrecognized = binding_targets(trace, images, names)
+        summary = binding_summary(ranges, binds, images, sources, names, pairs, incomplete or bool(unrecognized))
+        return summary + (f'; unrecognized={unrecognized}' if unrecognized else '')
+    except TraceError as error:
+        return 'unavailable: ' + error.category
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
-        return 'unavailable'
+        return 'unavailable: launch'
 
 
 def check_libraries(root, expected, trace, mac, *, listing=False, tool=None, diagnostic=None):
@@ -547,13 +575,16 @@ def run_native(root, scratch, args, data, *, bindings=False):
         try:
             result = subprocess.run(command, env=env, cwd=scratch, input=data, stdout=out, stderr=err, timeout=20)
         except (OSError, subprocess.TimeoutExpired):
-            raise ValueError('native probe failed') from None
+            raise TraceError('launch', 'native probe failed') from None
         limit = 32 * MIB - 1 if bindings else MIB
-        require(result.returncode == 0, 'native probe failed')
+        if result.returncode:
+            category = 'limit' if bindings and max(out.tell(), err.tell()) > limit else 'launch'
+            raise TraceError(category, 'native probe failed')
         out.seek(0)
         err.seek(0)
         output, trace = out.read(limit + 1), err.read(limit + 1)
-        require(max(len(output), len(trace)) <= limit, 'native probe failed')
+        if max(len(output), len(trace)) > limit:
+            raise TraceError('limit', 'native probe failed')
         return output, trace
 
 
@@ -996,6 +1027,12 @@ def check_providers(root, pins, collisions, tool, rejection):
         return ''.join(f'dyld[8]: {line}\n' for line in lines).encode()
 
     shared = '    __LINKEDIT (r..) 0x000000009000->0x00000000A000 '
+    startup = rows('re-using existing shared cache (/private/cache):',
+                   '        0x00001000->0x0000FFFF init=5, max=5 __TEXT',
+                   'marking shared cache range 0x1 permissions: 0x000001000 -> 0x000002000',
+                   'set vm.footprint_suspend=1', 'vm.footprint_suspend => -1, errno=2',
+                   'looking for weak-def symbol _private', '  using _private from libc++.dylib',
+                   '<tesseract/bind#2> -> 0x1000', '<tesseract/bind#3> -> missing-weak-bind')
     blocks = rows(f'Kernel mapped {main}',
                   '    __PAGEZERO (...) 0x000000000100->0x000000000900 ',
                   '        __TEXT (r.x) 0x000000000800->0x000000001000 ',
@@ -1008,7 +1045,11 @@ def check_providers(root, pins, collisions, tool, rejection):
                   '        __TEXT (r.x) 0x000000005000->0x000000006000 ', shared)
     binds = rows('<tesseract/bind#0> -> 0x1000 (libz.1.dylib/_private)',
                  'fixup: *0x000000001100 = 0x000000001000 <tesseract/bind#0>')
-    trace_ok = blocks + binds + rows('<libleptonica.6.dylib/bind#1> -> 0x2010 (liblzma.5.dylib/_private)')
+    trace_ok = startup + blocks + binds + rows(
+        '<libleptonica.6.dylib/bind#1> -> 0x2010 (liblzma.5.dylib/_private)')
+    surprise = rows('private 0x1000 /private _private')
+    orphan = rows('        __DATA (rw.) 0x000000002000->0x000000003000')
+    before_xz = rows(f'Mapping {xz}')
     packaged = ('libleptonica.6.dylib->liblzma.5.dylib packaged=1 system=0 unknown=0,'
                 'main->libz.1.dylib packaged=1 system=0 unknown=0')
     complete = packaged + '; complete bindings'
@@ -1030,6 +1071,14 @@ def check_providers(root, pins, collisions, tool, rejection):
         require(commands == [sandbox + [main, 'stdin']], 'unexpected recognition diagnostic')
         for trace, result, summary in (
             (trace_ok, 0, complete),
+            (trace_ok.replace(b'libz.1.dylib/_private', b'libz.1.dylib+0x00000020'), 0, complete),
+            (trace_ok + rows('Mapping the shared cache system wide', 'mapped dyld cache file system wide',
+                             'mapped cache does not contain dynamic config data',
+                             'mapped dyld cache file private to process (/private/cache):',
+                             'Setting up kernel page-in linking for subcache 0',
+                             '__map_with_linking_np(subcache 0) failed, falling back to linking in-process',
+                             "looking for weak-def symbol '_private':", "  using non-weak '_private' in /private"),
+             0, complete),
             (b'ordinary stderr\n' * 70000 + trace_ok + binds, 0,
              complete.replace('libz.1.dylib packaged=1', 'libz.1.dylib packaged=2')),
             (trace_ok + rows(f'Setting up kernel page-in linking for {z}',
@@ -1048,17 +1097,29 @@ def check_providers(root, pins, collisions, tool, rejection):
                                 for i in range(1, 7)) + incomplete),
             (trace_ok.replace(b'libleptonica.6.dylib', b'libz.1.dylib'), 0,
              'ambiguous:libz.1.dylib->liblzma.5.dylib packaged=1 system=0 unknown=0,' + packaged.split(',')[1] + incomplete),
-            *((bad, 0, 'unavailable') for bad in (
-                trace_ok.replace(b'000000004000', b'000000001FFF'), trace_ok.replace(b'(r.x)', b'(bad)'),
-                trace_ok.replace(b'Mapping ', b'Kernel mapped '), trace_ok.replace(b'0x2010', b'0x2010\x7f'),
-                trace_ok.replace(b'/usr/lib/libz', b'/usr/lib/other/libz'), blocks + trace_ok,
+            (surprise + trace_ok, 0, packaged + incomplete + '; unrecognized=1'),
+            (trace_ok + surprise, 0, packaged + incomplete + '; unrecognized=1'),
+            (trace_ok.replace(before_xz, surprise + orphan + before_xz), 0,
+             packaged + incomplete + '; unrecognized=2'),
+            (trace_ok.replace(before_xz, surprise + before_xz), 0, packaged + incomplete + '; unrecognized=1'),
+            (trace_ok.replace(b'0x2010', b'private'), 0, packaged.split(',')[1] + incomplete + '; unrecognized=1'),
+            (trace_ok.replace(b'000000004000', b'000000001FFF'), 0, 'unavailable: overlapping ranges'),
+            (trace_ok.replace(b'(r.x)', b'(bad)'), 0, 'unavailable: missing mapping'),
+            (trace_ok.replace(b'Mapping ', b'Kernel mapped '), 0, 'unavailable: invalid mapping'),
+            (trace_ok.replace(b'/usr/lib/libz', b'/usr/lib/other/libz'), 0, 'unavailable: missing mapping'),
+            (blocks + trace_ok, 0, 'unavailable: repeated mapping'),
+            (trace_ok.replace(b'0x000000005000 ', b'0x000000004000 '), 0, 'unavailable: invalid mapping'),
+            *((bad, 0, 'unavailable: framing') for bad in (
                 trace_ok[:-1], trace_ok + b'prefix' + binds, trace_ok.replace(b'_private', b'_pri\tvate'),
-                trace_ok.replace(b'_private', b'dyld[8]: private'), trace_ok.replace(b'0x2010', b'private'),
-                trace_ok.replace(b'0x000000005000 ', b'0x000000004000 '))),
-            (trace_ok.replace(b'tesseract/bind', b'0xdeadbeef/bind'), 0,
-             packaged.replace('main->', 'other:1->') + incomplete),
-            *((trace_ok, failure, 'unavailable') for failure in
-              ('changed', 'limit', 'oversize', 'failure', subprocess.TimeoutExpired('private', 20))),
+                trace_ok.replace(b'_private', b'dyld[8]: private'), trace_ok.replace(b'0x2010', b'0x2010\x7f'),
+                trace_ok + b'\xff', trace_ok + b'dyld[9]: private\n')),
+            *((trace_ok.replace(b'tesseract/bind', source + b'/bind'), 0,
+               packaged.replace('main->', 'other:1->') + incomplete) for source in (b'0xdeadbeef', b'Private Name')),
+            (trace_ok, 'changed', 'unavailable: image'),
+            (trace_ok, 'limit', 'unavailable: limit'),
+            (trace_ok, 'oversize', 'unavailable: limit'),
+            *((trace_ok, failure, 'unavailable: launch') for failure in
+              ('failure', OSError('private'), subprocess.TimeoutExpired('private', 20))),
         ):
             commands = []
             try:
