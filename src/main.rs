@@ -413,7 +413,7 @@ fn run(cli: &Cli) -> Result<()> {
             use milton::RuleChange::*;
 
             let report = std::env::current_exe()
-                .map_err(|_| milton::RuleDiffError::Old(milton::RuleError::RuleFailed))
+                .map_err(|_| milton::RuleDiffError::Input(milton::RuleError::RuleFailed))
                 .and_then(|executable| milton::diff_rule_files(&executable, input, from, to))
                 .unwrap_or_else(|error| rule_error(cli, "diff", error.code(), error));
             if cli.json {

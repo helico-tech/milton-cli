@@ -225,6 +225,12 @@ fn library_preview_reports_the_exact_source_revision_separately() {
     );
     let abstained = milton::preview_rule(milton, &input, b"return nil").unwrap();
     assert!(abstained.preview.proposal.is_none());
+    let text = context("synthetic letter").to_string();
+    let changed = milton::preview_rule(milton, &text, RULE.as_bytes()).unwrap();
+    assert!(changed.preview.proposal.is_none());
+    assert_ne!(changed.preview.input_revision, first.preview.input_revision);
+    assert_eq!(changed.rule_revision, first.rule_revision);
+    assert_eq!(changed.runtime_revision, first.runtime_revision);
     assert_eq!(
         milton::preview_rule(milton, "invalid secret input", b"error('secret rule')"),
         Err(milton::RuleError::InvalidInput)
@@ -356,7 +362,7 @@ fn deadline_stops_work_in_a_single_native_pattern_call() {
     fs::write(root.path().join("rule.lua"), SLOW_PATTERN).unwrap();
     let start = Instant::now();
     assert_error(preview(root.path()), "limit_exceeded");
-    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert!(start.elapsed() >= Duration::from_secs(5));
 }
 
 #[test]
@@ -376,7 +382,7 @@ fn rule_child_stops_a_slow_pattern_without_the_preview_parent() {
             .stderr(Stdio::piped()),
         |_| {},
     );
-    assert!(start.elapsed() >= Duration::from_secs(3));
+    assert!(start.elapsed() >= Duration::from_secs(6));
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty() && output.stderr.is_empty());
     assert_eq!(snapshot(root.path()), before);

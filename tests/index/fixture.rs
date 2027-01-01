@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-pub const TIMEOUT: Duration = Duration::from_secs(5);
+pub const TIMEOUT: Duration = Duration::from_secs(20);
 
 // Keep ownership through every assertion and timeout, including nested contenders.
 struct KillOnDrop(Option<Child>);

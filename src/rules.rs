@@ -122,7 +122,7 @@ const CHILD_LIMITS: Limits = Limits {
     input: INPUT_LIMIT + 1 + RULE_LIMIT,
     stdout: CANDIDATE_LIMIT,
     stderr: 0,
-    time: Duration::from_secs(2),
+    time: Duration::from_secs(5),
 };
 
 #[doc(hidden)]
