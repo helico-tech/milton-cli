@@ -49,20 +49,25 @@ fn each_work_command_in_text_and_json() {
             (
                 "edit",
                 &["1", "--title", "Collect", "--clear-due"],
-                "Recorded work #1 version 2.",
+                "Recorded work #1 version 2 (open): \"Collect\".",
                 "open",
             ),
             (
                 "done",
                 &["1", "--note", "Received"],
-                "Recorded work #1 version 3.",
+                "Recorded work #1 version 3 (done): \"Collect\".",
                 "done",
             ),
-            ("reopen", &["1"], "Recorded work #1 version 4.", "open"),
+            (
+                "reopen",
+                &["1"],
+                "Recorded work #1 version 4 (open): \"Collect\".",
+                "open",
+            ),
             (
                 "drop",
                 &["1", "--note", "Not needed"],
-                "Recorded work #1 version 5.",
+                "Recorded work #1 version 5 (dropped): \"Collect\".",
                 "dropped",
             ),
         ] {
@@ -83,7 +88,7 @@ fn each_work_command_in_text_and_json() {
         let show = run(&f, "show", &["1"], json_mode);
         let open = run(&f, "list", &[], json_mode);
         let all = run(&f, "list", &["--all"], json_mode);
-        let repeat = run(&f, "drop", &["1", "--note", "Not a new version"], json_mode);
+        let repeat = run(&f, "drop", &["1", "--note", " Not needed "], json_mode);
         if json_mode {
             assert_eq!(history[0]["title"], "Café");
             assert_eq!(history[0]["party"], "Example Co");
@@ -124,6 +129,37 @@ fn each_work_command_in_text_and_json() {
         assert_eq!(run(&f, "show", &["1"], json_mode), show);
         assert_eq!(snapshot(&archive), before);
     }
+}
+
+#[test]
+fn a_later_note_is_kept_and_text_prints_as_typed() {
+    let f = fixture();
+    f.valid("init");
+    f.success("refresh", &[]);
+    let title = "--title=-50% \"off\" 👨\u{200d}👩\u{200d}👧 हिन्दी";
+    run(&f, "add", &["--kind", "task", title], false);
+    run(&f, "done", &["1", "--note", "Received by post"], false);
+    run(&f, "done", &["1"], false);
+    run(&f, "done", &["1", "--note", "See folder B"], false);
+    let shown = "\"-50% \\\"off\\\" 👨\u{200d}👩\u{200d}👧 हिन्दी\"";
+    let history = run(&f, "show", &["1"], false);
+    let lines: Vec<_> = history.lines().collect();
+    assert_eq!(lines.len(), 3);
+    assert!(lines.iter().all(|line| line.contains(shown)), "{history}");
+    assert!(lines[1].ends_with("(note: \"Received by post\")"));
+    assert!(lines[2].contains(" done task") && lines[2].ends_with("(note: \"See folder B\")"));
+    assert!(matches!(
+        add_work(
+            &f.workspace,
+            &f.binding,
+            &f.state,
+            WorkKind::Task,
+            " \u{200b}\u{feff} ",
+            None,
+            None
+        ),
+        Err(milton::IndexError::InvalidWorkText)
+    ));
 }
 
 #[test]

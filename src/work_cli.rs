@@ -166,11 +166,19 @@ pub(super) fn run(cli: &Cli, command: &Work) -> anyhow::Result<()> {
         } else {
             writeln!(
                 out,
-                "Recorded work #{} version {}.",
-                item.number, item.version
+                "Recorded work #{} version {} ({}): {}.",
+                item.number,
+                item.version,
+                item.state.as_str(),
+                quoted(&item.title)
             )
         }
     })
+}
+
+/// Quote owner text so it can't be confused with labels. Recorded text has no control characters.
+fn quoted(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 fn listing(
@@ -188,16 +196,15 @@ fn listing(
                 write!(out, "v{} {} ", item.version, item.recorded_at)?;
             }
             write!(out, "{} {}", item.state.as_str(), item.kind.as_str())?;
-            // Quote owner text so it can't be confused with labels or delimiters.
             if let Some(due) = item.due {
                 write!(out, " due {}", due.as_str())?;
             }
-            write!(out, ": {:?}", item.title)?;
+            write!(out, ": {}", quoted(&item.title))?;
             if let Some(party) = item.party {
-                write!(out, " (party: {party:?})")?;
+                write!(out, " (party: {})", quoted(&party))?;
             }
             if history && let Some(note) = item.note {
-                write!(out, " (note: {note:?})")?;
+                write!(out, " (note: {})", quoted(&note))?;
             }
             writeln!(out)?;
         }

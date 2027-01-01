@@ -378,7 +378,7 @@ run work reopen 1
 run work show 1
 ```
 
-The list shows only open items unless you pass `--all`; dates sort earliest first, followed by undated items. Edit can set or clear (`--clear-party`, `--clear-due`) optional fields. Show lists every version with its UTC recording time, current last. Repeating a change with no effect adds no version. Text is trimmed and normalized to NFC (one nonempty line of up to 1024 UTF-8 bytes, without controls). Use `--json` for current items from list, a version history from show, or `changed` plus the current `item` from add and changes. Work is not indexed for search; protect the index and its backups.
+The list shows only open items unless you pass `--all`; dates sort earliest first, followed by undated items. Edit can set or clear (`--clear-party`, `--clear-due`) optional fields. Show lists every version with its UTC recording time, current last. Repeating a change with no effect adds no version; a new note does, even if the state stays the same. Write text that starts with a dash as `--title="-50% discount"`. Text is trimmed and normalized to NFC (one nonempty line of up to 1024 UTF-8 bytes, without controls). Use `--json` for current items from list, a version history from show, or `changed` plus the current `item` from add and changes. Work is not indexed for search; protect the index and its backups.
 
 ## Development
 

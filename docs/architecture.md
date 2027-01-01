@@ -22,7 +22,7 @@ Schema 4 adds one pending synthetic sidecar append, independent of generations, 
 
 ### Administrative work
 
-Schema 11 adds one append-only table in the private index under [ADR 0001](adr/0001-split-record-authority.md). Each row is a complete item version, with a permanent increasing number, immutable kind and UTC recording time. The highest version is current; lower versions remain available in order. Notes describe state changes, not standing item fields. Changes without effect succeed without inserting a row. Refresh and rebuild leave every version alone.
+Schema 11 adds one append-only table in the private index under [ADR 0001](adr/0001-split-record-authority.md). Each row is a complete item version, with a permanent increasing number, immutable kind and UTC recording time. The highest version is current; lower versions remain available in order. Notes belong to one version, not to the standing item fields; a new note adds a version even when the state stays the same. Changes without effect succeed without inserting a row. Refresh and rebuild leave every version alone.
 
 `work list` and `work show` use the shared store guards. Add and changes take exclusive guards and record a single version in an immediate transaction; `index recover` handles interrupted commits. Work verifies the storage binding (including its marker), but does not scan the archive, open documents or change archive files. It does not rely on the current snapshot and can run when a filing or mail import is unfinished, subject to the same locks and journal checks.
 

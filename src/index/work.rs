@@ -183,7 +183,10 @@ fn text(value: &str) -> Result<String> {
     )) {
         return Err(IndexError::InvalidWorkText);
     }
-    let normalized: String = value.trim().nfc().take(LIMIT + 1).collect();
+    let trimmed = value.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, '\u{200b}' | '\u{2060}' | '\u{feff}')
+    });
+    let normalized: String = trimmed.nfc().take(LIMIT + 1).collect();
     if normalized.is_empty() || normalized.len() > LIMIT {
         return Err(IndexError::InvalidWorkText);
     }
@@ -339,7 +342,7 @@ pub fn show_work(
     })
 }
 
-/// Append a new version only if an editable field or state changes.
+/// Append a new version only if a field or state changes or a note is new.
 pub fn change_work(
     workspace: &Path,
     binding: &Path,
@@ -378,7 +381,8 @@ pub fn change_work(
                 note.map(text).transpose()?
             }
         };
-        if item == prior {
+        // A new note is worth a version, even if the item itself stays the same.
+        if item == prior && (note.is_none() || note == prior.note) {
             return Ok(WorkUpdate {
                 changed: false,
                 item,
