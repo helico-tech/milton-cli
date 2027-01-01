@@ -1,6 +1,6 @@
 # Offline OCR and a pixels-only fixture
 
-**Recommendation:** qualify the ordinary compiled Milton CLI with native Tesseract 5, one pinned English `tessdata_fast` model, and a generated single-page binary PGM. Run one required rehearsal per existing native CI target. This is a research result, not a supported OCR command or authority to provision, integrate or run it. No engine or model was retrieved or executed for this research.
+**Research scope:** this note proposed a native Tesseract 5 rehearsal with pinned English `tessdata_fast` and generated single-page binary PGM images. No engine or model was retrieved or executed for this research. The separate [hosted qualification](../../scripts/ocr/README.md#what-counts) covers two fixed synthetic P5 images and debug qualification builds only, not ordinary builds or live use.
 
 ## Candidate and evidence
 
@@ -70,9 +70,9 @@ Both files have header `P5\n312 104\n255\n`, then 32,448 bytes of `0x00`/`0xff` 
 
 Local fixture evidence (macOS ARM64): two independent Python processes produced identical bytes for each variant and different bytes between variants. A separate parser checked header, size, pixel values, white margins and absence of either literal token. `file` identified both as raw 312 × 104 Netpbm greymaps and `shasum -a 256` produced the table above. No generated files were retained.
 
-## Smallest required CI rehearsal after approval
+## CI rehearsal design
 
-Use one ordinary compiled Milton binary in one required step on each target, only generated disposable verified workspaces and private state. A missing/wrong-architecture engine, unapproved build/model, absent runner, missing assertions or skipped/zero-test receipt is a failing gate; no fallback to simulated output. Keep fixture generation, fixed expected tokens, and structured assertions outside the adapter. Use the same reviewed real adapter and engine for qualification as the synthetic CLI workflow, with no test-only path that directly writes OCR state.
+Use one compiled debug qualification build of Milton in a required step on each target, with only generated disposable verified workspaces and private state. A missing/wrong-architecture engine, unapproved build/model, absent runner, missing assertions or skipped/zero-test receipt is a failing gate; no fallback to simulated output. Keep fixture generation, fixed expected tokens, and structured assertions outside the adapter. Use the same reviewed real adapter and engine for qualification as the synthetic CLI workflow, with no test-only path that directly writes OCR state.
 
 1. Capture the compiled CLI baseline and pin the open original's file identity before doing any OCR. Independently check the generator, prove neither token is indexed after ordinary refresh, and include a separate path or sidecar witness term to prove ordinary search works. No OCR hits or derived provenance should exist yet.
 2. On the explicit current original, use a controlled unavailable-model failure (one isolated provisioning control, no mutation to the archive). Once the source is selected and an attempt is recorded, missing approved model bytes must give a sanitized failed attempt and no OCR hit. Restore the **same approved** model bytes outside the workspace and explicitly retry the same source observation. The successful retry must be a distinct linked attempt, preserve the first status, pin the actual input digest and approved revisions, and publish exactly one distinct OCR hit for `PAPER` with correct provenance and no path or sidecar match. The intentional absence must not satisfy the successful provisioning/engine-execution gate. Test doubles can cover nonzero engine exit, hangs and invalid/excess output without weakening real provisioning or input validation.
@@ -81,7 +81,7 @@ Use one ordinary compiled Milton binary in one required step on each target, onl
 
 A receipt should show that independent structured assertions ran for the target/revision, including failure, retry, real recognition, alternate pixels and preservation. Report only synthetic evidence and provisioning revisions, not process dumps or captured streams. No upload of fixtures or derived state is required. Test doubles are for Milton's behaviour and cannot fulfill the OCR receipt or establish trust in runtime executables or models.
 
-**Scope and limits.** This research does not authorise installation, model retrieval, redistribution or live-data access. Review provisioning sources, revisions and the execution boundary before adding a CI step. Separate provisioning from offline execution and stop if any pin or boundary cannot be verified. This document does not establish native compatibility, model integrity, recognition accuracy or network isolation.
+**Scope and limits.** This research does not authorise installation, model retrieval, redistribution or live-data access. Review provisioning sources, revisions and the execution boundary before changing the CI rehearsal. Separate provisioning from offline execution and stop if any pin or boundary cannot be verified. This document does not establish native compatibility, model integrity, recognition accuracy or network isolation.
 
 [manual-mac]: https://github.com/tesseract-ocr/tesseract/blob/fd17c671c51d6f752f5497345b8cd789297042a6/doc/tesseract.1.asc
 [manual-linux]: https://github.com/tesseract-ocr/tesseract/blob/8ee020e14cf5be4e3f0e9beb09b6b050a1871854/doc/tesseract.1.asc
