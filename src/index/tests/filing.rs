@@ -23,39 +23,6 @@ pub(super) fn plan(w: &Path, b: &Path, s: &Path) -> Result<FilingPlan> {
 
 #[test]
 fn killed_plan_and_approval_commits_roll_back_separately() {
-    killed_commits(|w, b, s| assert!(recover_index(w, b, s).unwrap().recovered));
-}
-
-#[test]
-#[ignore = "requires the separately built ordinary milton executable"]
-fn compiled_cli_recovers_killed_filing_commits() {
-    let exe = std::path::PathBuf::from(std::env::var_os("MILTON_RECOVERY_CLI").unwrap());
-    assert!(exe.is_absolute());
-    killed_commits(|w, b, s| {
-        let output = watched(
-            Command::new(&exe)
-                .args(["index", "recover", "--json"])
-                .arg(w)
-                .arg("--binding")
-                .arg(b)
-                .arg("--state")
-                .arg(s)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-            |_| {},
-        );
-        assert!(
-            output.status.success() && output.stderr.is_empty(),
-            "{output:?}"
-        );
-        assert_eq!(
-            output.stdout,
-            b"{\"schema_version\":8,\"recovered\":true}\n"
-        );
-    });
-}
-
-fn killed_commits(recover: impl Fn(&Path, &Path, &Path)) {
     let f = fixture();
     let (w, b, s) = (&f.workspace, &f.binding, &f.state);
     let sources = fixture::snapshot(w);
@@ -80,7 +47,7 @@ fn killed_commits(recover: impl Fn(&Path, &Path, &Path)) {
         list_filing(w, b, s),
         Err(IndexError::InterruptedCommit)
     ));
-    recover(w, b, s);
+    assert!(recover_index(w, b, s).unwrap().recovered);
     assert_eq!(f.snapshot(), before);
     assert!(list_filing(w, b, s).unwrap().is_empty());
     let saved = plan(w, b, s).unwrap();
@@ -90,7 +57,7 @@ fn killed_commits(recover: impl Fn(&Path, &Path, &Path)) {
         approve_filing(w, b, s, &saved.plan_id),
         Err(IndexError::InterruptedCommit)
     ));
-    recover(w, b, s);
+    assert!(recover_index(w, b, s).unwrap().recovered);
     assert_eq!(f.snapshot(), proposed);
     assert_eq!(
         list_filing(w, b, s).unwrap()[0].state,

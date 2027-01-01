@@ -37,8 +37,14 @@ impl Filing {
     }
 
     fn cli(&self, action: &str) -> Command {
+        let mut cmd = self.command(action);
+        cmd.arg("--json");
+        cmd
+    }
+
+    fn command(&self, action: &str) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_milton"));
-        cmd.args(["filing", action, "--json"])
+        cmd.args(["filing", action])
             .arg(&self.f.workspace)
             .arg("--binding")
             .arg(&self.f.binding)
@@ -251,6 +257,36 @@ fn listing_is_ordered_and_checks_only_generation_for_staleness() {
 }
 
 #[test]
+fn plain_list_shows_empty_state_and_escapes_move_paths() {
+    let f = fixture();
+    let archive = f.workspace.join("archive");
+    for suffix in ["", ".md"] {
+        fs::rename(
+            archive.join(format!("nota.pdf{suffix}")),
+            archive.join(format!("nota\t.pdf{suffix}")),
+        )
+        .unwrap();
+    }
+    let filing = Filing::new(f, "return 'invoice'");
+    let text = || {
+        let out = filing.command("list").output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(text(), "No filing plans.\n");
+    let plan = report(&mut filing.plan());
+    let id = plan["plan_id"].as_str().unwrap();
+    let line = |state| format!("{state} {id} nota\\t.pdf -> invoice/nota\\t.pdf\n");
+    assert_eq!(text(), line("proposed"));
+    report(&mut filing.approve(&plan));
+    assert_eq!(text(), line("approved"));
+    filing.f.success("refresh", &[]);
+    let before = filing.f.snapshot();
+    assert_eq!(text(), line("stale"));
+    assert_eq!(filing.f.snapshot(), before);
+}
+
+#[test]
 fn refuses_missing_or_unsafe_sources_and_unpublished_occurrences() {
     let mut filing = Filing::new(fixture(), "return 'invoice'");
     let original = filing.f.workspace.join("archive/nota.pdf");
@@ -262,8 +298,8 @@ fn refuses_missing_or_unsafe_sources_and_unpublished_occurrences() {
         let before = filing.f.snapshot();
         reject(
             &mut filing.plan(),
-            "invalid_index_source",
-            "index operation failed: invalid_index_source",
+            "document_changed",
+            "The document is missing or changed since the last refresh. Run `milton index refresh`.",
         );
         assert_eq!(filing.f.snapshot(), before);
     };
@@ -318,23 +354,29 @@ fn refuses_destinations_occupied_by_either_file_and_unsafe_category_folders() {
     reject_conflict();
     fs::remove_file(&dir).unwrap();
     fs::create_dir(&dir).unwrap();
-    let empty = filing.f.snapshot();
-    reject(
-        &mut filing.approve(&plan),
-        "stale_plan",
-        "Filing plan is stale. Review a new plan.",
-    );
-    assert_eq!(filing.f.snapshot(), empty);
+    let plan_with_folder = report(&mut filing.plan());
+    assert_eq!(plan["create_category"], true);
+    assert_eq!(plan_with_folder["create_category"], false);
     for name in ["nota.pdf", "nota.pdf.md"] {
         symlink("missing", dir.join(name)).unwrap();
         reject_conflict();
         fs::remove_file(dir.join(name)).unwrap();
     }
+    let empty = snapshot(&filing.f.workspace);
+    assert_eq!(
+        report(&mut filing.approve(&plan)),
+        json!({"plan_id":plan["plan_id"]})
+    );
+    assert_eq!(snapshot(&filing.f.workspace), empty);
     fs::remove_dir(&dir).unwrap();
+    assert_eq!(
+        report(&mut filing.approve(&plan_with_folder)),
+        json!({"plan_id":plan_with_folder["plan_id"]})
+    );
     assert_eq!(snapshot(&filing.f.workspace), initial);
     assert_eq!(
         report(&mut filing.cli("list")),
-        json!([{"state":"proposed","plan":plan}])
+        json!([{"state":"approved","plan":plan},{"state":"approved","plan":plan_with_folder}])
     );
 }
 
@@ -459,8 +501,8 @@ fn a_current_successful_extraction_supersedes_snapshot_markdown() {
     let before = f.snapshot();
     reject(
         &mut filing.plan(),
-        "invalid_index_source",
-        "index operation failed: invalid_index_source",
+        "document_changed",
+        "The document is missing or changed since the last refresh. Run `milton index refresh`.",
     );
     assert_eq!(f.snapshot(), before);
 }
@@ -504,7 +546,7 @@ fn library_rechecks_original_and_notes_after_running_the_rule_child() {
             },
         )
         .unwrap_err();
-        assert_eq!(error.code(), "invalid_index_source");
+        assert_eq!(error.code(), "document_changed");
         assert!(!replacement.exists());
         assert_eq!(report(&mut filing.cli("list")), json!([]));
         assert_eq!(fs::read(f.db()).unwrap(), database);

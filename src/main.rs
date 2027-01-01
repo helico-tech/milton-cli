@@ -520,7 +520,32 @@ fn run(cli: &Cli) -> Result<()> {
             return Ok(());
         }
         Command::Filing(Filing::List(p)) => {
-            return evidence(cli, milton::list_filing(&p.workspace, &p.binding, &p.state));
+            let plans = index_result(cli, milton::list_filing(&p.workspace, &p.binding, &p.state))?;
+            if cli.json {
+                return print_evidence(cli, plans);
+            }
+            write_report(cli, |out| {
+                if plans.is_empty() {
+                    return writeln!(out, "No filing plans.");
+                }
+                for entry in plans {
+                    let state = match entry.state {
+                        milton::FilingState::Proposed => "proposed",
+                        milton::FilingState::Approved => "approved",
+                        milton::FilingState::Stale => "stale",
+                    };
+                    let file = &entry.plan.evidence.original;
+                    writeln!(
+                        out,
+                        "{state} {} {} -> {}",
+                        entry.plan.plan_id,
+                        file.from.escape_debug(),
+                        file.to.escape_debug()
+                    )?;
+                }
+                Ok(())
+            });
+            return Ok(());
         }
         Command::Rule(Rule::Preview { input, rule }) => {
             let report = std::env::current_exe()

@@ -154,9 +154,7 @@ pub fn plan_filing(
         tx.execute("INSERT INTO filing_plans(plan_id,evidence) VALUES (?,?) ON CONFLICT(plan_id) DO NOTHING", (&plan_id, &body))?;
         recheck()?;
         source.recheck(verified)?;
-        if source.free_destination(verified, &evidence.category)? != create_category {
-            return Err(IndexError::DestinationConflict);
-        }
+        source.free_destination(verified, &evidence.category)?;
         commit(tx, "filing_plan")?;
         Ok(Some(FilingPlan { plan_id, evidence }))
     })
@@ -196,16 +194,12 @@ pub fn approve_filing(
         if !source.context.categories.contains(&e.category) {
             return Err(IndexError::Database);
         }
-        let moves = source.moves(verified, &e.category).map_err(stale)?;
+        let (_, original, sidecar) = source.moves(verified, &e.category).map_err(stale)?;
         let revision = source
             .context
             .revision()
             .map_err(|_| IndexError::Database)?;
-        if moves.0 != e.create_category
-            || moves.1 != e.original
-            || moves.2 != e.sidecar
-            || revision != e.input_revision
-        {
+        if original != e.original || sidecar != e.sidecar || revision != e.input_revision {
             return Err(IndexError::StalePlan);
         }
         tx.execute(
@@ -214,13 +208,9 @@ pub fn approve_filing(
         )?;
         recheck()?;
         source.recheck(verified).map_err(stale)?;
-        if source
+        source
             .free_destination(verified, &e.category)
-            .map_err(stale)?
-            != e.create_category
-        {
-            return Err(IndexError::StalePlan);
-        }
+            .map_err(stale)?;
         commit(tx, "filing_approval")?;
         Ok(FilingApproval {
             plan_id: plan.plan_id,
@@ -251,7 +241,7 @@ fn stale(error: IndexError) -> IndexError {
     match error {
         IndexError::StaleGeneration
         | IndexError::OccurrenceNotPresent
-        | IndexError::Source
+        | IndexError::DocumentChanged
         | IndexError::Rule(RuleError::InvalidInput)
         | IndexError::AlreadyFiled
         | IndexError::DestinationConflict => IndexError::StalePlan,
@@ -361,7 +351,7 @@ impl Source {
         id: &OccurrenceId,
         categories: Vec<String>,
     ) -> Result<Self> {
-        use IndexError::Source as InvalidSource;
+        use IndexError::DocumentChanged as InvalidSource;
         if generation(db)? != *expected {
             return Err(IndexError::StaleGeneration);
         }
@@ -427,7 +417,7 @@ impl Source {
     }
 
     fn recheck(&self, verified: &storage::Verified) -> Result<()> {
-        use IndexError::Source as InvalidSource;
+        use IndexError::DocumentChanged as InvalidSource;
         let dir = parent(verified, &self.relative).ok_or(InvalidSource)?;
         let file_matches = |name, expected| {
             named_file(&dir, name).is_some_and(|(_, stat)| baseline::unchanged(expected, &stat))

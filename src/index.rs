@@ -44,6 +44,7 @@ pub enum IndexError {
     AppendConflict,
     Rule(crate::RuleError),
     StalePlan,
+    DocumentChanged,
     PlanNotFound,
     AlreadyFiled,
     DestinationConflict,
@@ -74,6 +75,7 @@ impl IndexError {
             Self::AppendConflict => "append_conflict",
             Self::Rule(e) => e.code(),
             Self::StalePlan => "stale_plan",
+            Self::DocumentChanged => "document_changed",
             Self::PlanNotFound => "plan_not_found",
             Self::AlreadyFiled => "already_filed",
             Self::DestinationConflict => "destination_conflict",
@@ -94,6 +96,7 @@ impl std::fmt::Display for IndexError {
             }
             Self::Rule(error) => error.fmt(f),
             Self::StalePlan => f.write_str("Filing plan is stale. Review a new plan."),
+            Self::DocumentChanged => f.write_str("The document is missing or changed since the last refresh. Run `milton index refresh`."),
             Self::PlanNotFound => f.write_str("No filing plan matches that ID."),
             Self::AlreadyFiled => f.write_str("The original is already in the category folder."),
             Self::DestinationConflict => {
