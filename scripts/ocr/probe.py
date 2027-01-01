@@ -452,11 +452,11 @@ def binding_targets(trace, images, names):
         match = segment.fullmatch(row)
         if match and (image or page_in):
             start, end = int(match[2], 16), int(match[3], 16)
-            require_binding(page_in == bool(match[4]) and start < end, 'invalid mapping')
+            require_binding(page_in == bool(match[4]) and start <= end, 'invalid mapping')
             if image in images:
                 require_binding(match[1] not in segments, 'repeated mapping')
                 segments.add(match[1])
-                if match[1] not in ('__PAGEZERO', '__LINKEDIT'):
+                if start < end and match[1] not in ('__PAGEZERO', '__LINKEDIT'):
                     ranges.append((start, end, image))
             continue
         image = None
@@ -1033,9 +1033,10 @@ def check_providers(root, pins, collisions, tool, rejection):
                    'set vm.footprint_suspend=1', 'vm.footprint_suspend => -1, errno=2',
                    'looking for weak-def symbol _private', '  using _private from libc++.dylib',
                    '<tesseract/bind#2> -> 0x1000', '<tesseract/bind#3> -> missing-weak-bind')
+    main_text = '        __TEXT (r.x) 0x000000000800->0x000000001000 '
     blocks = rows(f'Kernel mapped {main}',
                   '    __PAGEZERO (...) 0x000000000100->0x000000000900 ',
-                  '        __TEXT (r.x) 0x000000000800->0x000000001000 ',
+                  main_text,
                   f'Mapping {z} (slice offset=0x4000)',
                   '        __TEXT (r.x) 0x000000001000->0x000000002000',
                   f'Mapping {xz}', '        __TEXT (r.x) 0x000000002000->0x000000003000',
@@ -1050,6 +1051,7 @@ def check_providers(root, pins, collisions, tool, rejection):
     surprise = rows('private 0x1000 /private _private')
     orphan = rows('        __DATA (rw.) 0x000000002000->0x000000003000')
     before_xz = rows(f'Mapping {xz}')
+    empty = rows('        __DATA (rw.) 0x000000004100->0x000000004100 ')
     packaged = ('libleptonica.6.dylib->liblzma.5.dylib packaged=1 system=0 unknown=0,'
                 'main->libz.1.dylib packaged=1 system=0 unknown=0')
     complete = packaged + '; complete bindings'
@@ -1071,6 +1073,9 @@ def check_providers(root, pins, collisions, tool, rejection):
         require(commands == [sandbox + [main, 'stdin']], 'unexpected recognition diagnostic')
         for trace, result, summary in (
             (trace_ok, 0, complete),
+            (trace_ok.replace(rows(main_text), rows(main_text) + empty), 0, complete),
+            (trace_ok.replace(rows(shared), empty + rows(shared), 1), 0, complete),
+            (trace_ok.replace(rows(shared), empty * 2 + rows(shared), 1), 0, 'unavailable: repeated mapping'),
             (trace_ok.replace(b'libz.1.dylib/_private', b'libz.1.dylib+0x00000020'), 0, complete),
             (trace_ok + rows('Mapping the shared cache system wide', 'mapped dyld cache file system wide',
                              'mapped cache does not contain dynamic config data',
@@ -1108,7 +1113,8 @@ def check_providers(root, pins, collisions, tool, rejection):
             (trace_ok.replace(b'Mapping ', b'Kernel mapped '), 0, 'unavailable: invalid mapping'),
             (trace_ok.replace(b'/usr/lib/libz', b'/usr/lib/other/libz'), 0, 'unavailable: missing mapping'),
             (blocks + trace_ok, 0, 'unavailable: repeated mapping'),
-            (trace_ok.replace(b'0x000000005000 ', b'0x000000004000 '), 0, 'unavailable: invalid mapping'),
+            (trace_ok.replace(b'0x000000005000 ', b'0x000000004000 '), 0, 'unavailable: missing mapping'),
+            (trace_ok.replace(b'0x000000005000 ', b'0x000000003FFF '), 0, 'unavailable: invalid mapping'),
             *((bad, 0, 'unavailable: framing') for bad in (
                 trace_ok[:-1], trace_ok + b'prefix' + binds, trace_ok.replace(b'_private', b'_pri\tvate'),
                 trace_ok.replace(b'_private', b'dyld[8]: private'), trace_ok.replace(b'0x2010', b'0x2010\x7f'),
