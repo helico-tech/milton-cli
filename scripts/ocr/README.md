@@ -1,12 +1,22 @@
 # Native OCR probe
 
-Only the designated project coordinator may dispatch [Native offline OCR probe](../../.github/workflows/ocr.yml) on reviewed, merged `main`. This is a project rule; the workflow checks the repository and ref, not the operator's identity. This is not an ordinary CI requirement, installation recipe, release artifact or end-to-end Milton qualification. No archive, CLI, credentials, uploads or live-use authority. **Development hosts:** only `python3 -IB scripts/ocr/probe.py check` (synthetic pixels, pin shape, loader traces and inert subprocess doubles; no downloads or native execution). Never spoof runner variables. The environment guard prevents accidents, not a malicious operator.
+Only the designated project coordinator may dispatch [Native offline OCR probe](../../.github/workflows/ocr.yml) on reviewed, merged `main`. This is a project rule; the workflow checks the repository and ref, not the operator's identity. This qualifies only fixed synthetic inputs, not a release, installation or live use. No real archives, credentials or uploads. On development hosts use only the two `check` modes below; never spoof runner variables. The environment guard prevents accidents, not a malicious operator.
 
 ## What counts
 
-Require the same reviewed SHA in all three hosted job logs, successful native steps and `require-all` with three distinct four-match receipts. Record the run URL, SHA and job results; skipped, unavailable or partial matrices are not evidence. Each log identifies package URLs and SHA-256s, host triple, absolute executable and digest, linked package files and digests, version lines, model commit and digest, rejection controls and both [fixture hashes](../../docs/research/ocr.md). The oracle is fixed, not learned: two passes in alternating order, exact `PAPER` then `WATER` each time after strict UTF-8 decoding, CRLF conversion and trimming only space, tab, LF and form feed. A failed raster, version, loader trace or sandbox probe is a stop, not permission to change the expected output.
+For the standalone probe, require the same reviewed SHA in all three hosted job logs, successful native steps and three distinct four-match receipts. The workflow's `require-all` also requires the CLI receipts below. Record the run URL, SHA and job results; skipped, unavailable or partial matrices are not evidence. Each log identifies package URLs and SHA-256s, host triple, absolute executable and digest, linked package files and digests, version lines, model commit and digest, rejection controls and both [fixture hashes](../../docs/research/ocr.md). The oracle is fixed, not learned: two passes in alternating order, exact `PAPER` then `WATER` each time after strict UTF-8 decoding, CRLF conversion and trimming only space, tab, LF and form feed. A failed raster, version, loader trace or sandbox probe is a stop, not permission to change the expected output.
 
 [Hosted run 53114746782](https://github.com/helico-tech/milton-cli/actions/runs/53114746782) at `ea8b7e2a5188f1ecdfbe2bb12526ae60dd22895c` passed `require-all`. The standalone pinned engine recognized both fixed synthetic images twice on each target: macOS ARM64, GNU/Linux ARM64 and GNU/Linux x86-64. The run did not exercise the compiled Milton CLI. Native OCR through the CLI remains unqualified ([#13](https://github.com/helico-tech/milton-cli/issues/13)).
+
+## Compiled CLI rehearsal
+
+After `recognize` on each runner, the workflow prepares locked Rust dependencies online, then builds a fresh debug `milton` offline using independently verified engine-member and model digests. It readmits the pinned runtime before and after the cases. A separate launcher applies the same inherited network denial and 1 MiB per-file limit to every CLI command, with no inherited environment or loader traces. The CLI step reports failures by stage only.
+
+Each generated scan gets a separate private workspace with neutral metadata. The rehearsal checks initial search misses, a missing-model failure with NULL text, refusal of implicit retry, explicit same-pin retry, exact retained text (using the probe's normalization) and public match provenance. With the engine absent it deletes only derived extraction terms, checks that the hit vanishes and rebuild restores it, then refreshes and verifies retirement with history intact. Baseline, doctor, workspace bytes, both indexed locations, the original's held-open identity and store witness must remain unchanged across the checks.
+
+Require `cli_intel=2`, `cli_arm=2` and `cli_apple=2` in the same successful run as the three direct receipts; no skipped or partial result qualifies. Record the reviewed SHA and run URL, never stores or process streams. No hosted CLI result has been recorded yet.
+
+**Development checks:** `python3 -IB scripts/ocr/probe.py check` exercises synthetic fixtures, pins and trace parsing. `python3 -IB scripts/ocr/acceptance.py check` uses a generated double and mocked runner with locked dependencies already cached and Python SQLite 3.43+ with FTS5. Neither check downloads packages or runs real OCR or the network launcher.
 
 ## Provisioning and updates
 
@@ -21,6 +31,8 @@ For an update review the upstream build recipes ([Tesseract](https://github.com/
 3. Run synthetic checks and review before merge. Only the subsequent hosted run can establish artifact availability, ABI compatibility, network enforcement and legibility. No platform substitution.
 
 ## Trust boundary
+
+The CLI step trusts the current stable Rust toolchain from rustup and the crates pinned by `Cargo.lock`. Build scripts run with normal network access; only the `milton` and engine runs are denied network.
 
 Trust the reviewed checkout, publishers, disposable GitHub runner image, compiler, Python, kernel, loader and base OS runtimes (Apple system libraries; Ubuntu glibc and compiler runtimes). These are not reproducible OS images. The probe checks native binary headers, then checks actual dyld or glibc initialization traces for both OCR libraries and rejects unexpected non-system paths on version and every recognition. It compares the exact resolved package paths with the version run and reports them alongside their independently derived member hashes. This is a provenance check for trusted packages, not pre-execution malware detection. There must be no concurrent writers or sensitive files on the runner.
 
