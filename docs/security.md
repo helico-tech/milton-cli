@@ -1,6 +1,6 @@
 # Security boundaries
 
-Workspace bootstrap, read-only inventory, storage verification, explicit synthetic baseline capture and comparison, and synthetic index initialisation, status, refresh, search, rebuild, inspection and document assertions are available today. Verification is separate from inventory and does not provision markers or bindings, repair storage or index files. The proposal, approval and filing controls below are requirements for future features, not guarantees of the current CLI.
+Workspace bootstrap, read-only inventory, storage verification, explicit synthetic baseline capture and comparison, and synthetic index initialisation, status, refresh, search, rebuild, inspection, document assertions and read-only extraction history are available today. Verification is separate from inventory and does not provision markers or bindings, repair storage or index files. The proposal, approval and filing controls below are requirements for future features, not guarantees of the current CLI.
 
 ## Inventory containment
 
@@ -32,7 +32,7 @@ Refresh scans the verified archive handle, excludes the root marker before pairi
 
 Document assertions record what a caller stated about one published generation. They neither authenticate the caller nor grant approval. Inspection exposes historical paths and relationships, even after files disappear. The archive is not consulted to establish presence, identity or continuity: an assertion references snapshot entries and never interprets paired text as instructions.
 
-[Synthetic extraction](architecture.md#extraction-history) stores sensitive derived text in plaintext even after refresh. Protect the search terms, queries, match provenance, journals and backups as well. Retiring a match does not erase the underlying data. Protect the caller's input digest, approved executable, model, their pins and parent directories independently. Keep the installation separate from the workspace and private state. A [configured qualification binary](architecture.md#fixed-native-profile) embeds trusted installation metadata; protect its build inputs and artifacts. Ordinary builds can inspect history but cannot launch extraction. It runs with the caller's privileges: require an offline direct child with no descendants or archive access. Neither its output nor the document supplies paths, configuration, commands or approval.
+[Synthetic extraction](architecture.md#extraction-history) stores sensitive derived text in plaintext even after refresh. Protect the search terms, queries, match provenance, journals and backups as well. Retiring a match does not erase the underlying data. Protect the caller's input digest, approved executable, model, their pins and parent directories independently. Keep the installation separate from the workspace and private state. A [configured qualification binary](architecture.md#fixed-native-profile) embeds trusted installation metadata; protect its build inputs and artifacts. Ordinary builds can inspect history but cannot launch extraction. The OCR child runs with the caller's privileges: require an offline direct child with no descendants or archive access. Neither its output nor the document supplies paths, configuration, commands or approval.
 
 ## Data and access
 
