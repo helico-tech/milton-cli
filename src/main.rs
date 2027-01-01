@@ -37,7 +37,7 @@ enum Command {
     /// Manage a local index for verified synthetic storage.
     #[command(subcommand)]
     Index(Index),
-    /// Preview owner-written filing rules without changing anything.
+    /// Evaluate owner-written filing rules without changing anything.
     #[command(subcommand)]
     Rule(Rule),
     #[command(name = milton::RULE_CHILD_COMMAND, hide = true)]
@@ -132,6 +132,18 @@ enum Rule {
         #[arg(long, value_name = "RULE_LUA")]
         rule: PathBuf,
     },
+    /// Compare two rules against the same explicit synthetic observation.
+    Diff {
+        /// Version 2 observation JSON.
+        #[arg(long, value_name = "INPUT_JSON")]
+        input: PathBuf,
+        /// Old owner-written Lua source.
+        #[arg(long, value_name = "OLD_LUA")]
+        from: PathBuf,
+        /// New owner-written Lua source.
+        #[arg(long, value_name = "NEW_LUA")]
+        to: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -151,6 +163,13 @@ fn json_error(code: &str, message: String, status: i32) -> ! {
         serde_json::json!({"error": {"code": code, "message": message}}),
         status,
     );
+}
+
+fn rule_error(cli: &Cli, action: &str, code: &str, error: impl std::fmt::Display) -> ! {
+    if cli.json {
+        json_error(code, error.to_string(), 1);
+    }
+    fail(format_args!("Rule {action} failed ({code}): {error}"), 1);
 }
 
 fn main() -> Result<()> {
@@ -370,17 +389,10 @@ fn run(cli: &Cli) -> Result<()> {
             return Ok(());
         }
         Command::Rule(Rule::Preview { input, rule }) => {
-            let result = std::env::current_exe()
+            let report = std::env::current_exe()
                 .map_err(|_| milton::RuleError::RuleFailed)
-                .and_then(|executable| milton::preview_rule_files(&executable, input, rule));
-            let report = match result {
-                Err(error) if cli.json => json_error(error.code(), error.to_string(), 1),
-                Err(error) => fail(
-                    format_args!("Rule preview failed ({}): {error}", error.code()),
-                    1,
-                ),
-                Ok(report) => report,
-            };
+                .and_then(|executable| milton::preview_rule_files(&executable, input, rule))
+                .unwrap_or_else(|error| rule_error(cli, "preview", error.code(), error));
             if cli.json {
                 return print_evidence(cli, report);
             }
@@ -394,6 +406,26 @@ fn run(cli: &Cli) -> Result<()> {
                     proposal.sha256
                 ),
                 None => writeln!(out, "Rule suggests nothing."),
+            });
+            return Ok(());
+        }
+        Command::Rule(Rule::Diff { input, from, to }) => {
+            use milton::RuleChange::*;
+
+            let report = std::env::current_exe()
+                .map_err(|_| milton::RuleDiffError::Input(milton::RuleError::RuleFailed))
+                .and_then(|executable| milton::diff_rule_files(&executable, input, from, to))
+                .unwrap_or_else(|error| rule_error(cli, "diff", error.code(), error));
+            if cli.json {
+                return print_evidence(cli, report);
+            }
+            let old = report.from.category().unwrap_or("no suggestion");
+            let new = report.to.category().unwrap_or("no suggestion");
+            write_report(cli, |out| match report.kind {
+                Unchanged => writeln!(out, "Unchanged: {new}"),
+                Added => writeln!(out, "Added: {new}"),
+                Removed => writeln!(out, "Removed: {old}"),
+                Changed => writeln!(out, "Changed: {old} -> {new}"),
             });
             return Ok(());
         }

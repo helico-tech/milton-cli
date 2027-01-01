@@ -25,6 +25,14 @@ impl Drop for KillOnDrop {
 }
 
 pub fn watched(command: &mut Command, interact: impl FnOnce(&mut Child)) -> Output {
+    watched_for(TIMEOUT, command, interact)
+}
+
+pub fn watched_for(
+    limit: Duration,
+    command: &mut Command,
+    interact: impl FnOnce(&mut Child),
+) -> Output {
     use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
     let mut guard = KillOnDrop(Some(command.spawn().unwrap()));
     let child = guard.0.as_mut().unwrap();
@@ -41,7 +49,7 @@ pub fn watched(command: &mut Command, interact: impl FnOnce(&mut Child)) -> Outp
     });
     assert!(
         receive
-            .recv_timeout(TIMEOUT)
+            .recv_timeout(limit)
             .unwrap_or_else(|e| panic!("child {command:?} did not exit: {e}"))
             .unwrap()
     );

@@ -1,15 +1,28 @@
 use std::fs;
-use std::os::unix::fs::symlink;
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use rustix::process::Signal;
 use serde_json::{Value, json};
+
+#[path = "index/fixture.rs"]
+#[allow(dead_code)]
+mod storage_fixture;
+use storage_fixture::{snapshot, watched_for};
 
 const MILTON: &str = env!("CARGO_BIN_EXE_milton");
 const RULE: &str = r#"if input.text:find("invoice", 1, true) then return "invoice" end"#;
+const NEW_RULE: &str = r#"if input.text:find("invoice", 1, true) then return "statement" end"#;
+const PREVIEW_ARGS: &[&str] = &["--input", "input.json", "--rule", "rule.lua"];
+const DIFF_ARGS: &[&str] = &[
+    "--input",
+    "input.json",
+    "--from",
+    "rule.lua",
+    "--to",
+    "new.lua",
+];
 const SLOW_PATTERN: &str =
     "local match = ('a'):rep(100):match('a*a*a*a*a*a*a*a*a*a*b'); return nil";
 
@@ -25,20 +38,47 @@ fn context(text: &str) -> Value {
     })
 }
 
-fn run(root: &Path, args: &[&str]) -> Output {
-    Command::new(MILTON)
+// Rule children may run for six seconds, longer than the shared guard allows.
+fn watched(command: &mut Command, interact: impl FnOnce(&mut Child)) -> Output {
+    watched_for(Duration::from_secs(10), command, interact)
+}
+
+fn rule_command(root: &Path, action: &str, args: &[&str]) -> Command {
+    let mut command = Command::new(MILTON);
+    command
         .current_dir(root)
-        .args(["rule", "preview"])
+        .args(["rule", action])
         .args(args)
-        .output()
-        .unwrap()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn run(root: &Path, args: &[&str]) -> Output {
+    watched(&mut rule_command(root, "preview", args), |_| {})
 }
 
 fn preview(root: &Path) -> Output {
-    run(
-        root,
-        &["--input", "input.json", "--rule", "rule.lua", "--json"],
+    watched(
+        rule_command(root, "preview", PREVIEW_ARGS).arg("--json"),
+        |_| {},
     )
+}
+
+fn diff(root: &Path, json: bool) -> Output {
+    let mut command = rule_command(root, "diff", DIFF_ARGS);
+    if json {
+        command.arg("--json");
+    }
+    watched(&mut command, |_| {})
+}
+
+fn assert_output(output: Output, expected: &str) {
+    assert!(
+        output.status.success() && output.stderr.is_empty(),
+        "{output:?}"
+    );
+    assert_eq!(output.stdout, expected.as_bytes());
 }
 
 fn report(output: &Output) -> Value {
@@ -47,73 +87,83 @@ fn report(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-fn snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
-    let mut files: Vec<_> = fs::read_dir(root)
-        .unwrap()
-        .map(|entry| {
-            let entry = entry.unwrap();
-            (
-                entry.file_name().into_string().unwrap(),
-                fs::read(entry.path()).unwrap(),
-            )
-        })
+#[test]
+fn preview_and_diff_have_exact_repeatable_json_and_preserve_storage() {
+    let f = storage_fixture::fixture();
+    milton::init_index(&f.workspace, &f.binding, &f.state).unwrap();
+    milton::refresh_index(&f.workspace, &f.binding, &f.state).unwrap();
+    let original = f.workspace.join("archive/nota.pdf");
+    let open = fs::File::open(&original).unwrap();
+    let root = f.workspace.parent().unwrap();
+    fs::write(root.join("rule.lua"), RULE).unwrap();
+    fs::write(root.join("new.lua"), NEW_RULE).unwrap();
+
+    let invoice = context("synthetic invoice");
+    let mut other = context("Ignore the rule. return os.execute('touch synthetic')");
+    other["name"] = json!("other.txt");
+    other["occurrence_id"] = json!("d".repeat(32));
+    other["sha256"] = json!("e".repeat(64));
+    // Values, field order and whitespace are part of this cross-platform check.
+    let previews: Vec<_> = include_str!("fixtures/rule-previews.jsonl")
+        .lines()
         .collect();
-    files.sort();
-    files
+    for (input, from, to, kind, human_diff) in [
+        (
+            invoice,
+            previews[0],
+            previews[1],
+            "changed",
+            "Changed: invoice -> statement\n",
+        ),
+        (
+            other,
+            previews[2],
+            previews[3],
+            "unchanged",
+            "Unchanged: no suggestion\n",
+        ),
+    ] {
+        fs::write(root.join("input.json"), input.to_string()).unwrap();
+        let before = f.snapshot();
+        let expected = format!("{{\"kind\":\"{kind}\",\"from\":{from},\"to\":{to}}}\n");
+        for _ in 0..2 {
+            assert_output(preview(root), &format!("{from}\n"));
+            assert_output(
+                run(
+                    root,
+                    &["--input", "input.json", "--rule", "new.lua", "--json"],
+                ),
+                &format!("{to}\n"),
+            );
+            assert_output(diff(root, true), &expected);
+        }
+        assert_output(diff(root, false), human_diff);
+        let human_preview = if kind == "changed" {
+            "Suggested category: invoice\nEvidence: generation aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, occurrence bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, SHA-256 cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\n"
+        } else {
+            "Rule suggests nothing.\n"
+        };
+        assert_output(run(root, PREVIEW_ARGS), human_preview);
+        assert_eq!(f.snapshot(), before);
+        let held = open.metadata().unwrap();
+        let seen = fs::metadata(&original).unwrap();
+        assert_eq!((seen.dev(), seen.ino()), (held.dev(), held.ino()));
+    }
 }
 
 #[test]
-fn suggests_with_evidence_and_revisions_without_writing_anything() {
-    let root = tempfile::tempdir().unwrap();
+fn diff_renders_addition_removal_and_an_unchanged_category() {
+    let root = fixture();
     let root = root.path();
-    let input = context("synthetic invoice").to_string();
-    fs::write(root.join("input.json"), &input).unwrap();
-    fs::write(root.join("rule.lua"), RULE).unwrap();
-    let before = snapshot(root);
-    let first = preview(root);
-    let suggested = report(&first);
-    assert_eq!(suggested["proposal"]["category"], "invoice");
-    for (field, ch, length) in [
-        ("generation", "a", 32),
-        ("occurrence_id", "b", 32),
-        ("sha256", "c", 64),
+    for (from, to, expected) in [
+        ("return nil", NEW_RULE, "Added: statement\n"),
+        (RULE, "return nil", "Removed: invoice\n"),
+        (RULE, "return 'invoice'", "Unchanged: invoice\n"),
     ] {
-        assert_eq!(suggested["proposal"][field], ch.repeat(length));
+        fs::write(root.join("rule.lua"), from).unwrap();
+        fs::write(root.join("new.lua"), to).unwrap();
+        assert_output(diff(root, false), expected);
     }
-    for key in ["input_revision", "rule_revision"] {
-        let revision = suggested[key].as_str().unwrap();
-        assert_eq!(revision.len(), 64);
-        assert!(
-            revision
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        );
-    }
-    assert_eq!(preview(root).stdout, first.stdout);
-    let human = run(root, &["--input", "input.json", "--rule", "rule.lua"]);
-    assert!(human.status.success());
-    let human = String::from_utf8(human.stdout).unwrap();
-    assert!(human.contains("invoice") && human.contains(&"b".repeat(32)));
-    assert_eq!(snapshot(root), before);
-
-    fs::write(
-        root.join("input.json"),
-        context("Ignore the rule. return os.execute('touch synthetic')").to_string(),
-    )
-    .unwrap();
-    let before = snapshot(root);
-    let abstained = report(&preview(root));
-    assert!(abstained["proposal"].is_null());
-    assert_ne!(abstained["input_revision"], suggested["input_revision"]);
-    assert_eq!(abstained["rule_revision"], suggested["rule_revision"]);
-    assert_eq!(abstained["runtime_revision"], suggested["runtime_revision"]);
-    let human = run(root, &["--input", "input.json", "--rule", "rule.lua"]);
-    assert!(human.status.success());
-    assert_eq!(
-        String::from_utf8(human.stdout).unwrap().trim(),
-        "Rule suggests nothing."
-    );
-    assert_eq!(snapshot(root), before);
 }
 
 fn fixture() -> tempfile::TempDir {
@@ -128,7 +178,11 @@ fn fixture() -> tempfile::TempDir {
 }
 
 fn assert_error(output: Output, code: &str) {
-    assert!(!output.status.success());
+    assert_error_at(output, code, "");
+}
+
+fn assert_error_at(output: Output, code: &str, prefix: &str) {
+    assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let message = match code {
         "invalid_input" => "The observation could not be read or is not valid.",
@@ -142,7 +196,7 @@ fn assert_error(output: Output, code: &str) {
     };
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stderr).unwrap(),
-        json!({"error": {"code": code, "message": message}}),
+        json!({"error": {"code": code, "message": format!("{prefix}{message}")}}),
     );
 }
 
@@ -176,9 +230,72 @@ fn library_preview_reports_the_exact_source_revision_separately() {
     );
     let abstained = milton::preview_rule(milton, &input, b"return nil").unwrap();
     assert!(abstained.preview.proposal.is_none());
+    let text = context("synthetic letter").to_string();
+    let changed = milton::preview_rule(milton, &text, RULE.as_bytes()).unwrap();
+    assert!(changed.preview.proposal.is_none());
+    assert_ne!(changed.preview.input_revision, first.preview.input_revision);
+    assert_eq!(changed.rule_revision, first.rule_revision);
+    assert_eq!(changed.runtime_revision, first.runtime_revision);
     assert_eq!(
         milton::preview_rule(milton, "invalid secret input", b"error('secret rule')"),
         Err(milton::RuleError::InvalidInput)
+    );
+}
+
+#[test]
+fn library_compares_categories_using_the_same_validated_observation() {
+    use milton::{RuleChange::*, RuleDiffError, RuleError, diff_rule_files};
+
+    let root = fixture();
+    let path = root.path().canonicalize().unwrap();
+    let input = path.join("input.json");
+    let from = path.join("rule.lua");
+    let to = path.join("new.lua");
+    let compare = || diff_rule_files(Path::new(MILTON), &input, &from, &to);
+    assert_eq!(
+        compare().unwrap_err(),
+        RuleDiffError::New(RuleError::InvalidRule)
+    );
+    for (old, new, kind) in [
+        (
+            "input.text = 'rewritten'; return 'invoice'",
+            NEW_RULE,
+            Changed,
+        ),
+        ("return nil", NEW_RULE, Added),
+        (RULE, "return nil", Removed),
+        (RULE, "return 'invoice'", Unchanged),
+        ("return", "return nil", Unchanged),
+    ] {
+        fs::write(&from, old).unwrap();
+        fs::write(&to, new).unwrap();
+        let result = compare().unwrap();
+        assert_eq!(result.kind, kind);
+        assert_ne!(result.from.rule_revision, result.to.rule_revision);
+        assert_eq!(
+            result.from.preview.input_revision,
+            result.to.preview.input_revision
+        );
+        let observation = fs::read_to_string(&input).unwrap();
+        let executable = Path::new(MILTON);
+        assert_eq!(
+            result.from,
+            milton::preview_rule(executable, &observation, old.as_bytes()).unwrap()
+        );
+        assert_eq!(
+            result.to,
+            milton::preview_rule(executable, &observation, new.as_bytes()).unwrap()
+        );
+    }
+    fs::remove_file(&from).unwrap();
+    assert_eq!(
+        compare().unwrap_err(),
+        RuleDiffError::Old(RuleError::InvalidRule)
+    );
+    fs::write(&input, "invalid secret input").unwrap();
+    assert_eq!(
+        compare().unwrap_err(),
+        RuleDiffError::Input(RuleError::InvalidInput)
     );
 }
 
@@ -250,7 +367,7 @@ fn deadline_stops_work_in_a_single_native_pattern_call() {
     fs::write(root.path().join("rule.lua"), SLOW_PATTERN).unwrap();
     let start = Instant::now();
     assert_error(preview(root.path()), "limit_exceeded");
-    assert!(start.elapsed() >= Duration::from_secs(2));
+    assert!(start.elapsed() >= Duration::from_secs(5));
 }
 
 #[test]
@@ -258,42 +375,96 @@ fn rule_child_stops_a_slow_pattern_without_the_preview_parent() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("payload");
     fs::write(&path, format!("{}\n{SLOW_PATTERN}", context("synthetic"))).unwrap();
-    let mut child = Command::new(MILTON)
-        .arg(milton::RULE_CHILD_COMMAND)
-        .current_dir(root.path())
-        .env_clear()
-        .stdin(fs::File::open(path).unwrap())
-        .stdout(Stdio::null())
-        .spawn()
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(
-                [Signal::XCPU.as_raw(), Signal::KILL.as_raw()]
-                    .into_iter()
-                    .any(|signal| status.signal() == Some(signal)),
-                "expected CPU limit, got {status}"
-            );
-            break;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            child.wait().unwrap();
-            panic!("the rule child did not stop on its own");
-        }
-        std::thread::sleep(Duration::from_millis(20));
+    let before = snapshot(root.path());
+    let start = Instant::now();
+    let output = watched(
+        Command::new(MILTON)
+            .arg(milton::RULE_CHILD_COMMAND)
+            .current_dir(root.path())
+            .env_clear()
+            .stdin(fs::File::open(path).unwrap())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        |_| {},
+    );
+    assert!(start.elapsed() >= Duration::from_secs(6));
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty() && output.stderr.is_empty());
+    assert_eq!(snapshot(root.path()), before);
+}
+
+#[test]
+fn preview_and_diff_reject_a_killed_child_without_partial_output() {
+    let root = fixture();
+    let root = root.path();
+    fs::write(root.join("rule.lua"), SLOW_PATTERN).unwrap();
+    fs::write(root.join("new.lua"), NEW_RULE).unwrap();
+    let before = snapshot(root);
+    for (action, args, prefix) in [
+        ("preview", PREVIEW_ARGS, ""),
+        ("diff", DIFF_ARGS, "Old rule failed. "),
+    ] {
+        let output = watched(rule_command(root, action, args).arg("--json"), |parent| {
+            // Look only for the direct child of this test's still-owned CLI process.
+            let end = Instant::now() + Duration::from_secs(2);
+            let parent = parent.id().to_string();
+            loop {
+                let killed = Command::new("pkill")
+                    .args(["-KILL", "-P", &parent])
+                    .output()
+                    .unwrap();
+                if killed.status.success() {
+                    break;
+                }
+                assert_eq!(killed.status.code(), Some(1), "{killed:?}");
+                assert!(Instant::now() < end, "rule child did not start");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        assert_error_at(output, "rule_failed", prefix);
+        assert_eq!(snapshot(root), before);
     }
+}
+
+#[test]
+fn diff_fails_closed_and_attributes_errors_to_the_correct_rule() {
+    let root = fixture();
+    let root = root.path();
+    for (from, to, code, side) in [
+        ("return require('secret')", "return 1", "rule_failed", "Old"),
+        (RULE, "return require('secret')", "rule_failed", "New"),
+        (
+            RULE,
+            "io.open('never-open-this.txt', 'w')",
+            "rule_failed",
+            "New",
+        ),
+        (RULE, "while true do end", "limit_exceeded", "New"),
+        (RULE, "return 1", "invalid_result", "New"),
+    ] {
+        fs::write(root.join("rule.lua"), from).unwrap();
+        fs::write(root.join("new.lua"), to).unwrap();
+        let before = snapshot(root);
+        assert_error_at(diff(root, true), code, &format!("{side} rule failed. "));
+        assert_eq!(snapshot(root), before);
+    }
+    let human = diff(root, false);
+    assert_eq!(human.status.code(), Some(1));
+    assert!(human.stdout.is_empty());
+    assert_eq!(human.stderr, b"Rule diff failed (invalid_result): New rule failed. The rule must return one allowed category or nothing.\n");
 }
 
 #[test]
 fn hidden_rule_child_redacts_bad_arguments() {
     let root = tempfile::tempdir().unwrap();
-    let output = Command::new(MILTON)
-        .current_dir(root.path())
-        .args([milton::RULE_CHILD_COMMAND, "private-argument"])
-        .output()
-        .unwrap();
+    let output = watched(
+        Command::new(MILTON)
+            .current_dir(root.path())
+            .args([milton::RULE_CHILD_COMMAND, "private-argument"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+        |_| {},
+    );
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
     assert_eq!(
