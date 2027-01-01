@@ -26,7 +26,7 @@ As in Milton's fixed native adapter, the child gets no inherited loader settings
 
 On both Linux runners, the probe first lists `/usr/bin/true` as a system control, then the target, through the same offline loader invocation. An execution failure stops the probe without retry and reports only `loader control failed` or `loader target failed`, without child output or exception details. Admission errors retain their own diagnostics. Each successful listing reports only booleans: whether a row is exactly tab, space, `(0x` plus 16 lowercase hex digits and `)`, whether another singleton occurs, whether either shape occurs first, and whether a named vDSO row occurs. A matching shape does not identify an image. Only the target listing enters admission; anonymous and unknown target entries still stop the probe. The control supplies no recognition evidence.
 
-On macOS each `dyld[` row must end in LF and contain no other C0 control, DEL or second `dyld[` marker. Framing errors are `malformed-record`. Invalid UTF-8 produces a fixed error without codec details (`invalid-utf8` after an overlap).
+On macOS any row containing `dyld[` must start with that marker, end in LF and contain no other C0 control, DEL or second marker. Framing errors are `malformed-record`. Invalid UTF-8 produces a fixed error without codec details (`invalid-utf8` after an overlap).
 
 The probe ignores only three dyld status forms with bounded leaf names: `move loaded to delayed: LEAF`, `move delayed to loaded: LEAF` and `LEAF has weak-def (or flat lookup) symbol used by LEAF, so cannot be delayed`. They provide no image or resolution evidence. The probe rejects `has interposing tuples so cannot be delayed: LEAF` as `interposing` and other unrecognized `dyld[` rows as `malformed-record`.
 

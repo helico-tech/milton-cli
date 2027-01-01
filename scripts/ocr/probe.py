@@ -212,7 +212,7 @@ def scan_images(root, expected, trace, mac, listing, seen, overlaps):
                     (match[1].startswith('/') and Path(match[1]).resolve() == path.resolve()),
                     'unexpected library alias')
         elif mac:
-            if not line.startswith('dyld['):
+            if 'dyld[' not in line:
                 continue
             if index == len(rows) - 1 or line.count('dyld[') != 1 or re.search(r'[\x00-\x1f\x7f]', line):
                 raise TraceError('malformed-record', 'malformed dyld trace')
@@ -572,10 +572,13 @@ def check_dyld(root, engine):
             fallback + '; incomplete trace: missing-runtime' + unavailable)
 
     valid = ''.join(f'{prefix}{entry}\n' for entry in entries).encode()
+    require(check_libraries(root, pins, valid + b'engine progress\rcomplete\n', True) == baseline,
+            'ordinary engine stderr changed dyld evidence')
     delayed = b'dyld[7]: move loaded to delayed: Secret'
     image = b'dyld[7]: /usr/lib/libpng16.16.dylib'
     for bad in (delayed, image, image + b'\r\n', image + b'\tSecret\n', image + b'\x7fSecret\n',
-                image + b'\x00dyld[7]: /Private/Secret\n', image + b'dyld[7]: /Private/Secret\n'):
+                image + b'\x00dyld[7]: /Private/Secret\n', image + b'dyld[7]: /Private/Secret\n',
+                b'warningdyld[7]: /tmp/Secret.dylib\n', b'progress\rdyld[7]: /tmp/Secret.dylib\n'):
         rejects(lambda: check_libraries(root, pins, valid + bad, True), 'malformed dyld trace')
         rejects(lambda: check_libraries(root, pins, valid + f'{prefix}{overlap}\n'.encode() + bad, True),
                 fallback + '; incomplete trace: malformed-record' + unavailable)
