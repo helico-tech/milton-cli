@@ -40,7 +40,6 @@ static void offline(void) {
 }
 #else
 #include <netinet/in.h>
-#include <string.h>
 
 static void offline(void) {
     // sandbox-exec must deny even a loopback bind. Send no packets.
@@ -57,15 +56,7 @@ int main(int argc, char **argv) {
     if (argc < 2 || !getenv("GITHUB_ACTIONS")) return 125;
     struct rlimit cap = {1048576, 1048576};
 #ifndef __linux__
-    if (!strcmp(argv[1], "--bindings")) {
-        if (argc != 4 || strcmp(argv[3], "--version") ||
-            setenv("DYLD_PRINT_BINDINGS", "1", 1) || setenv("DYLD_PRINT_SEGMENTS", "1", 1))
-            return 125;
-        cap.rlim_cur = cap.rlim_max = 32 * 1048576;
-        ++argv;
-    } else if (setenv("DYLD_PRINT_LIBRARIES", "1", 1)) {
-        return 125;
-    }
+    if (setenv("DYLD_PRINT_LIBRARIES", "1", 1)) return 125;
 #endif
     if (setrlimit(RLIMIT_FSIZE, &cap)) return 125;
     unsetenv("GITHUB_ACTIONS");
