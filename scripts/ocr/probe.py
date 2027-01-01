@@ -477,6 +477,8 @@ def binding_targets(trace, images, names, aliases):
         if not binding_status(row, address):
             unrecognized += 1
     require_binding({path for _, _, path in ranges} == images.keys(), 'missing mapping')
+    # Another copy can reuse the address of a failed or unloaded mapping.
+    require_binding(all(path in images for name in names for path in mapped[name]), 'ambiguous mapping')
     ranges.sort()
     for previous, current in zip(ranges, ranges[1:]):
         require_binding(previous[1] <= current[0], 'overlapping ranges')
@@ -1075,6 +1077,8 @@ def check_providers(root, pins, collisions, tool, dylib, rejection):
     surprise = rows('private 0x1000 /private _private')
     orphan = rows('        __DATA (rw.) 0x000000002000->0x000000003000')
     before_xz = rows(f'Mapping {xz}')
+    other_z = rows('Mapping /other/libz.1.dylib')
+    reused_z = other_z + rows('        __TEXT (r.x) 0x000000001000->0x000000002000')
     empty = rows('  __DATA_CONST (rw.) 0x000000004100->0x000000004100 ')
     packaged = ('libleptonica.6.dylib->liblzma.5.dylib packaged=1 system=0 unknown=0,'
                 'main->libz.1.dylib packaged=1 system=0 unknown=0')
@@ -1128,6 +1132,11 @@ def check_providers(root, pins, collisions, tool, dylib, rejection):
         require(commands == [sandbox + [main, 'stdin']], 'unexpected recognition diagnostic')
         for trace, result, summary in (
             (trace_ok, 0, complete),
+            (trace_ok.replace(binds, other_z + binds), 0, complete),
+            *((trace_ok.replace(binds, unload + reused_z + binds.replace(b'0x1000', b'0x1004')), 0,
+               'unavailable: ambiguous mapping') for unload in (b'', rows(f'unmapped {z}'))),
+            (trace_ok.replace(binds, other_z + rows('        __TEXT (r.x) 0x000000007000->0x000000008000') + binds),
+             0, 'unavailable: ambiguous mapping'),
             *((trace_ok.replace(source, replacement), 0,
                packaged.split(',')[1] + ',' + packaged.split(',')[0].replace(lept.name, 'other:1') + incomplete)
               for replacement in (b'', foreign, rows(f'Mapping {lept}'))),
