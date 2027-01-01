@@ -22,6 +22,13 @@ pub struct IndexStatus {
     pub schema_version: u32,
 }
 
+#[derive(Debug, Serialize)]
+pub struct IndexRecovery {
+    pub schema_version: u32,
+    /// A leftover rollback journal was resolved, whether or not it needed replay.
+    pub recovered: bool,
+}
+
 #[derive(Debug)]
 pub enum IndexError {
     Verification(VerificationError),
@@ -40,6 +47,7 @@ pub enum IndexError {
     Source,
     Query,
     Busy,
+    InterruptedCommit,
     Database,
 }
 
@@ -61,6 +69,7 @@ impl IndexError {
             Self::ExtractionConflict => "extraction_conflict",
             Self::ExtractionUnavailable => "extraction_unavailable",
             Self::Busy => "index_busy",
+            Self::InterruptedCommit => "interrupted_commit",
             Self::State => "invalid_index_state",
             Self::Database => "invalid_index_database",
         }
@@ -68,7 +77,12 @@ impl IndexError {
 }
 impl std::fmt::Display for IndexError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "index operation failed: {}", self.code())
+        match self {
+            Self::InterruptedCommit => {
+                f.write_str("Index commit interrupted. Run `milton index recover`.")
+            }
+            _ => write!(f, "index operation failed: {}", self.code()),
+        }
     }
 }
 impl std::error::Error for IndexError {}
@@ -103,6 +117,7 @@ const EXTRACTION_SEARCH: &str = "
     CREATE VIRTUAL TABLE extraction_terms USING fts5(body, content='', contentless_delete=1);
     PRAGMA user_version=7;";
 const STORE: &str = "index/store.sqlite3";
+const JOURNAL: &str = "store.sqlite3-journal";
 
 fn owner(binding: &[u8; 72], witness: &[u8; 32]) -> [u8; 32] {
     Sha256::new()
@@ -113,6 +128,8 @@ fn owner(binding: &[u8; 72], witness: &[u8; 32]) -> [u8; 32] {
 }
 
 fn open(path: &Path, mode: OpenFlags) -> Result<Connection> {
+    // SQLite reads a relative path that starts with `file:` as a URI for another file.
+    let path = std::path::absolute(path)?;
     let db = Connection::open_with_flags(path, mode | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     db.busy_timeout(Duration::ZERO)?;
     db.execute_batch(
@@ -178,7 +195,12 @@ fn guard(
 /// Create the first store in an existing, dedicated private state directory.
 pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
     let (_root, parent, verified) = guard(workspace, binding, state, true)?;
-    contents(state, &[])?;
+    if let Err(error) = contents(state, &[]) {
+        return Err(match store_files(state, &parent.dir) {
+            Ok(files) if files.journal => IndexError::InterruptedCommit,
+            _ => error,
+        });
+    }
     let mut witness = [0; 32];
     getrandom::fill(&mut witness).map_err(|_| IndexError::State)?;
     let mut file = OpenOptions::new()
@@ -217,7 +239,7 @@ pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inde
     Ok(IndexStatus { schema_version: 1 })
 }
 
-// Reject partial state, including hot journals, before SQLite can touch side files.
+// Require exact directory entries, even on a case-insensitive filesystem.
 fn contents(path: &Path, expected: &[&str]) -> Result<()> {
     let mut count = 0;
     for entry in fs::read_dir(path)? {
@@ -239,10 +261,68 @@ fn existing(parent: &File, name: &str) -> Result<File> {
     Ok(file)
 }
 
+struct StoreFiles {
+    dir: File,
+    store: File,
+    witness: [u8; 32],
+    journal: bool,
+}
+
+fn store_files(state: &Path, parent: &File) -> Result<StoreFiles> {
+    contents(state, &["index", "witness"])?;
+    let mut witness = [0; 32];
+    let mut file = existing(parent, "witness")?;
+    if file.metadata()?.len() != 32 {
+        return Err(IndexError::State);
+    }
+    file.read_exact(&mut witness)?;
+    let index = state.join("index");
+    let dir = storage::directory(&index, None).ok_or(IndexError::State)?;
+    private(&dir)?;
+    let journal = match index.join(JOURNAL).symlink_metadata() {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e.into()),
+    };
+    contents(
+        &index,
+        if journal {
+            &["store.sqlite3", JOURNAL]
+        } else {
+            &["store.sqlite3"]
+        },
+    )?;
+    let store = existing(&dir, "store.sqlite3")?;
+    if journal {
+        existing(&dir, JOURNAL)?;
+    }
+    Ok(StoreFiles {
+        dir,
+        store,
+        witness,
+        journal,
+    })
+}
+
 /// Verify an existing index without creating, upgrading or recovering it.
 pub fn index_status(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
     with_store(workspace, binding, state, false, |_, schema_version, _| {
         Ok(IndexStatus { schema_version })
+    })
+}
+
+/// Explicitly resolve a leftover rollback journal through SQLite, then verify the store.
+pub fn recover_index(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexRecovery> {
+    let (schema_version, recovered) = with_checked_store(
+        workspace,
+        binding,
+        state,
+        StoreMode::Recover,
+        |_, version, _, _| Ok(version),
+    )?;
+    Ok(IndexRecovery {
+        schema_version,
+        recovered,
     })
 }
 
@@ -253,56 +333,73 @@ fn with_store<T>(
     writer: bool,
     operation: impl FnOnce(&mut Connection, u32, &storage::Verified) -> Result<T>,
 ) -> Result<T> {
+    let mode = if writer {
+        StoreMode::Write
+    } else {
+        StoreMode::Read
+    };
     with_checked_store(
         workspace,
         binding,
         state,
-        writer,
+        mode,
         |db, version, verified, _| operation(db, version, verified),
     )
+    .map(|(value, _)| value)
+}
+
+#[derive(PartialEq, Eq)]
+enum StoreMode {
+    Read,
+    Write,
+    Recover,
 }
 
 fn with_checked_store<T>(
     workspace: &Path,
     binding: &Path,
     state: &Path,
-    writer: bool,
+    mode: StoreMode,
     operation: impl FnOnce(
         &mut Connection,
         u32,
         &storage::Verified,
         &dyn Fn() -> Result<()>,
     ) -> Result<T>,
-) -> Result<T> {
-    let (_root, parent, verified) = guard(workspace, binding, state, writer)?;
+) -> Result<(T, bool)> {
+    let (_root, parent, verified) = guard(workspace, binding, state, mode != StoreMode::Read)?;
     if fs::read_dir(state)?.next().is_none() {
         return Err(IndexError::Empty);
     }
-    contents(state, &["index", "witness"])?;
-    let mut witness = [0; 32];
-    let mut file = existing(&parent.dir, "witness")?;
-    if file.metadata()?.len() != 32 {
-        return Err(IndexError::State);
+    let StoreFiles {
+        dir,
+        mut store,
+        witness,
+        journal,
+    } = store_files(state, &parent.dir)?;
+    if journal && mode != StoreMode::Recover {
+        return Err(IndexError::InterruptedCommit);
     }
-    file.read_exact(&mut witness)?;
-    let index = state.join("index");
-    let dir = storage::directory(&index, None).ok_or(IndexError::State)?;
-    private(&dir)?;
-    contents(&index, &["store.sqlite3"])?;
-    let mut header = [0; 20];
-    let mut store = existing(&dir, "store.sqlite3")?;
-    store.read_exact(&mut header)?;
-    // WAL-mode databases can create -shm and -wal even when opened read-only.
-    if header[18..] != [1, 1] {
-        return Err(IndexError::Database);
+    // WAL opens can create -shm and -wal. An interrupted init may have no header yet.
+    if !journal || store.metadata()?.len() != 0 {
+        let mut header = [0; 20];
+        store.read_exact(&mut header)?;
+        if header[18..] != [1, 1] && !(journal && header == [0; 20]) {
+            return Err(IndexError::Database);
+        }
     }
-    let mode = if writer {
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-    } else {
+    // Recovery always opens for writing: SQLite checks no CHECK constraints when read-only.
+    let flags = if mode == StoreMode::Read {
         OpenFlags::SQLITE_OPEN_READ_ONLY
+    } else {
+        OpenFlags::SQLITE_OPEN_READ_WRITE
     };
-    let mut db = open(&state.join(STORE), mode)?;
+    let mut db = open(&state.join(STORE), flags)?;
     let schema_version = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    #[cfg(test)]
+    if journal {
+        tests::checkpoint("recovery_opened");
+    }
     // Include SQLite-generated indexes and FTS shadow tables in the exact schema check.
     let expected = Connection::open_in_memory()?;
     expected.execute_batch(SCHEMA)?;
@@ -349,6 +446,7 @@ fn with_checked_store<T>(
     if schema_version >= 6 {
         extraction::validate(&db)?;
     }
+    let index = state.join("index");
     let recheck = || {
         let fresh = storage::verified(workspace, binding).map_err(IndexError::Verification)?;
         let current = storage::directory(state, Some(&fresh.workspace)).ok_or(IndexError::State)?;
@@ -380,7 +478,26 @@ fn with_checked_store<T>(
         }
         Ok(())
     };
-    operation(&mut db, schema_version, &verified, &recheck)
+    if journal {
+        recheck()?;
+        if index.join(JOURNAL).try_exists()? {
+            // SQLite ignores cold journals on open; returning to DELETE lets it clear them.
+            for (sql, expected) in [
+                ("PRAGMA main.journal_mode=PERSIST", "persist"),
+                ("PRAGMA main.journal_mode=DELETE", "delete"),
+            ] {
+                let mode: String = db.query_row(sql, [], |r| r.get(0))?;
+                if mode != expected {
+                    return Err(IndexError::Database);
+                }
+            }
+        }
+        contents(&index, &["store.sqlite3"])?;
+    }
+    Ok((
+        operation(&mut db, schema_version, &verified, &recheck)?,
+        journal,
+    ))
 }
 
 type SchemaEntry = (String, String, String, Option<String>);

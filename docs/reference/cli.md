@@ -100,6 +100,7 @@ Usage: milton index [OPTIONS] <COMMAND>
 Commands:
   init             Create a new store in an empty private state directory
   status           Check an existing store without changing it
+  recover          Resolve an interrupted database commit and verify the store
   refresh          Refresh paths and paired Markdown, upgrading the store if necessary
   inspect          Inspect published locations and explicit document assertions
   attempts         List extraction attempts in recorded order without paths or text
@@ -137,6 +138,23 @@ Options:
 Check an existing store without changing it
 
 Usage: milton index status [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton index recover --help`
+
+```text
+Resolve an interrupted database commit and verify the store
+
+Usage: milton index recover [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
 
 Arguments:
   <WORKSPACE>

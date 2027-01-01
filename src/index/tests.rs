@@ -181,7 +181,25 @@ fn initialization_boundaries() {
                 search_index(workspace, binding, state, "notes")
             });
             assert!(matches!(result, Err(IndexError::Busy)));
+            let result = assert_released(acquired, || recover_index(workspace, binding, state));
+            assert!(matches!(result, Err(IndexError::Busy)));
             println!("CHECKED {stage}");
+            return;
+        }
+        if stage == "recovery_opened" {
+            assert!(recover_index(workspace, binding, state).unwrap().recovered);
+            return;
+        }
+        if matches!(stage.as_str(), "extraction_start" | "extraction_finish") {
+            let view = crate::inspect_index(workspace, binding, state).unwrap();
+            let exe = std::env::current_dir().unwrap().join("adapter");
+            crate::extract_scan(
+                workspace,
+                binding,
+                state,
+                &extraction_request(&view, 1, &exe),
+            )
+            .unwrap();
             return;
         }
         if matches!(stage.as_str(), "assert" | "assert_rebound") {
@@ -278,14 +296,19 @@ fn initialization_boundaries() {
         let witness = fs::read(f.state.join("witness")).unwrap();
         let index = f.state.join("index");
         let db = index.join("store.sqlite3");
-        let journal = index.join("store.sqlite3-journal");
+        let journal = index.join(JOURNAL);
         let before = f.snapshot();
+        let expected = if stage == "witness" {
+            "invalid_index_state"
+        } else {
+            "interrupted_commit"
+        };
         for operation in [index_status, init_index] {
             assert_eq!(
                 operation(&f.workspace, &f.binding, &f.state)
                     .unwrap_err()
                     .code(),
-                "invalid_index_state"
+                expected
             );
             assert_eq!(f.snapshot(), before);
         }
@@ -294,25 +317,18 @@ fn initialization_boundaries() {
             continue;
         }
         let digest = owner(
-            &fs::read(f.binding).unwrap().try_into().unwrap(),
-            &witness.try_into().unwrap(),
+            &fs::read(&f.binding).unwrap().try_into().unwrap(),
+            witness.as_slice().try_into().unwrap(),
         );
         assert!(fs::read(&db).unwrap().windows(32).any(|s| s == digest));
-        // Let SQLite recover only an isolated copy, never the evidence.
-        let copy = tempfile::tempdir().unwrap();
-        let path = copy.path().join("copy");
-        fs::copy(db, &path).unwrap();
-        fs::copy(journal, copy.path().join("copy-journal")).unwrap();
-        let recovered =
-            Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-        for sql in ["PRAGMA user_version", "SELECT count(*) FROM sqlite_schema"] {
-            assert_eq!(
-                recovered
-                    .query_one(sql, [], |r| r.get::<_, i64>(0))
-                    .unwrap(),
-                0
-            );
-        }
+        assert!(journal.exists());
+        assert!(matches!(
+            recover_index(&f.workspace, &f.binding, &f.state),
+            Err(IndexError::Database)
+        ));
+        assert!(!journal.exists());
+        assert_eq!(fs::metadata(db).unwrap().len(), 0);
+        assert_eq!(fs::read(f.state.join("witness")).unwrap(), witness);
     }
 }
 
@@ -429,7 +445,7 @@ fn a_changed_binding_rolls_back_the_whole_assertion() {
 }
 
 #[test]
-fn interrupted_assertion_preserves_evidence_and_recovers_only_on_a_copy() {
+fn interrupted_assertion_recovers_without_publishing() {
     interrupted_publication("assert");
 }
 
@@ -489,14 +505,194 @@ fn only_refresh_adds_attempts_and_keeps_schema_four_intent() {
 }
 
 #[test]
-fn interrupted_refresh_rejects_hot_state_and_rolls_back_on_an_isolated_copy() {
+fn interrupted_refresh_and_migration_retain_committed_history() {
     interrupted_publication("refresh");
     interrupted_publication("migration");
 }
 
 #[test]
-fn interrupted_rebuild_rejects_hot_state_and_rolls_back_on_an_isolated_copy() {
+fn interrupted_rebuild_retains_committed_history() {
     interrupted_publication("rebuild");
+}
+
+fn kill_at_journal(f: &Fixture, stage: &str) {
+    let output = watched(&mut initializer(f, stage), |child| {
+        ready(child);
+        assert!(
+            f.state
+                .join("index")
+                .join(JOURNAL)
+                .metadata()
+                .unwrap()
+                .len()
+                > 512
+        );
+        check_contender(f, "workspace_busy");
+        child.kill().unwrap();
+    });
+    assert_eq!(output.status.signal(), Some(9));
+}
+
+const IMAGE: &[u8] = b"P5\n2 1\n255\n# ";
+
+fn prepare_extraction(f: &Fixture) -> std::path::PathBuf {
+    fs::write(f.workspace.join("archive/nota.pdf"), IMAGE).unwrap();
+    let exe = f.binding.with_file_name("adapter");
+    assert!(
+        Command::new("rustc")
+            .args(["--edition=2024", "tests/fixtures/extract.rs", "-o"])
+            .arg(&exe)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(exe.with_extension("model"), "previous extraction").unwrap();
+    exe
+}
+
+fn extraction_request<'a>(
+    view: &'a crate::Inspection,
+    occurrence: usize,
+    exe: &'a Path,
+) -> crate::ExtractionRequest<'a> {
+    let pin = Sha256::digest(fs::read(exe).unwrap()).into();
+    crate::ExtractionRequest {
+        generation: &view.generation,
+        occurrence_id: &view.occurrences[occurrence].occurrence_id,
+        input_sha256: Sha256::digest(IMAGE).into(),
+        executable: exe,
+        adapter_sha256: pin,
+        engine_sha256: pin,
+        model_sha256: Sha256::digest(fs::read(exe.with_extension("model")).unwrap()).into(),
+        prior_id: None,
+    }
+}
+
+#[test]
+fn interrupted_recovery_can_be_repeated_after_sqlite_rolls_back() {
+    let f = fixture();
+    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
+    init_index(w, b, s).unwrap();
+    refresh_index(w, b, s).unwrap();
+    let before = f.snapshot();
+    kill_at_journal(&f, "refresh");
+    let output = watched(&mut initializer(&f, "recovery_opened"), |child| {
+        ready(child);
+        assert_eq!(f.snapshot(), before);
+        child.kill().unwrap();
+    });
+    assert_eq!(output.status.signal(), Some(9));
+    let report = recover_index(w, b, s).unwrap();
+    assert_eq!(report.schema_version, 7);
+    assert!(!report.recovered);
+    assert_eq!(f.snapshot(), before);
+}
+
+#[test]
+fn recovery_rejects_foreign_hot_store_after_rollback() {
+    let f = fixture();
+    let other = fixture();
+    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
+    init_index(w, b, s).unwrap();
+    refresh_index(w, b, s).unwrap();
+    let before = f.snapshot();
+    kill_at_journal(&f, "refresh");
+    assert_ne!(f.snapshot(), before);
+    assert!(matches!(
+        recover_index(&other.workspace, &other.binding, s),
+        Err(IndexError::Database)
+    ));
+    assert_eq!(f.snapshot(), before);
+    assert!(!recover_index(w, b, s).unwrap().recovered);
+}
+
+#[test]
+fn interrupted_extraction_start_and_finish_can_be_retried() {
+    for stage in ["extraction_start", "extraction_finish"] {
+        use crate::{ExtractionStatus, extract_scan, inspect_extraction_attempts};
+        let f = fixture();
+        let (w, b, s) = (&f.workspace, &f.binding, &f.state);
+        let exe = prepare_extraction(&f);
+        fs::write(w.join("archive/scan.pdf"), IMAGE).unwrap();
+        init_index(w, b, s).unwrap();
+        refresh_index(w, b, s).unwrap();
+        let view = crate::inspect_index(w, b, s).unwrap();
+        let previous = extract_scan(w, b, s, &extraction_request(&view, 0, &exe)).unwrap();
+        assert_eq!(previous.status, ExtractionStatus::Succeeded);
+        let search =
+            |q| serde_json::to_value(search_index_with_extractions(w, b, s, q).unwrap()).unwrap();
+        let terms = search("previous extraction");
+        let notes = search("notes");
+        let sources = fixture::snapshot(w);
+        fs::write(exe.with_extension("model"), "candidate extraction").unwrap();
+        let mut request = extraction_request(&view, 1, &exe);
+        let original_db = fs::read(s.join(STORE)).unwrap();
+        kill_at_journal(&f, stage);
+        assert_ne!(fs::read(s.join(STORE)).unwrap(), original_db);
+        reject_interrupted_store(&f);
+        let before = f.snapshot();
+        assert!(matches!(
+            extract_scan(w, b, s, &request),
+            Err(IndexError::InterruptedCommit)
+        ));
+        assert_eq!(f.snapshot(), before);
+        let report = recover_index(w, b, s).unwrap();
+        assert!(report.recovered);
+        assert_eq!(report.schema_version, 7);
+        let history = inspect_extraction_attempts(w, b, s).unwrap();
+        assert_eq!(history[0], previous);
+        if stage == "extraction_finish" {
+            assert_eq!(history.len(), 2);
+            let unfinished = &history[1];
+            assert_eq!(unfinished.status, ExtractionStatus::Started);
+            assert!(unfinished.delivered_sha256.is_none());
+            assert!(unfinished.observed_adapter.is_none());
+            assert!(matches!(
+                extract_scan(w, b, s, &request),
+                Err(IndexError::ExtractionConflict)
+            ));
+            request.prior_id = Some(&unfinished.attempt_id);
+        } else {
+            assert_eq!(history.len(), 1);
+        }
+        assert_eq!(search("previous extraction"), terms);
+        assert_eq!(search("notes"), notes);
+        assert_eq!(search("candidate extraction"), serde_json::json!([]));
+        assert_eq!(fixture::snapshot(w), sources);
+        let retry = extract_scan(w, b, s, &request).unwrap();
+        assert_eq!(retry.status, ExtractionStatus::Succeeded);
+        assert_eq!(retry.prior_id.as_ref(), request.prior_id);
+        assert_eq!(
+            search("candidate extraction")[0]["extraction_match"]["attempt_id"],
+            retry.attempt_id.0
+        );
+        let after = inspect_extraction_attempts(w, b, s).unwrap();
+        assert_eq!(&after[..history.len()], history);
+        assert_eq!(after.last(), Some(&retry));
+        assert_eq!(fixture::snapshot(w), sources);
+    }
+}
+
+fn reject_interrupted_store(f: &Fixture) {
+    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
+    let before = f.snapshot();
+    let source = crate::capture_baseline(w, b).unwrap();
+    for error in [
+        crate::prepare_sidecar_append(w, b, s, &append(&source)).unwrap_err(),
+        crate::inspect_pending_append(w, b, s).unwrap_err(),
+        crate::inspect_extraction_attempts(w, b, s).unwrap_err(),
+        search_index(w, b, s, "notes").unwrap_err(),
+        crate::inspect_index(w, b, s).unwrap_err(),
+    ] {
+        assert!(matches!(error, IndexError::InterruptedCommit));
+    }
+    for operation in [index_status, refresh_index, rebuild_index, init_index] {
+        assert!(matches!(
+            operation(w, b, s),
+            Err(IndexError::InterruptedCommit)
+        ));
+    }
+    assert_eq!(f.snapshot(), before);
 }
 
 fn interrupted_publication(stage: &str) {
@@ -506,11 +702,23 @@ fn interrupted_publication(stage: &str) {
     if stage == "rebuild" {
         fs::write(workspace.join("archive/nota.pdf.md"), "candidate").unwrap();
     }
-    if stage == "migration" {
+    let extraction = if stage == "migration" {
         seed_schema_four(&f);
+        None
     } else {
+        let exe = prepare_extraction(&f);
         refresh_index(workspace, binding, state).unwrap();
-    }
+        let view = crate::inspect_index(workspace, binding, state).unwrap();
+        let prior = crate::extract_scan(
+            workspace,
+            binding,
+            state,
+            &extraction_request(&view, 0, &exe),
+        )
+        .unwrap();
+        assert_eq!(prior.status, crate::ExtractionStatus::Succeeded);
+        Some(vec![prior])
+    };
     if stage == "rebuild" {
         // Make the last committed FTS result distinguishable from the replacement.
         Connection::open(f.state.join(STORE))
@@ -531,86 +739,78 @@ fn interrupted_publication(stage: &str) {
         crate::assert_document(workspace, binding, state, &view.generation, &groups).unwrap();
     }
     let history = crate::inspect_index(workspace, binding, state).unwrap();
-    let old = search_index(workspace, binding, state, "notes").unwrap();
-    assert_eq!(old.len(), 1);
+    let search = |q| {
+        serde_json::to_value(search_index_with_extractions(workspace, binding, state, q).unwrap())
+            .unwrap()
+    };
+    let old = search("notes");
+    assert_eq!(old.as_array().unwrap().len(), 1);
+    let terms = search("previous extraction");
     let db = f.state.join(STORE);
     let original = fs::read(&db).unwrap();
-    fs::write(f.workspace.join("archive/nota.pdf.md"), "candidate").unwrap();
-    let output = watched(&mut initializer(&f, stage), |child| {
-        ready(child);
-        check_contender(&f, "workspace_busy");
-        child.kill().unwrap();
-    });
-    assert_eq!(output.status.signal(), Some(9));
+    fs::write(workspace.join("archive/nota.pdf.md"), "candidate").unwrap();
+    let sources = fixture::snapshot(workspace);
+    kill_at_journal(&f, stage);
     assert_ne!(fs::read(&db).unwrap(), original);
+    reject_interrupted_store(&f);
     let before = f.snapshot();
-    let source = crate::capture_baseline(workspace, binding).unwrap();
-    assert!(matches!(
-        crate::prepare_sidecar_append(workspace, binding, state, &append(&source)),
-        Err(IndexError::State)
-    ));
-    assert!(matches!(
-        crate::inspect_pending_append(workspace, binding, state),
-        Err(IndexError::State)
-    ));
-    assert!(matches!(
-        crate::inspect_extraction_attempts(workspace, binding, state),
-        Err(IndexError::State)
-    ));
-    for operation in [index_status, refresh_index, rebuild_index, init_index] {
-        assert!(matches!(
-            operation(workspace, binding, state),
-            Err(IndexError::State)
-        ));
-    }
-    assert!(matches!(
-        search_index(workspace, binding, state, "notes"),
-        Err(IndexError::State)
-    ));
-    assert!(matches!(
-        crate::inspect_index(workspace, binding, state),
-        Err(IndexError::State)
-    ));
     assert!(matches!(
         crate::assert_document(workspace, binding, state, &view.generation, &groups),
-        Err(IndexError::State)
+        Err(IndexError::InterruptedCommit)
     ));
     assert_eq!(f.snapshot(), before);
 
-    let copy = fixture();
-    let state = &copy.state;
-    DirBuilder::new()
-        .mode(0o700)
-        .create(state.join("index"))
-        .unwrap();
-    for name in ["witness", STORE, "index/store.sqlite3-journal"] {
-        fs::copy(f.state.join(name), state.join(name)).unwrap();
-    }
-    Connection::open_with_flags(state.join(STORE), OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .unwrap()
-        .execute_batch("BEGIN IMMEDIATE; ROLLBACK;")
-        .unwrap();
+    let report = recover_index(workspace, binding, state).unwrap();
+    assert!(report.recovered);
+    assert_eq!(
+        report.schema_version,
+        if stage == "migration" { 4 } else { 7 }
+    );
+    assert_eq!(fs::read(&db).unwrap(), original);
     assert_eq!(
         crate::inspect_index(workspace, binding, state).unwrap(),
         history
     );
-    if stage == "migration" {
+    let attempts = || crate::inspect_extraction_attempts(workspace, binding, state).unwrap();
+    if let Some(ref earlier) = extraction {
+        assert_eq!(&attempts(), earlier);
+    }
+    assert_eq!(search("notes"), old);
+    assert_eq!(search("previous extraction"), terms);
+    assert_eq!(search("candidate"), serde_json::json!([]));
+    assert_eq!(fixture::snapshot(workspace), sources);
+    match stage {
+        "assert" => {
+            let saved =
+                crate::assert_document(workspace, binding, state, &view.generation, &groups)
+                    .unwrap();
+            assert_eq!(
+                crate::inspect_index(workspace, binding, state)
+                    .unwrap()
+                    .assertions,
+                [saved]
+            );
+        }
+        "rebuild" => {
+            rebuild_index(workspace, binding, state).unwrap();
+            assert_eq!(search("previous extraction"), terms);
+        }
+        _ => {
+            refresh_index(workspace, binding, state).unwrap();
+            assert_eq!(search("previous extraction"), serde_json::json!([]));
+        }
+    }
+    if stage != "assert" {
+        assert_eq!(search("candidate").as_array().unwrap().len(), 1);
         assert_eq!(
-            index_status(workspace, binding, state)
+            crate::inspect_index(workspace, binding, state)
                 .unwrap()
-                .schema_version,
-            4
+                .assertions,
+            history.assertions
         );
     }
-    let recovered = search_index(workspace, binding, state, "notes").unwrap();
-    assert_eq!(recovered.len(), 1);
-    assert_eq!(recovered[0].occurrence_id, old[0].occurrence_id);
-    assert!(
-        search_index(workspace, binding, state, "candidate")
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(f.snapshot(), before);
+    assert_eq!(attempts(), extraction.unwrap_or_default());
+    assert_eq!(fixture::snapshot(workspace), sources);
 }
 
 fn append(view: &crate::Baseline) -> crate::SidecarAppend<'_> {

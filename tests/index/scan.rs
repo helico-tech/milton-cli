@@ -177,6 +177,17 @@ fn extraction_cli_uses_only_embedded_pins_and_requires_explicit_retry() {
     assert_eq!(recorded.as_array().unwrap().len(), 3);
     assert_eq!(recorded[2]["status"], "succeeded");
     assert_eq!(snapshot(&f.workspace), original);
+    f.write_journal(&[]);
+    let before = f.snapshot();
+    super::error(
+        invoke(&current, &digest(&f)).output().unwrap(),
+        "interrupted_commit",
+    );
+    assert_eq!(f.snapshot(), before);
+    assert_eq!(
+        f.success("recover", &[]),
+        json!({"schema_version":7,"recovered":true})
+    );
     build(None);
     super::error(
         invoke(&current, &digest(&f)).output().unwrap(),
@@ -394,7 +405,8 @@ fn extraction_native_never_records_partial_delivery() {
         ])
         .env(CHILD, "1")
         .stdout(std::process::Stdio::piped());
-        let output = super::watched(&mut cmd, |_| {});
+        // Several 4 MiB deliveries can exceed the shared guard on a busy machine.
+        let output = super::watched_for(std::time::Duration::from_secs(20), &mut cmd, |_| {});
         assert!(
             output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
             "{output:?}"
