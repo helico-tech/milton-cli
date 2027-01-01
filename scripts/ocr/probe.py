@@ -1,4 +1,5 @@
 """Manual native runner probe. Only 'check' is for development hosts."""
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from contextlib import redirect_stderr, redirect_stdout
 import gzip
@@ -312,7 +313,7 @@ def load_edges(path, output, names):
             'invalid output')
     header, *commands = output.decode().split('\nLoad command ')
     require(header in (f'{path}:', f'{path} (architecture arm64):') and commands, 'invalid header')
-    edges = set()
+    edges = []
     for number, block in enumerate(commands):
         rows = [line.strip() for line in block.splitlines()]
         require(len(rows) >= 3 and rows[0] == str(number) and
@@ -341,7 +342,7 @@ def load_edges(path, output, names):
             ) if target.startswith(prefix)), 'unknown')
             if kind in ('usr-lib', 'system-library') and '..' in target.split('/'):
                 kind = 'unknown'
-            edges.add((kind, name))
+            edges.append((kind, name))
     return sorted(edges)
 
 
@@ -360,6 +361,7 @@ def declared_edges(root, expected, seen, names, tool, incomplete):
     images = ([main] if main in seen else []) + sorted(seen - {main})
     edges = []
     pairs = set()
+    repeated = False
     missing = names.copy()
     incomplete |= main not in seen or len(images) > 32
     for path in images[:32]:
@@ -370,15 +372,17 @@ def declared_edges(root, expected, seen, names, tool, incomplete):
             for kind, name in load_edges(path, tool(path), names):
                 missing.discard(name)
                 incomplete |= kind == 'unknown'
+                repeated |= (source, name) in pairs
                 pairs.add((source, name))
                 edges.append(f'{source}->{kind}:{name}')
         except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
             incomplete = True
+    edges = list(dict.fromkeys(edges))
     if not edges:
         return '; declared=unavailable', pairs, True
     incomplete = incomplete or bool(missing) or len(edges) > 8
     status = '; incomplete declarations' if incomplete else '; partial declarations'
-    return '; declared=' + ','.join(edges[:8]) + status, pairs, incomplete
+    return '; declared=' + ','.join(edges[:8]) + status, pairs, incomplete or repeated
 
 
 def require_binding(ok, category):
@@ -413,20 +417,17 @@ def binding_status(row, address):
             re.fullmatch(r'Setting up kernel page-in linking for subcache [0-9]+', row) or
             re.fullmatch(r'__map_with_linking_np\((?:/.+|subcache [0-9]+)\) failed, falling back to linking in-process',
                          row) or
-            re.fullmatch(r'(?:set vm\.footprint_suspend=[01]|vm\.footprint_suspend => -?[0-9]+, errno=[0-9]+)', row) or
             re.fullmatch(rf'(?:dyld cache function variant patch: \*|cache patch: ){address} = {address}', row) or
             re.fullmatch(rf'mprotect {address}->{address} to read-(?:only|write) \(.+\)', row) or
-            re.fullmatch(r"looking for weak-def symbol .+|  using .+ from (?:libc\+\+\.dylib|(?:self|dependent) .+)|"
-                         r"  using (?:non-weak )?'.+' in .+|"
-                         r"  found .+ in map, using impl from .+|  found use of '.+' in cache, need to override: .+|"
-                         r"  did not find unhidden '.+', trying self \(.+\)", row))
+            row.startswith(("looking for weak-def symbol '", "  using '", "  using non-weak '",
+                            "  found ", "  did not find unhidden '")))
 
 
 def binding_targets(trace, images, names):
     ranges = []
     binds = []
     unrecognized = 0
-    mapped = set()
+    mapped = defaultdict(set)
     page_in = False
     image = None
     address = r'0x[0-9a-fA-F]{1,16}'
@@ -442,12 +443,15 @@ def binding_targets(trace, images, names):
             # Page-in linking lists subranges again, not new mappings.
             page_in = header[1].startswith('Setting up')
             image = None if page_in else header[2]
+            if page_in:
+                continue
+            paths = mapped[image.rsplit('/', 1)[-1]]
             if image in images:
-                require_binding(image not in mapped, 'repeated mapping')
+                require_binding(image not in paths, 'repeated mapping')
                 require_binding(header[1] != 'Kernel mapped' and
                                 (header[1] == 'Mapping' or images[image][1] == 'system'), 'invalid mapping')
-                mapped.add(image)
                 segments = set()
+            paths.add(image)
             continue
         match = segment.fullmatch(row)
         if match and (image or page_in):
@@ -472,23 +476,29 @@ def binding_targets(trace, images, names):
     ranges.sort()
     for previous, current in zip(ranges, ranges[1:]):
         require_binding(previous[1] <= current[0], 'overlapping ranges')
-    return ranges, binds, unrecognized
+    return ranges, binds, mapped, unrecognized
 
 
-def binding_summary(ranges, binds, images, sources, names, pairs, incomplete):
+def binding_summary(ranges, binds, images, sources, ambiguous, pairs, incomplete):
     counts = defaultdict(Counter)
     others = {}
+    starts = [start for start, _, _ in ranges]
     for source, target, address in binds:
-        if source in names:
+        reportable = re.fullmatch(r'[A-Za-z0-9.+_-]{1,79}', source)
+        if source in ambiguous and reportable:
             source = f'ambiguous:{source}'
             incomplete = True
-        elif source in sources and re.fullmatch(r'[A-Za-z0-9.+_-]{1,79}', source):
+        elif source in sources and reportable:
             source = sources[source]
         else:
             source = others.setdefault(source, f'other:{len(others) + 1}')
             incomplete = True
-        provider = next((images[path][1] for start, end, path in ranges
-                         if start <= address < end and images[path][0] == target), 'unknown')
+        index = bisect_right(starts, address) - 1
+        provider = 'unknown'
+        if index >= 0:
+            _, end, path = ranges[index]
+            if address < end and images[path][0] == target:
+                provider = images[path][1]
         counts[source, target][provider] += 1
         incomplete |= provider == 'unknown'
     incomplete |= not pairs.issubset(counts) or len(counts) > 8
@@ -503,19 +513,26 @@ def providers(root, expected, seen, overlaps, pairs, incomplete, diagnostic):
         trace = diagnostic()
         names = {name for _, name in overlaps}
         images = {path: (name, 'system') for (_, name), paths in overlaps.items() for path in paths}
-        sources = {}
         for path in seen:
             verify_image(root, expected, path)
-            sources[path.name] = 'main' if path == root / 'bin/tesseract' else path.name
             if path.name in names:
                 images[str(path)] = (path.name, 'packaged')
-        ranges, binds, unrecognized = binding_targets(trace, images, names)
-        summary = binding_summary(ranges, binds, images, sources, names, pairs, incomplete or bool(unrecognized))
+        ranges, binds, mapped, unrecognized = binding_targets(trace, images, names)
+        # A diagnostic-only alias would drop binds logged under that other leaf.
+        pins = {expected.get(Path('lib') / name) for name in names}
+        incomplete |= any(p.parent == Path('lib') and sha in pins and p.name not in names and
+                          str(root / p) in mapped.get(p.name, ()) for p, sha in expected.items())
+        sources = {p.name: 'main' if p == root / 'bin/tesseract' else p.name
+                   for p in seen if mapped[p.name] == {str(p)}}
+        ambiguous = names | {p.name for p in seen if len(mapped[p.name]) > 1}
+        summary = binding_summary(ranges, binds, images, sources, ambiguous, pairs, incomplete or bool(unrecognized))
         return summary + (f'; unrecognized={unrecognized}' if unrecognized else '')
     except TraceError as error:
         return 'unavailable: ' + error.category
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError):
         return 'unavailable: launch'
+    except Exception:
+        return 'unavailable: internal'
 
 
 def check_libraries(root, expected, trace, mac, *, listing=False, tool=None, diagnostic=None):
@@ -544,11 +561,13 @@ def check_libraries(root, expected, trace, mac, *, listing=False, tool=None, dia
     if overlaps:
         # The packaged alias may appear after the OS image.
         details = []
+        alias_gap = False
         shown = sorted(overlaps)[:4]
         for origin, name in shown:
             pin = expected.get(Path('lib') / name)
             aliases = sorted(p.name for p in seen if p.parent == root / 'lib' and pin and
                              expected[p.relative_to(root)] == pin)
+            alias_gap |= aliases != [name]
             loaded = name if name in aliases else next(iter(aliases), 'none')
             if not re.fullmatch(r'[A-Za-z0-9.+_-]{1,79}', loaded):
                 loaded = 'redacted'
@@ -558,7 +577,8 @@ def check_libraries(root, expected, trace, mac, *, listing=False, tool=None, dia
             evidence, pairs, incomplete = declared_edges(root, expected, seen, {name for _, name in shown},
                                                          tool, bool(suffix) or len(overlaps) > 4)
         if diagnostic:
-            evidence += '; providers=' + providers(root, expected, seen, overlaps, pairs, incomplete, diagnostic)
+            evidence += '; providers=' + providers(root, expected, seen, overlaps, pairs,
+                                                    incomplete or alias_gap, diagnostic)
         raise ValueError(f'system fallback ({len(overlaps)}): ' + '; '.join(details) + suffix + evidence)
     if mac:
         seen.remove(root / 'bin/tesseract')
@@ -800,7 +820,7 @@ def check_dyld(root, engine):
     partial = '; partial declarations'
     rejects(lambda: parse(collisions, tool=synthetic), reason + edges + partial)
     require(calls == [main, *sorted([*paths, root / z, root / xz])], 'unexpected inspection targets')
-    check_providers(root, pins, collisions, synthetic, reason + edges + partial)
+    check_providers(root, pins, collisions, synthetic, dylib, reason + edges + partial)
     partial_edges = edges.split(',')[0] + '; incomplete declarations'
     rejects(lambda: parse([*collisions, 'private'], tool=synthetic),
             reason + '; incomplete trace: malformed-record' + edges + '; incomplete declarations')
@@ -992,7 +1012,7 @@ def check_sizes(root):
     rejects(lambda: extract(selected=5), 'runtime member too large')
 
 
-def check_providers(root, pins, collisions, tool, rejection):
+def check_providers(root, pins, collisions, tool, dylib, rejection):
     from unittest.mock import patch
 
     main = root / 'bin/tesseract'
@@ -1029,10 +1049,10 @@ def check_providers(root, pins, collisions, tool, rejection):
     shared = '    __LINKEDIT (r..) 0x000000009000->0x00000000A000 '
     startup = rows('re-using existing shared cache (/private/cache):',
                    '        0x00001000->0x0000FFFF init=5, max=5 __TEXT',
-                   'marking shared cache range 0x1 permissions: 0x000001000 -> 0x000002000',
-                   'set vm.footprint_suspend=1', 'vm.footprint_suspend => -1, errno=2',
-                   'looking for weak-def symbol _private', '  using _private from libc++.dylib',
-                   '<tesseract/bind#2> -> 0x1000', '<tesseract/bind#3> -> missing-weak-bind')
+                   'marking shared cache range 0x1 permissions: 0x000001000 -> 0x000002000')
+    lept = root / 'lib/libleptonica.6.dylib'
+    source = rows(f'Mapping {lept}', '        __TEXT (r.x) 0x000000006000->0x000000007000')
+    foreign = source.replace(str(lept).encode(), b'/unexpected/libleptonica.6.dylib')
     main_text = '        __TEXT (r.x) 0x000000000800->0x000000001000 '
     blocks = rows(f'Kernel mapped {main}',
                   '    __PAGEZERO (...) 0x000000000100->0x000000000900 ',
@@ -1043,11 +1063,12 @@ def check_providers(root, pins, collisions, tool, rejection):
                   'Using mapping in dyld cache for /usr/lib/libz.1.dylib',
                   '        __TEXT (r.x) 0x000000004000->0x000000005000 ', shared,
                   'Using mapping in dyld cache for /usr/lib/liblzma.5.dylib',
-                  '        __TEXT (r.x) 0x000000005000->0x000000006000 ', shared)
-    binds = rows('<tesseract/bind#0> -> 0x1000 (libz.1.dylib/_private)',
-                 'fixup: *0x000000001100 = 0x000000001000 <tesseract/bind#0>')
+                  '        __TEXT (r.x) 0x000000005000->0x000000006000 ', shared) + source
+    binds = rows('<tesseract/bind#0> -> 0x1000 (libz.1.dylib/_private)')
     trace_ok = startup + blocks + binds + rows(
-        '<libleptonica.6.dylib/bind#1> -> 0x2010 (liblzma.5.dylib/_private)')
+        '<tesseract/bind#1> -> 0x1000', '<tesseract/bind#2> -> missing-weak-bind',
+        '<libleptonica.6.dylib/bind#0> -> 0x2010 (liblzma.5.dylib/_private)',
+        'fixup: *0x000000001100 = 0x000000001000 <tesseract/bind#0>')
     surprise = rows('private 0x1000 /private _private')
     orphan = rows('        __DATA (rw.) 0x000000002000->0x000000003000')
     before_xz = rows(f'Mapping {xz}')
@@ -1056,6 +1077,33 @@ def check_providers(root, pins, collisions, tool, rejection):
                 'main->libz.1.dylib packaged=1 system=0 unknown=0')
     complete = packaged + '; complete bindings'
     incomplete = '; incomplete bindings'
+
+    def check_incomplete(reason, *, inspect=tool, expected=pins, first=libraries, trace=trace_ok, counts=packaged):
+        rejects(lambda: check_libraries(root, expected, first, True, tool=inspect, diagnostic=lambda: trace),
+                reason + '; providers=' + counts + incomplete)
+
+    check_incomplete(rejection.split('; declared=')[0] + '; declared=unavailable', inspect=lambda p: b'')
+    for name in ('@rpath/libz.1.dylib', '/usr/lib/libz.1.dylib'):
+        def two_imports(path):
+            return tool(path) + (dylib('LC_LOAD_DYLIB', name, 1) if path == main else b'')
+
+        extra = 'main->rpath:libz.1.dylib,' if name.startswith('@') else ''
+        check_incomplete(rejection.replace('declared=', 'declared=' + extra), inspect=two_imports)
+
+    alias = z.with_name('libz.1.3.1.dylib')
+    alias.write_bytes(z.read_bytes())
+    alias_pins = {**pins, alias.relative_to(root): pins[z.relative_to(root)]}
+    alias_map = rows(f'Mapping {alias}', '        __TEXT (r.x) 0x000000007000->0x000000008000')
+    both = trace_ok.replace(source, source + alias_map)
+    check_incomplete(rejection, expected=alias_pins, trace=both)
+    check_incomplete(rejection, expected=alias_pins, first=libraries + f'dyld[7]: {alias}\n'.encode())
+    original, alternate = str(z).encode(), str(alias).encode()
+    alias_only = trace_ok.replace(original, alternate).replace(b'0x1000 (libz', b'0x4001 (libz')
+    alias_only += rows('<tesseract/bind#3> -> 0x1000 (libz.1.3.1.dylib/_private)')
+    check_incomplete(rejection.replace('packaged=libz.1.dylib', 'packaged=' + alias.name),
+                     expected=alias_pins, first=libraries.replace(original, alternate), trace=alias_only,
+                     counts=packaged.replace('libz.1.dylib packaged=1 system=0', 'libz.1.dylib packaged=0 system=1'))
+
     with patch.object(subprocess, 'run', side_effect=launch), patch(__name__ + '.otool', tool), \
             patch.object(sys, 'platform', 'darwin'):
         commands = []
@@ -1073,6 +1121,16 @@ def check_providers(root, pins, collisions, tool, rejection):
         require(commands == [sandbox + [main, 'stdin']], 'unexpected recognition diagnostic')
         for trace, result, summary in (
             (trace_ok, 0, complete),
+            *((trace_ok.replace(source, replacement), 0,
+               packaged.split(',')[1] + ',' + packaged.split(',')[0].replace(lept.name, 'other:1') + incomplete)
+              for replacement in (b'', foreign)),
+            (trace_ok.replace(source, source + foreign), 0, 'ambiguous:' + packaged + incomplete),
+            (trace_ok, LookupError('private'), 'unavailable: internal'),
+            (trace_ok + rows("  did not find unhidden 'x" + "', trying self (" * 4096), 0, complete),
+            (trace_ok + rows('set vm.footprint_suspend=1', 'looking for weak-def symbol _private',
+                             '  using _private from libc++.dylib'), 0, packaged + incomplete + '; unrecognized=3'),
+            (trace_ok.replace(b'0x2010', b'0x3000'), 0,
+             packaged.replace('packaged=1 system=0 unknown=0', 'packaged=0 system=0 unknown=1', 1) + incomplete),
             (trace_ok.replace(rows(main_text), rows(main_text) + empty), 0, complete),
             (trace_ok.replace(rows(shared), empty + rows(shared), 1), 0, complete),
             (trace_ok.replace(rows(shared), empty * 2 + rows(shared), 1), 0, 'unavailable: repeated mapping'),
@@ -1100,7 +1158,7 @@ def check_providers(root, pins, collisions, tool, rejection):
             (trace_ok + rows(*(f'<extra{i}/bind#0> -> 0x1000 (libz.1.dylib/_private)' for i in range(7))), 0,
              packaged + ''.join(f',other:{i}->libz.1.dylib packaged=1 system=0 unknown=0'
                                 for i in range(1, 7)) + incomplete),
-            (trace_ok.replace(b'libleptonica.6.dylib', b'libz.1.dylib'), 0,
+            (trace_ok.replace(b'<libleptonica.6.dylib', b'<libz.1.dylib'), 0,
              'ambiguous:libz.1.dylib->liblzma.5.dylib packaged=1 system=0 unknown=0,' + packaged.split(',')[1] + incomplete),
             (surprise + trace_ok, 0, packaged + incomplete + '; unrecognized=1'),
             (trace_ok + surprise, 0, packaged + incomplete + '; unrecognized=1'),
