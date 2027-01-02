@@ -39,6 +39,9 @@ A form of a **Document**, such as the received scan or a searchable derivative. 
 **Sidecar**:
 The editable companion to an archived **File** containing its descriptive metadata and notes.
 
+**Document Text**:
+Derived text read directly from a PDF or recognized from page images. It belongs to exact file bytes, not a path or a logical **Document**, and does not replace a **Sidecar**.
+
 **Provenance**:
 The history of where evidence came from and how it was transformed. A forwarded attachment has another source even when its bytes are unchanged.
 

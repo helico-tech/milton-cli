@@ -186,7 +186,7 @@ fn extraction_cli_uses_only_embedded_pins_and_requires_explicit_retry() {
     assert_eq!(f.snapshot(), before);
     assert_eq!(
         f.success("recover", &[]),
-        json!({"schema_version":13,"recovered":true})
+        json!({"schema_version":14,"recovered":true})
     );
     build(None);
     super::error(
@@ -259,7 +259,7 @@ fn native_hits(f: &Fixture, query: &str) -> Vec<milton::EnrichedSearchHit> {
     let hits = milton::search_index_with_extractions(w, b, s, query).unwrap();
     assert_eq!(
         f.success("search", &[query]),
-        serde_json::json!({"hits": hits})
+        serde_json::json!({"hits": hits, "without_current_text": 1})
     );
     hits
 }
@@ -475,7 +475,7 @@ fn extraction_records_verified_delivery_without_exporting_text() {
             "extraction_match":{"attempt_id":result.attempt_id,"generation":generation,
                 "profile":result.profile,"adapter_sha256":result.expected_adapter,
                 "engine_sha256":result.expected_engine,"model_sha256":result.expected_model}
-        }]})
+        }], "without_current_text": 1})
     );
     assert!(
         milton::search_index(&f.workspace, &f.binding, &f.state, MODEL)
@@ -578,7 +578,7 @@ fn extraction_merges_sources_by_occurrence_in_path_order_not_extraction_order() 
     assert_eq!(
         String::from_utf8(human.stdout).unwrap(),
         format!(
-            "Hits: 2\n  {} archive/a.pgm [extraction: {first}]\n  {occurrence_id} archive/nota.pdf [path] [sidecar: archive/nota.pdf.md] [extraction: {second}]\n",
+            "Hits: 2\n  {} archive/a.pgm [extraction: {first}]\n  {occurrence_id} archive/nota.pdf [path] [sidecar: archive/nota.pdf.md] [extraction: {second}]\nDocuments without current text: 1. Run `milton index read`.\n",
             view.occurrences[0].occurrence_id.0
         )
     );
@@ -641,7 +641,7 @@ fn extraction_cannot_start_without_schema_seven() {
     let (f, generation, id) = setup(IMAGE);
     rusqlite::Connection::open(f.db())
         .unwrap()
-        .execute_batch("DROP TABLE reply_sent; DROP TABLE reply_approvals; DROP TABLE reply_drafts; DROP TABLE work_evidence; DROP TABLE work_versions; DROP TABLE mail_imports; DROP TABLE filing_operations; DROP TABLE filing_approvals; DROP TABLE filing_plans; DROP TABLE extraction_terms; PRAGMA user_version=6")
+        .execute_batch("DROP TABLE document_terms; DROP TABLE document_paths; DROP TABLE document_content; DROP TABLE reply_sent; DROP TABLE reply_approvals; DROP TABLE reply_drafts; DROP TABLE work_evidence; DROP TABLE work_versions; DROP TABLE mail_imports; DROP TABLE filing_operations; DROP TABLE filing_approvals; DROP TABLE filing_plans; DROP TABLE extraction_terms; PRAGMA user_version=6")
         .unwrap();
     let req = request(&generation, &id, &f.binding, [0; 32]);
     let before = f.snapshot();

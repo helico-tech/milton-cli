@@ -47,6 +47,10 @@ Import EML and read from provider adapters without changing mailboxes. **Exit:**
 
 Connect parties, correspondence, obligations, tasks and expectations, with optional cases. **Exit:** complete the [accountant scenario](vision.md#a-useful-end-to-end-test) from a body-only request to a reviewable package. Distinguish the draft, exact approval and matching imported message without sending mail. See the [synthetic example](../README.md#track-synthetic-administrative-work). Also track a standalone task without a case. Financial documents are in scope; finance is not.
 
+## 0.10 — Real documents
+
+Read and find text in ordinary archived PDFs, scans and photos. **Exit:** a word that occurs only in a scanned PDF or photo is found with the real tools on macOS and Linux; failures are visible and can be retried; an archive on an external drive works after reconnection; no original changes.
+
 ## 1.0 — Bounded delegation
 
 Let external orchestrators handle assigned work within explicit grants. **Exit:** demonstrate OS-enforced isolation, a permitted job with verified audit evidence, and denied out-of-scope, revoked, stale and self-approved requests. Fail closed without isolation. No sending, payments or deletion.

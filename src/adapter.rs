@@ -60,14 +60,14 @@ const MODEL: &str = "eng.traineddata";
 pub(crate) struct Limits {
     pub input: usize,
     pub stdout: usize,
-    pub stderr: usize,
+    pub stderr: Option<usize>,
     pub time: Duration,
 }
 
 const ADAPTER_LIMITS: Limits = Limits {
     input: 8 * 1024 * 1024,
     stdout: 1024 * 1024,
-    stderr: 64 * 1024,
+    stderr: Some(64 * 1024),
     time: Duration::from_secs(5),
 };
 
@@ -164,7 +164,11 @@ pub(crate) fn run_bounded_bytes(
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(if limits.stderr.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .spawn()
         .map_err(|_| Invocation)?;
     let result = exchange(&mut child, input, deadline, limits, delivered);
@@ -209,14 +213,17 @@ fn exchange(
 ) -> Result<(Vec<u8>, ExitStatus), AdapterError> {
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take().unwrap();
-    let mut stderr = child.stderr.take().unwrap();
+    let mut stderr = child.stderr.take().zip(limits.stderr);
     nonblocking(stdin.as_ref().unwrap())?;
     nonblocking(&stdout)?;
-    nonblocking(&stderr)?;
+    if let Some((pipe, _)) = &stderr {
+        nonblocking(pipe)?;
+    }
     // Growing step by step leaves large freed blocks behind when called repeatedly on macOS.
     let mut output = Vec::with_capacity(limits.stdout);
     let mut buffer = [0; 16384];
-    let mut stderr_bytes = 0;
+    let initial_wait = if limits.stderr.is_none() { 50 } else { 1000 };
+    let mut idle_us = initial_wait;
     // Give each pipe one turn per deadline check, including while stdin stalls.
     while Instant::now() < deadline {
         let mut progress = false;
@@ -242,14 +249,16 @@ fn exchange(
             output.extend_from_slice(&buffer[..n]);
             progress |= n > 0;
         }
-        let err = read_pipe(&mut stderr, &mut buffer)?;
-        if let Some(n) = err {
-            stderr_bytes += n;
-            if stderr_bytes > limits.stderr {
-                return Err(StderrLimit);
+        let err = if let Some((pipe, remaining)) = &mut stderr {
+            let err = read_pipe(pipe, &mut buffer)?;
+            if let Some(n) = err {
+                *remaining = remaining.checked_sub(n).ok_or(StderrLimit)?;
+                progress |= n > 0;
             }
-            progress |= n > 0;
-        }
+            err
+        } else {
+            Some(0)
+        };
         if stdin.is_none()
             && out == Some(0)
             && err == Some(0)
@@ -257,8 +266,11 @@ fn exchange(
         {
             return Ok((output, status));
         }
-        if !progress {
-            std::thread::sleep(Duration::from_millis(1));
+        if progress {
+            idle_us = initial_wait;
+        } else {
+            std::thread::sleep(Duration::from_micros(idle_us));
+            idle_us = (idle_us * 2).min(1000);
         }
     }
     Err(Timeout)

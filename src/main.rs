@@ -80,6 +80,21 @@ enum Index {
     Recover(IndexPaths),
     /// Refresh paths and paired Markdown, upgrading the store if necessary.
     Refresh(IndexPaths),
+    /// Read PDF, JPEG, PNG and TIFF text from the last refresh.
+    Read {
+        #[command(flatten)]
+        paths: IndexPaths,
+        /// Try previously failed files again.
+        #[arg(long)]
+        retry: bool,
+    },
+    /// Show retained text for a path from search or relative to the archive.
+    Text {
+        #[command(flatten)]
+        paths: IndexPaths,
+        #[arg(value_name = "ARCHIVE_PATH")]
+        archive_path: String,
+    },
     /// Inspect published locations and explicit document assertions.
     Inspect(IndexPaths),
     /// List extraction attempts in recorded order without paths or text.
@@ -605,6 +620,107 @@ fn write_report(cli: &Cli, emit: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Res
     }
 }
 
+fn print_document_read(cli: &Cli, p: &IndexPaths, retry: bool) -> Result<()> {
+    let report = index_result(
+        cli,
+        milton::read_documents(
+            &p.workspace,
+            &p.binding,
+            &p.state,
+            retry,
+            |path, position, total| {
+                if !cli.json {
+                    eprintln!("reading {position} of {total}: {}", path.escape_debug());
+                }
+            },
+        ),
+    )?;
+    if cli.json {
+        print_evidence(cli, &report)?;
+    } else {
+        write_report(cli, |out| {
+            writeln!(
+                out,
+                "Read: {}; already read: {}; without text: {}; failed: {}",
+                report.read,
+                report.already_read,
+                report.without_text,
+                report.failed.len()
+            )?;
+            for entry in &report.failed {
+                let hint = if entry.reason == "refresh_required" {
+                    " (refresh and run again)"
+                } else {
+                    ""
+                };
+                write!(
+                    out,
+                    "  {}: {}{hint}",
+                    entry.path.escape_debug(),
+                    entry.reason
+                )?;
+                if !entry.failed_pages.is_empty() {
+                    write!(out, " (failed pages: {})", page_ranges(&entry.failed_pages))?;
+                }
+                writeln!(out)?;
+            }
+            for path in &report.without_text_paths {
+                writeln!(out, "  {}: no text", path.escape_debug())?;
+            }
+            for (extension, count) in &report.skipped {
+                writeln!(
+                    out,
+                    "Skipped unsupported {}: {count}",
+                    extension.escape_debug()
+                )?;
+            }
+            if let Some(error) = &report.stopped {
+                writeln!(out, "Stopped: {error}")?;
+            }
+            Ok(())
+        });
+    }
+    if !report.failed.is_empty() || report.stopped.is_some() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn page_ranges(mut pages: &[usize]) -> String {
+    let mut ranges = Vec::new();
+    while let Some((&start, rest)) = pages.split_first() {
+        let run = rest
+            .iter()
+            .zip(pages)
+            .take_while(|(next, prior)| prior.checked_add(1) == Some(**next))
+            .count();
+        let end = pages[run];
+        ranges.push(if start == end {
+            start.to_string()
+        } else {
+            format!("{start}–{end}")
+        });
+        pages = &rest[run..];
+    }
+    ranges.join(", ")
+}
+
+fn print_document_text(out: &mut impl Write, text: &str) -> io::Result<()> {
+    let mut begin = 0;
+    for (i, c) in text.char_indices() {
+        if c != '\n' && (c.is_control() || (c >= '\x7f' && c.escape_debug().next() == Some('\\'))) {
+            out.write_all(&text.as_bytes()[begin..i])?;
+            write!(out, "{}", c.escape_debug())?;
+            begin = i + c.len_utf8();
+        }
+    }
+    out.write_all(&text.as_bytes()[begin..])?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 fn run(cli: &Cli) -> Result<()> {
     let (path, workspace, label) = match &cli.command {
         Command::Baseline { workspace, binding } => {
@@ -666,6 +782,34 @@ fn run(cli: &Cli) -> Result<()> {
                     return Ok(());
                 }
                 Index::Refresh(p) => milton::refresh_index(&p.workspace, &p.binding, &p.state),
+                Index::Read { paths: p, retry } => {
+                    return print_document_read(cli, p, *retry);
+                }
+                Index::Text {
+                    paths: p,
+                    archive_path,
+                } => {
+                    let report = index_result(
+                        cli,
+                        milton::read_document_text(
+                            &p.workspace,
+                            &p.binding,
+                            &p.state,
+                            archive_path,
+                        ),
+                    )?;
+                    if cli.json {
+                        return print_evidence(cli, report);
+                    }
+                    if !report.failed_pages.is_empty() {
+                        eprintln!(
+                            "Missing recognition on pages: {}",
+                            page_ranges(&report.failed_pages)
+                        );
+                    }
+                    write_report(cli, |out| print_document_text(out, &report.text));
+                    return Ok(());
+                }
                 Index::Rebuild(p) => milton::rebuild_index(&p.workspace, &p.binding, &p.state),
                 Index::Extract {
                     paths: p,
@@ -735,23 +879,19 @@ fn run(cli: &Cli) -> Result<()> {
                     );
                 }
                 Index::Search { paths: p, query } => {
-                    let hits = index_result(
+                    let report = index_result(
                         cli,
-                        milton::search_index_with_extractions(
-                            &p.workspace,
-                            &p.binding,
-                            &p.state,
-                            query,
-                        ),
+                        milton::search_index_report(&p.workspace, &p.binding, &p.state, query),
                     )?;
                     if cli.json {
-                        return print_evidence(cli, serde_json::json!({"hits": hits}));
+                        return print_evidence(cli, report);
                     } else {
-                        println!("Hits: {}", hits.len());
+                        println!("Hits: {}", report.hits.len());
                         for milton::EnrichedSearchHit {
                             hit,
                             extraction_match,
-                        } in hits
+                            document_text_match,
+                        } in report.hits
                         {
                             print!("  {} {}", hit.occurrence_id, hit.path.escape_debug());
                             if hit.path_match {
@@ -765,7 +905,21 @@ fn run(cli: &Cli) -> Result<()> {
                             if let Some(source) = extraction_match {
                                 print!(" [extraction: {}]", source.attempt_id.0);
                             }
+                            if document_text_match {
+                                print!(" [document text]");
+                            }
                             println!();
+                        }
+                        if report.without_current_text != 0 {
+                            let refresh = if report.withheld_text_hits != 0 {
+                                "Run `milton index refresh`, then `milton index read`."
+                            } else {
+                                "Run `milton index read`."
+                            };
+                            println!(
+                                "Documents without current text: {}. {refresh}",
+                                report.without_current_text
+                            );
                         }
                     }
                     return Ok(());

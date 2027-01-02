@@ -119,7 +119,7 @@ fn invalid_arguments_do_not_echo_private_input() {
 }
 
 #[test]
-fn nonblocking_workspace_reader_never_locks_index_state() {
+fn baseline_waits_for_the_workspace_but_never_locks_index_state() {
     let f = fixture();
     let lock = fs::File::open(&f.workspace).unwrap();
     let state = fs::File::open(&f.state).unwrap();
@@ -130,6 +130,14 @@ fn nonblocking_workspace_reader_never_locks_index_state() {
     lock.try_lock().unwrap();
     let before = f.snapshot();
     rejected(cli(&f), "workspace_busy");
+    let out = watched(
+        cli(&f).stdout(Stdio::piped()).stderr(Stdio::piped()),
+        |_| {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            lock.unlock().unwrap();
+        },
+    );
+    assert!(out.status.success(), "{out:?}");
     assert_eq!(before, f.snapshot());
 }
 

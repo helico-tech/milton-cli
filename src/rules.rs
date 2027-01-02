@@ -121,7 +121,7 @@ const INSTRUCTION_LIMIT: u32 = 5_000_000;
 const CHILD_LIMITS: Limits = Limits {
     input: INPUT_LIMIT + 1 + RULE_LIMIT,
     stdout: CANDIDATE_LIMIT,
-    stderr: 0,
+    stderr: Some(0),
     time: Duration::from_secs(5),
 };
 

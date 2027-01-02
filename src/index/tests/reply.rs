@@ -75,7 +75,7 @@ fn only_refresh_migrates_schema_twelve_and_preserves_prior_work_and_imports() {
     init_index(w, b, s).unwrap();
     refresh_index(w, b, s).unwrap();
     Connection::open(s.join(STORE)).unwrap().execute_batch(
-        "DROP TABLE reply_sent; DROP TABLE reply_approvals; DROP TABLE reply_drafts; PRAGMA user_version=12",
+        "DROP TABLE document_terms; DROP TABLE document_paths; DROP TABLE document_content; DROP TABLE reply_sent; DROP TABLE reply_approvals; DROP TABLE reply_drafts; PRAGMA user_version=12",
     ).unwrap();
     work_tests::add_task(w, b, s, "Review statements").unwrap();
     change_work_evidence(w, b, s, 1, Link(Path::new("nota.pdf"))).unwrap();
@@ -94,7 +94,7 @@ fn only_refresh_migrates_schema_twelve_and_preserves_prior_work_and_imports() {
     assert_eq!(propose(w, b, s).unwrap_err().code(), "index_not_refreshed");
     assert_eq!(f.snapshot(), before);
     assert_eq!(rebuild_index(w, b, s).unwrap().schema_version, 12);
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 13);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 14);
     assert_eq!(work(), expected_work);
     assert_eq!(mail(), expected_mail);
     propose(w, b, s).unwrap();

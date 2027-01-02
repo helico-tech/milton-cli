@@ -879,7 +879,7 @@ fn schema_nine_refresh_preserves_earlier_records_and_enables_mail() {
     let f = store();
     let (w, b, s) = paths(&f);
     let db = Connection::open(s.join(STORE)).unwrap();
-    db.execute_batch("DROP TABLE reply_sent; DROP TABLE reply_approvals; DROP TABLE reply_drafts; DROP TABLE work_evidence; DROP TABLE work_versions; DROP TABLE mail_imports; PRAGMA user_version=9")
+    db.execute_batch("DROP TABLE document_terms; DROP TABLE document_paths; DROP TABLE document_content; DROP TABLE reply_sent; DROP TABLE reply_approvals; DROP TABLE reply_drafts; DROP TABLE work_evidence; DROP TABLE work_versions; DROP TABLE mail_imports; PRAGMA user_version=9")
         .unwrap();
     drop(db);
     filing_tests::prepare_rule_child(&f, "invoice");
@@ -907,7 +907,7 @@ fn schema_nine_refresh_preserves_earlier_records_and_enables_mail() {
         "index_not_refreshed"
     );
     let archive_before = fixture::snapshot(&archive(&f));
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 13);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 14);
     assert_eq!(fixture::snapshot(&archive(&f)), archive_before);
     assert_eq!(
         serde_json::to_value(crate::list_filing(w, b, s).unwrap()).unwrap(),

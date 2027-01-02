@@ -35,7 +35,7 @@ fn json_index(f: &Fixture, action: &str, args: &[&str]) -> Value {
 }
 
 fn refresh(f: &Fixture) {
-    assert_eq!(json_index(f, "refresh", &[]), json!({"schema_version": 13}));
+    assert_eq!(json_index(f, "refresh", &[]), json!({"schema_version": 14}));
 }
 
 fn refreshed(f: &Fixture) {
@@ -53,14 +53,14 @@ fn assert_hit(result: &Value, path: &str, path_match: bool, sidecar_match: bool)
         .filter(|id| !id.is_empty())
         .unwrap_or_else(|| panic!("expected a hit at {path}, got {result}"));
     assert_eq!(
-        result,
-        &json!({"hits": [{
+        result["hits"],
+        json!([{
             "occurrence_id": id,
             "path": path,
             "sidecar": format!("{path}.md"),
             "path_match": path_match,
             "sidecar_match": sidecar_match,
-        }]}),
+        }]),
     );
     id.to_owned()
 }
@@ -84,7 +84,7 @@ fn assert_json_error(output: Output, code: &str, context: &str) {
 fn refresh_forgets_stale_hits_but_recovers_occurrence_ids_by_location() {
     let f = fixture();
     refreshed(&f);
-    let no_hits = json!({"hits": []});
+    let no_hits = |pending| json!({"hits": [], "without_current_text": pending});
     let original = search(&f, "notes");
     let original_id = assert_hit(&original, "archive/nota.pdf", false, true);
     assert_eq!(
@@ -98,8 +98,8 @@ fn refresh_forgets_stale_hits_but_recovers_occurrence_ids_by_location() {
     }
     assert_eq!(search(&f, "notes"), original);
     refresh(&f);
-    assert_eq!(search(&f, "notes"), no_hits);
-    assert_eq!(search(&f, "nota"), no_hits);
+    assert_eq!(search(&f, "notes"), no_hits(0));
+    assert_eq!(search(&f, "nota"), no_hits(0));
 
     for (from, to) in [("nota.pdf", "moved.pdf"), ("nota.pdf.md", "moved.pdf.md")] {
         fs::rename(f.workspace.join(from), archive.join(to)).unwrap();
@@ -110,12 +110,14 @@ fn refresh_forgets_stale_hits_but_recovers_occurrence_ids_by_location() {
         assert_hit(&moved, "archive/moved.pdf", false, true),
         original_id
     );
-    assert_eq!(search(&f, "nota"), no_hits);
+    assert_eq!(search(&f, "nota"), no_hits(1));
 
     fs::write(archive.join("nota.pdf"), "different original bytes").unwrap();
     fs::write(archive.join("nota.pdf.md"), "replacement").unwrap();
     refresh(&f);
-    assert_eq!(search(&f, "notes"), moved);
+    let after_replacement = search(&f, "notes");
+    assert_eq!(after_replacement["hits"], moved["hits"]);
+    assert_eq!(after_replacement["without_current_text"], 2);
     assert_eq!(
         assert_hit(&search(&f, "replacement"), "archive/nota.pdf", false, true),
         original_id,
@@ -179,7 +181,9 @@ fn human_search_redacts_invalid_arguments_and_escapes_matching_paths() {
     let human = success(index(&f, "search").arg("notes").output().unwrap());
     assert_eq!(
         human,
-        format!("Hits: 1\n  {id} {escaped} [path] [sidecar: {escaped}.md]\n")
+        format!(
+            "Hits: 1\n  {id} {escaped} [path] [sidecar: {escaped}.md]\nDocuments without current text: 1. Run `milton index read`.\n"
+        )
     );
 
     let malformed = index(&f, "search")

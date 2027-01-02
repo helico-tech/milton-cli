@@ -4,6 +4,7 @@ use std::{
     io::Read,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -30,6 +31,24 @@ impl std::fmt::Display for VerificationError {
     }
 }
 impl std::error::Error for VerificationError {}
+
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+pub(crate) fn wait_for_lock<T, E>(
+    wait: Duration,
+    mut attempt: impl FnMut() -> Result<T, E>,
+    busy: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match attempt() {
+            Err(error) if busy(&error) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+}
 
 pub(crate) struct DirectoryLock {
     pub dir: File,
@@ -173,6 +192,7 @@ pub(crate) struct Verified {
     pub archive: File,
     pub root: String,
     pub bytes: [u8; 72],
+    pub config: String,
 }
 
 impl Verified {
@@ -180,6 +200,20 @@ impl Verified {
         let relative = path.strip_prefix(&self.root)?.strip_prefix('/')?;
         let file = self.open_regular(relative)?;
         (file.metadata().ok()?.nlink() == 1).then_some(file)
+    }
+
+    pub fn stat_file(&self, path: &str) -> Option<rustix::fs::Stat> {
+        let relative = path.strip_prefix(&self.root)?.strip_prefix('/')?;
+        let stat = match relative.rsplit_once('/') {
+            Some((parent, name)) => statat(
+                descend(&self.archive, parent)?,
+                name,
+                AtFlags::SYMLINK_NOFOLLOW,
+            ),
+            None => statat(&self.archive, relative, AtFlags::SYMLINK_NOFOLLOW),
+        }
+        .ok()?;
+        (FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile).then_some(stat)
     }
 
     pub fn open_regular(&self, relative: &str) -> Option<File> {
@@ -270,5 +304,6 @@ pub(crate) fn verified(workspace: &Path, binding: &Path) -> Result<Verified, Ver
         archive,
         root,
         bytes,
+        config: text,
     })
 }
