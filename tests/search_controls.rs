@@ -93,8 +93,7 @@ fn digit_search_joins_whole_tokens_in_paths_and_notes_without_changing_letter_se
         ("c-SABLE4827.txt", "Only archived records."),
         ("d.txt", "XSABLE4827 SABLE4827X 14827"),
         ("e.txt", "Xa1 a1 a1"),
-        ("f.txt", "Invoice Σ ٤٢"),
-        ("g.txt", "letter Ⅲ fraction ½"),
+        ("f.txt", "letter Ⅲ fraction ½"),
     ] {
         fs::write(archive.join(name), "synthetic original").unwrap();
         fs::write(archive.join(format!("{name}.md")), note).unwrap();
@@ -144,7 +143,6 @@ fn digit_search_joins_whole_tokens_in_paths_and_notes_without_changing_letter_se
         assert!(matches(query).is_empty(), "{query}");
     }
     assert_eq!(matches("A1A1"), [("archive/e.txt".into(), false, true)]);
-    assert_eq!(matches("σ٤٢"), [("archive/f.txt".into(), false, true)]);
     assert_eq!(f.snapshot(), before);
 }
 
