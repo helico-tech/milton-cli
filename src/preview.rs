@@ -93,12 +93,7 @@ pub(crate) fn valid_categories(categories: &[String]) -> bool {
 impl Context {
     pub(crate) fn validate(&self) -> Result<(), PreviewError> {
         let input = self;
-        let invalid_version = match input.version {
-            2 => input.text.is_none() || input.notes.is_some(),
-            3 => false,
-            _ => true,
-        };
-        if invalid_version
+        if input.version != 3
             || !(1..=255).contains(&input.name.len())
             || matches!(input.name.as_str(), "." | "..")
             || input.name.contains(['/', '\0'])
@@ -123,23 +118,19 @@ impl Context {
 
     pub(crate) fn revision(&self) -> Result<String, PreviewError> {
         Ok(hex(&Sha256::new()
-            .chain_update(if self.version == 2 {
-                b"milton:observation:v2\0"
-            } else {
-                b"milton:observation:v3\0"
-            })
+            .chain_update(b"milton:observation:v3\0")
             .chain_update(serde_json::to_vec(self).map_err(|_| PreviewError::InvalidContext)?)
             .finalize()))
     }
 }
 
 /// Check a synthetic Observed File (JSON ≤400 KiB) and candidate (JSON ≤512 bytes).
-/// Version 2 assigns a generation and occurrence_id (32 lowercase hex each),
+/// Version 3 assigns a generation and occurrence_id (32 lowercase hex each),
 /// sha256 (64 lowercase hex), 1–8 strictly sorted categories (1–32 ASCII lowercase
-/// letters), a file name (1–255 UTF-8 bytes) and text (≤64 KiB of UTF-8).
-/// Version 3 adds optional `notes` and uses them as `text` if `text` is omitted.
+/// letters) and a file name (1–255 UTF-8 bytes).
+/// `text` and `notes` are optional; omitted `text` uses the notes.
 /// Together, the two supplied strings may be up to 64 KiB of UTF-8.
-/// Accept `{"version":2,"none":true}` (or version 3 for version 3 input), or
+/// Accept `{"version":3,"none":true}`, or
 /// repeat version, generation, occurrence_id and sha256 with one assigned `category`.
 /// Revisions identify validated values, not JSON spelling, authenticity or approval.
 pub fn preview_category(context: &str, candidate: &str) -> Result<Preview, PreviewError> {
@@ -169,11 +160,7 @@ impl Context {
                 && self.categories.contains(&category) =>
             {
                 let revision = hex(&Sha256::new()
-                    .chain_update(if self.version == 2 {
-                        b"milton:category:v2\0"
-                    } else {
-                        b"milton:category:v3\0"
-                    })
+                    .chain_update(b"milton:category:v3\0")
                     .chain_update(&input_revision)
                     .chain_update(&category)
                     .finalize());

@@ -3,38 +3,6 @@ use rusqlite::{Connection, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, path::Path};
 
-pub(super) const MIGRATION: &str = "
-    CREATE TABLE publication (
-        id INTEGER PRIMARY KEY CHECK(id=1),
-        generation TEXT NOT NULL DEFAULT (lower(hex(randomblob(16))))
-            CHECK(length(generation)=32 AND generation NOT GLOB '*[^0-9a-f]*')
-    ) STRICT;
-    CREATE TABLE documents (
-        document_id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
-        generation TEXT NOT NULL,
-        origin TEXT NOT NULL CHECK(origin='caller_assertion'),
-        UNIQUE(document_id, generation)
-    ) STRICT;
-    CREATE TABLE representations (
-        representation_id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
-        document_id TEXT NOT NULL,
-        generation TEXT NOT NULL,
-        FOREIGN KEY(document_id, generation) REFERENCES documents(document_id, generation),
-        UNIQUE(representation_id, generation)
-    ) STRICT;
-    CREATE TABLE observed_files (
-        file_id TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(16)))),
-        representation_id TEXT NOT NULL,
-        generation TEXT NOT NULL,
-        occurrence_id TEXT NOT NULL REFERENCES occurrences(occurrence_id),
-        sidecar TEXT,
-        FOREIGN KEY(representation_id, generation) REFERENCES representations(representation_id, generation),
-        UNIQUE(generation, occurrence_id)
-    ) STRICT;
-    CREATE INDEX forms_by_document ON representations(document_id);
-    CREATE INDEX files_by_form ON observed_files(representation_id);
-    PRAGMA user_version=3;";
-
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct Generation(pub String);
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -84,19 +52,20 @@ pub struct ObservedFile {
 }
 
 pub(super) fn generation(db: &Connection) -> Result<Generation> {
-    Ok(Generation(db.query_one(
-        "SELECT generation FROM publication",
-        [],
-        |r| r.get(0),
-    )?))
+    let (generation, published) =
+        db.query_one("SELECT generation, published FROM publication", [], |r| {
+            Ok((r.get(0)?, r.get::<_, i64>(1)?))
+        })?;
+    match published {
+        1 => Ok(Generation(generation)),
+        0 => Err(IndexError::NotRefreshed),
+        _ => Err(IndexError::Database),
+    }
 }
 
 /// Inspect published locations and historical evidence, never the live files.
 pub fn inspect_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inspection> {
-    with_store(workspace, binding, state, false, |db, version, _| {
-        if version < 3 {
-            return Err(IndexError::NotRefreshed);
-        }
+    with_store(workspace, binding, state, false, |db, _| {
         let generation = generation(db)?;
         let mut stmt = db.prepare(
             "SELECT occurrences.occurrence_id, path, snapshot.sidecar, file_id
@@ -226,10 +195,7 @@ pub fn assert_document(
     {
         return Err(IndexError::InvalidAssertion);
     }
-    with_store(workspace, binding, state, true, |db, version, verified| {
-        if version < 3 {
-            return Err(IndexError::NotRefreshed);
-        }
+    with_store(workspace, binding, state, true, |db, verified| {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if generation(&tx)? != *expected {
             return Err(IndexError::StaleGeneration);

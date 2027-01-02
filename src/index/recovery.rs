@@ -10,7 +10,8 @@ use std::path::PathBuf;
 #[path = "recovery/compiled_cli.rs"]
 mod compiled_cli;
 
-pub(in crate::index) const MIGRATION: &str = "
+pub(in crate::index) const VERSION: u32 = SCHEMA_VERSION | (1 << 30);
+pub(in crate::index) const EXTENSION: &str = "
     CREATE TABLE staged (
         slot INTEGER PRIMARY KEY CHECK(slot=1),
         changeset_id TEXT NOT NULL, target BLOB NOT NULL, file BLOB NOT NULL, nonce BLOB NOT NULL,
@@ -37,7 +38,7 @@ pub(in crate::index) const MIGRATION: &str = "
         WHEN EXISTS(SELECT 1 FROM compensation_history) BEGIN SELECT RAISE(ABORT,'completed'); END;
     CREATE TRIGGER immutable_reverse_update BEFORE UPDATE ON compensation_history BEGIN SELECT RAISE(ABORT,'immutable'); END;
     CREATE TRIGGER immutable_reverse_delete BEFORE DELETE ON compensation_history BEGIN SELECT RAISE(ABORT,'immutable'); END;
-    PRAGMA user_version=5;";
+    ";
 
 const MARK: &str = "user.milton.stage";
 fn identity(file: &File) -> Result<[u8; 16]> {
@@ -194,13 +195,13 @@ impl Rehearsal {
         fs::write(w.join("archive/unrelated"), b"leave alone").unwrap();
         before_intent();
         init_index(w, b, s).unwrap();
-        seed_schema_four(f);
+        refresh_index(w, b, s).unwrap();
         let view = capture_baseline(w, b).unwrap();
         let intent = prepare_sidecar_append(w, b, s, &append(&view)).unwrap();
-        with_store(w, b, s, true, |db, version, v| {
-            assert_eq!(version, 4);
+        with_store(w, b, s, true, |db, v| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute_batch(MIGRATION)?;
+            tx.execute_batch(EXTENSION)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
             commit_verified(tx, w, b, v)
         })
         .unwrap();
@@ -209,8 +210,8 @@ impl Rehearsal {
 
     fn compensate(&self, forward: &str) -> Result<String> {
         let (w, b, s) = self.paths();
-        with_store(&w, &b, &s, true, |db, version, v| {
-            if version != 5 {
+        with_store(&w, &b, &s, true, |db, v| {
+            if db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? != VERSION {
                 return Err(Conflict);
             }
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -234,8 +235,8 @@ impl Rehearsal {
 
     fn resume(&self, id: &str) -> Result<()> {
         let (w, b, s) = self.paths();
-        with_store(&w, &b, &s, true, |db, version, v| {
-            if version != 5 {
+        with_store(&w, &b, &s, true, |db, v| {
+            if db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? != VERSION {
                 return Err(Conflict);
             }
             let recheck = || {
@@ -473,7 +474,7 @@ impl Rehearsal {
                 pending.as_ref().map(|p| p.changeset_id.as_str()),
                 (!completed && !reverse).then_some(id)
             );
-            with_store(&w, &b, &s, false, |db, _, v| {
+            with_store(&w, &b, &s, false, |db, v| {
                 if reverse {
                     let forward = fs::read_to_string(self.0.join("forward-id"))?;
                     validate(db, v, &forward, true)?;
@@ -825,7 +826,7 @@ fn history_cannot_be_replaced_or_edited() {
     run.inspect(&id, "completed");
     let reverse = run.compensate(&id).unwrap();
     run.resume(&reverse).unwrap();
-    with_store(&f.workspace, &f.binding, &f.state, true, |db, _, _| {
+    with_store(&f.workspace, &f.binding, &f.state, true, |db, _| {
         for sql in [
             "UPDATE compensation_history SET nonce=X'00'",
             "DELETE FROM compensation_history",

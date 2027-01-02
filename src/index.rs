@@ -13,13 +13,11 @@ use std::{
 
 pub mod associations;
 pub mod document_text;
-pub mod extraction;
 pub mod filing;
 pub mod intent;
 mod joined_search;
 pub mod mail_intake;
 pub mod reply;
-pub mod scan;
 #[cfg(test)]
 pub(crate) mod tests;
 pub mod work;
@@ -96,9 +94,6 @@ pub enum IndexError {
     ReplyAlreadySent,
     ReplyMessageUsed,
     ReplyMismatch(Box<reply::ReplyMismatch>),
-    ExtractionConflict,
-    ExtractionUnavailable,
-    ScanTooLarge,
     InvalidTextLanguages,
     DocumentLanguagesChanged,
     DocumentToolsUnavailable,
@@ -108,6 +103,7 @@ pub enum IndexError {
     Query,
     Busy,
     InterruptedCommit,
+    UnsupportedSchema(u32),
     Database,
 }
 
@@ -118,7 +114,6 @@ impl IndexError {
             Self::Empty => "index_not_initialized",
             Self::Query => "invalid_query",
             Self::Source => "invalid_index_source",
-            Self::ScanTooLarge => "scan_too_large",
             Self::InvalidTextLanguages => "invalid_text_languages",
             Self::DocumentLanguagesChanged => "document_languages_changed",
             Self::DocumentToolsUnavailable => "document_tools_unavailable",
@@ -178,11 +173,10 @@ impl IndexError {
             Self::ReplyAlreadySent => "reply_already_sent",
             Self::ReplyMessageUsed => "reply_message_used",
             Self::ReplyMismatch(_) => "reply_mismatch",
-            Self::ExtractionConflict => "extraction_conflict",
-            Self::ExtractionUnavailable => "extraction_unavailable",
             Self::Busy => "index_busy",
             Self::InterruptedCommit => "interrupted_commit",
             Self::State => "invalid_index_state",
+            Self::UnsupportedSchema(_) => "unsupported_index_schema",
             Self::Database => "invalid_index_database",
         }
     }
@@ -193,6 +187,11 @@ impl std::fmt::Display for IndexError {
             Self::InterruptedCommit => {
                 f.write_str("Index commit interrupted. Run `milton index recover`.")
             }
+            Self::UnsupportedSchema(version) => {
+                let other = if *version < SCHEMA_VERSION { "an earlier" } else { "a different" };
+                write!(f, "This index was made by {other} development version of Milton. Create a new index with `milton index init` in a separate empty state directory.")
+            }
+            Self::NotRefreshed => f.write_str("Run `milton index refresh` first."),
             Self::Rule(error) => error.fmt(f),
             Self::StalePlan => f.write_str("Filing plan is stale. Review a new plan."),
             Self::DocumentChanged => {
@@ -280,24 +279,8 @@ impl From<rusqlite::Error> for IndexError {
 }
 
 type Result<T> = std::result::Result<T, IndexError>;
-const SCHEMA: &str =
-    "CREATE TABLE ownership (id INTEGER PRIMARY KEY CHECK(id=1), digest BLOB NOT NULL) STRICT";
-const MIGRATION: &str = "
-    CREATE TABLE occurrences (
-        row_id INTEGER PRIMARY KEY,
-        occurrence_id TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
-        path TEXT NOT NULL UNIQUE
-    ) STRICT;
-    CREATE TABLE snapshot (
-        row_id INTEGER PRIMARY KEY REFERENCES occurrences,
-        sidecar TEXT,
-        body TEXT NOT NULL
-    ) STRICT;
-    CREATE VIRTUAL TABLE terms USING fts5(path, body, content='', contentless_delete=1);
-    PRAGMA user_version=2;";
-const EXTRACTION_SEARCH: &str = "
-    CREATE VIRTUAL TABLE extraction_terms USING fts5(body, content='', contentless_delete=1);
-    PRAGMA user_version=7;";
+const SCHEMA_VERSION: u32 = 15;
+const SCHEMA: &str = include_str!("index/schema.sql");
 const STORE: &str = "index/store.sqlite3";
 const JOURNAL: &str = "store.sqlite3-journal";
 
@@ -383,7 +366,11 @@ pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inde
     )?;
     if let Err(error) = contents(state, &[]) {
         return Err(match store_files(state, &parent.dir) {
-            Ok(files) if files.journal => IndexError::InterruptedCommit,
+            Ok(mut files) => match store_version(&mut files.store, files.journal) {
+                Err(error @ IndexError::UnsupportedSchema(_)) => error,
+                _ if files.journal => IndexError::InterruptedCommit,
+                _ => error,
+            },
             _ => error,
         });
     }
@@ -413,7 +400,8 @@ pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inde
         "INSERT INTO ownership VALUES (1, ?)",
         [owner(&verified.bytes, &witness)],
     )?;
-    tx.execute_batch("PRAGMA user_version=1")?;
+    tx.execute("INSERT INTO publication(id, published) VALUES (1, 0)", [])?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     #[cfg(test)]
     {
         tx.cache_flush()?;
@@ -422,7 +410,9 @@ pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inde
     tx.commit()?;
     File::open(state.join("index"))?.sync_all()?;
     parent.dir.sync_all()?;
-    Ok(IndexStatus { schema_version: 1 })
+    Ok(IndexStatus {
+        schema_version: SCHEMA_VERSION,
+    })
 }
 
 // Require exact directory entries, even on a case-insensitive filesystem.
@@ -492,22 +482,22 @@ fn store_files(state: &Path, parent: &File) -> Result<StoreFiles> {
 
 /// Verify an existing index without creating, upgrading or recovering it.
 pub fn index_status(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
-    with_store(workspace, binding, state, false, |_, schema_version, _| {
-        Ok(IndexStatus { schema_version })
+    with_checked_store(workspace, binding, state, StoreMode::Status, |_, _, _| {
+        Ok(IndexStatus {
+            schema_version: SCHEMA_VERSION,
+        })
     })
+    .map(|(value, _)| value)
 }
 
 /// Explicitly resolve a leftover rollback journal through SQLite, then verify the store.
 pub fn recover_index(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexRecovery> {
-    let (schema_version, recovered) = with_checked_store(
-        workspace,
-        binding,
-        state,
-        StoreMode::Recover,
-        |_, version, _, _| Ok(version),
-    )?;
+    let (_, recovered) =
+        with_checked_store(workspace, binding, state, StoreMode::Recover, |_, _, _| {
+            Ok(())
+        })?;
     Ok(IndexRecovery {
-        schema_version,
+        schema_version: SCHEMA_VERSION,
         recovered,
     })
 }
@@ -517,27 +507,25 @@ fn with_store<T>(
     binding: &Path,
     state: &Path,
     writer: bool,
-    operation: impl FnOnce(&mut Connection, u32, &storage::Verified) -> Result<T>,
+    operation: impl FnOnce(&mut Connection, &storage::Verified) -> Result<T>,
 ) -> Result<T> {
     let mode = if writer {
         StoreMode::Write
     } else {
         StoreMode::Read
     };
-    with_checked_store(
-        workspace,
-        binding,
-        state,
-        mode,
-        |db, version, verified, _| operation(db, version, verified),
-    )
+    with_checked_store(workspace, binding, state, mode, |db, verified, _| {
+        operation(db, verified)
+    })
     .map(|(value, _)| value)
 }
 
 #[derive(PartialEq, Eq)]
 enum StoreMode {
+    Status,
     Read,
     Write,
+    Refresh,
     DocumentSave,
     Recover,
 }
@@ -547,12 +535,7 @@ fn with_checked_store<T>(
     binding: &Path,
     state: &Path,
     mode: StoreMode,
-    operation: impl FnOnce(
-        &mut Connection,
-        u32,
-        &storage::Verified,
-        &dyn Fn() -> Result<()>,
-    ) -> Result<T>,
+    operation: impl FnOnce(&mut Connection, &storage::Verified, &dyn Fn() -> Result<()>) -> Result<T>,
 ) -> Result<(T, bool)> {
     use_checked_store(workspace, binding, state, mode, None, operation)
 }
@@ -564,7 +547,6 @@ struct StoreSession {
     file: rustix::fs::Stat,
     owner: [u8; 32],
     data_version: i64,
-    schema_version: u32,
 }
 
 fn use_checked_store<T>(
@@ -573,14 +555,9 @@ fn use_checked_store<T>(
     state: &Path,
     mode: StoreMode,
     mut session: Option<&mut Option<StoreSession>>,
-    operation: impl FnOnce(
-        &mut Connection,
-        u32,
-        &storage::Verified,
-        &dyn Fn() -> Result<()>,
-    ) -> Result<T>,
+    operation: impl FnOnce(&mut Connection, &storage::Verified, &dyn Fn() -> Result<()>) -> Result<T>,
 ) -> Result<(T, bool)> {
-    let read_only = mode == StoreMode::Read;
+    let read_only = matches!(mode, StoreMode::Read | StoreMode::Status);
     let wait = if mode == StoreMode::DocumentSave {
         Duration::from_secs(60)
     } else {
@@ -600,16 +577,9 @@ fn use_checked_store<T>(
         witness,
         journal,
     } = store_files(state, &parent.dir)?;
+    let version = store_version(&mut store, journal)?;
     if journal && mode != StoreMode::Recover {
         return Err(IndexError::InterruptedCommit);
-    }
-    // WAL opens can create -shm and -wal. An interrupted init may have no header yet.
-    if !journal || store.metadata()?.len() != 0 {
-        let mut header = [0; 20];
-        store.read_exact(&mut header)?;
-        if header[18..] != [1, 1] && !(journal && header == [0; 20]) {
-            return Err(IndexError::Database);
-        }
     }
     // Recovery always opens for writing: SQLite checks no CHECK constraints when read-only.
     let flags = if read_only {
@@ -618,27 +588,34 @@ fn use_checked_store<T>(
         OpenFlags::SQLITE_OPEN_READ_WRITE
     };
     let expected_owner = owner(&verified.bytes, &witness);
-    let mut previous_schema = None;
-    let mut db = match session.as_mut().and_then(|slot| slot.take()) {
+    let (mut db, reused) = match session.as_mut().and_then(|slot| slot.take()) {
         Some(prior)
             if prior.owner == expected_owner
                 && rustix::fs::fstat(&store)
                     .is_ok_and(|stat| crate::baseline::unchanged(&prior.file, &stat))
                 && data_version(&prior.db)? == prior.data_version =>
         {
-            previous_schema = Some(prior.schema_version);
-            prior.db
+            (prior.db, true)
         }
-        _ => open(&state.join(STORE), flags)?,
+        _ => (open(&state.join(STORE), flags)?, false),
     };
-    let schema_version = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    let version = version.ok_or(IndexError::Database)?;
+    if journal && version != db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? {
+        return Err(IndexError::Database);
+    }
     let known_version = session.is_some().then(|| data_version(&db)).transpose()?;
     #[cfg(test)]
     if journal {
         tests::checkpoint("recovery_opened");
     }
-    if previous_schema != Some(schema_version) {
-        validate_store(&db, schema_version, expected_owner)?;
+    if !reused {
+        validate_store(&db, version, expected_owner)?;
+    }
+    if matches!(
+        mode,
+        StoreMode::Read | StoreMode::Write | StoreMode::DocumentSave
+    ) {
+        associations::generation(&db)?;
     }
     let index = state.join("index");
     let recheck = || {
@@ -688,7 +665,7 @@ fn use_checked_store<T>(
         }
         contents(&index, &["store.sqlite3"])?;
     }
-    let result = operation(&mut db, schema_version, &verified, &recheck)?;
+    let result = operation(&mut db, &verified, &recheck)?;
     if let (Some(slot), Some(before)) = (session, known_version)
         && data_version(&db).is_ok_and(|after| before == after)
         && let Ok(file) = rustix::fs::fstat(&store)
@@ -698,62 +675,45 @@ fn use_checked_store<T>(
             file,
             owner: expected_owner,
             data_version: before,
-            schema_version,
         });
     }
     Ok((result, journal))
 }
 
-fn validate_store(db: &Connection, schema_version: u32, expected_owner: [u8; 32]) -> Result<()> {
+// Check the SQLite header before opening it: WAL or rollback recovery can write.
+fn store_version(store: &mut File, journal: bool) -> Result<Option<u32>> {
+    if journal && store.metadata()?.len() == 0 {
+        return Ok(None); // Interrupted initialisation, before any schema was written.
+    }
+    let mut header = [0; 64];
+    store.read_exact(&mut header)?;
+    if journal && header == [0; 64] {
+        return Ok(None);
+    }
+    if &header[..16] != b"SQLite format 3\0" {
+        return Err(IndexError::Database);
+    }
+    let version = u32::from_be_bytes(header[60..64].try_into().unwrap());
+    // A future migration must explicitly admit its source schema here before any write.
+    let supported = version == SCHEMA_VERSION;
+    #[cfg(test)]
+    let supported = supported || version == tests::recovery::VERSION;
+    if !supported {
+        return Err(IndexError::UnsupportedSchema(version));
+    }
+    if header[18..20] != [1, 1] {
+        return Err(IndexError::Database);
+    }
+    Ok(Some(version))
+}
+
+fn validate_store(db: &Connection, _version: u32, expected_owner: [u8; 32]) -> Result<()> {
     // Include SQLite-generated indexes and FTS shadow tables in the exact schema check.
     let expected = Connection::open_in_memory()?;
     expected.execute_batch(SCHEMA)?;
-    match schema_version {
-        1 => (),
-        2..=4 | 6..=14 => {
-            expected.execute_batch(MIGRATION)?;
-            if schema_version >= 3 {
-                expected.execute_batch(associations::MIGRATION)?;
-            }
-            if schema_version >= 4 {
-                expected.execute_batch(intent::MIGRATION)?;
-            }
-            if schema_version >= 6 {
-                extraction::migrate(&expected)?;
-            }
-            if schema_version >= 7 {
-                expected.execute_batch(EXTRACTION_SEARCH)?;
-            }
-            if schema_version >= 8 {
-                expected.execute_batch(filing::MIGRATION)?;
-            }
-            if schema_version >= 9 {
-                expected.execute_batch(filing::EXECUTION_MIGRATION)?;
-            }
-            if schema_version >= 10 {
-                expected.execute_batch(mail_intake::MIGRATION)?;
-            }
-            if schema_version >= 11 {
-                expected.execute_batch(work::MIGRATION)?;
-            }
-            if schema_version >= 12 {
-                expected.execute_batch(work::CASE_EVIDENCE_MIGRATION)?;
-            }
-            if schema_version >= 13 {
-                expected.execute_batch(reply::MIGRATION)?;
-            }
-            if schema_version >= 14 {
-                expected.execute_batch(document_text::MIGRATION)?;
-            }
-        }
-        #[cfg(test)]
-        5 => {
-            expected.execute_batch(MIGRATION)?;
-            expected.execute_batch(associations::MIGRATION)?;
-            expected.execute_batch(intent::MIGRATION)?;
-            expected.execute_batch(tests::recovery::MIGRATION)?;
-        }
-        _ => return Err(IndexError::Database),
+    #[cfg(test)]
+    if _version == tests::recovery::VERSION {
+        expected.execute_batch(tests::recovery::EXTENSION)?;
     }
     if schema(db)? != schema(&expected)? {
         return Err(IndexError::Database);
@@ -766,13 +726,14 @@ fn validate_store(db: &Connection, schema_version: u32, expected_owner: [u8; 32]
     if digest != expected_owner {
         return Err(IndexError::Database);
     }
-    if schema_version >= 3 {
-        associations::generation(db)?;
+    match associations::generation(db) {
+        Ok(_) => Ok(()),
+        Err(IndexError::NotRefreshed) if !db.prepare("SELECT 1 FROM occurrences")?.exists([])? => {
+            Ok(())
+        }
+        Err(IndexError::NotRefreshed) => Err(IndexError::Database),
+        Err(error) => Err(error),
     }
-    if schema_version >= 6 {
-        extraction::validate(db)?;
-    }
-    Ok(())
 }
 
 type SchemaEntry = (String, String, String, Option<String>);
@@ -790,9 +751,9 @@ fn schema(db: &Connection) -> Result<Vec<SchemaEntry>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn require_no_unfinished(db: &Connection, version: u32) -> Result<()> {
-    filing::require_no_unfinished(db, version)?;
-    mail_intake::require_no_pending(db, version)
+fn require_no_unfinished(db: &Connection) -> Result<()> {
+    filing::require_no_unfinished(db)?;
+    mail_intake::require_no_pending(db)
 }
 
 fn commit_checkpoint(tx: rusqlite::Transaction<'_>, _stage: &str) -> Result<()> {
@@ -804,51 +765,22 @@ fn commit_checkpoint(tx: rusqlite::Transaction<'_>, _stage: &str) -> Result<()> 
     Ok(tx.commit()?)
 }
 
-/// Explicitly upgrade and publish a new search snapshot.
+/// Publish a new search snapshot.
 pub fn refresh_index(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
-    with_store(workspace, binding, state, true, |db, version, verified| {
-        require_no_unfinished(db, version)?;
-        let files =
-            crate::inventory::verified_files(verified, None).map_err(|_| IndexError::Source)?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if version == 1 {
-            tx.execute_batch(MIGRATION)?;
-        }
-        if version < 3 {
-            tx.execute_batch(associations::MIGRATION)?;
-        }
-        if version < 4 {
-            tx.execute_batch(intent::MIGRATION)?;
-        }
-        if version <= 4 {
-            extraction::migrate(&tx)?;
-        }
-        if version <= 4 || version == 6 {
-            tx.execute_batch(EXTRACTION_SEARCH)?;
-        }
-        if matches!(version, 1..=4 | 6..=7) {
-            tx.execute_batch(filing::MIGRATION)?;
-        }
-        if matches!(version, 1..=4 | 6..=8) {
-            tx.execute_batch(filing::EXECUTION_MIGRATION)?;
-        }
-        if matches!(version, 1..=4 | 6..=9) {
-            tx.execute_batch(mail_intake::MIGRATION)?;
-        }
-        if matches!(version, 1..=4 | 6..=10) {
-            tx.execute_batch(work::MIGRATION)?;
-        }
-        if matches!(version, 1..=4 | 6..=11) {
-            tx.execute_batch(work::CASE_EVIDENCE_MIGRATION)?;
-        }
-        if matches!(version, 1..=4 | 6..=12) {
-            tx.execute_batch(reply::MIGRATION)?;
-        }
-        if matches!(version, 1..=4 | 6..=13) {
-            tx.execute_batch(document_text::MIGRATION)?;
-        }
-        publish_snapshot(tx, workspace, binding, verified, files)
-    })
+    with_checked_store(
+        workspace,
+        binding,
+        state,
+        StoreMode::Refresh,
+        |db, verified, _| {
+            require_no_unfinished(db)?;
+            let files =
+                crate::inventory::verified_files(verified, None).map_err(|_| IndexError::Source)?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            publish_snapshot(tx, workspace, binding, verified, files)
+        },
+    )
+    .map(|(value, _)| value)
 }
 
 fn publish_snapshot(
@@ -858,10 +790,9 @@ fn publish_snapshot(
     verified: &storage::Verified,
     files: Vec<(String, rustix::fs::Stat)>,
 ) -> Result<IndexStatus> {
-    let version: u32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let files: std::collections::BTreeMap<_, _> = files
         .into_iter()
-        .filter(|(path, _)| version < 14 || !document_text::companion(path))
+        .filter(|(path, _)| !document_text::companion(path))
         .collect();
     let inventory = crate::inventory::pair_sidecars(files.keys().cloned().collect());
     tx.execute_batch("INSERT OR REPLACE INTO publication(id) VALUES(1); DELETE FROM snapshot;")?;
@@ -872,9 +803,7 @@ fn publish_snapshot(
             "INSERT INTO snapshot(row_id, sidecar, body)
                 SELECT row_id, ?, ? FROM occurrences WHERE path=?",
         )?;
-        let mut observe = (version >= 14)
-            .then(|| tx.prepare(document_text::REFRESH_PATH))
-            .transpose()?;
+        let mut observe = tx.prepare(document_text::REFRESH_PATH)?;
         for file in inventory.documents {
             record.execute([&file.path])?;
             let body = match &file.sidecar {
@@ -882,27 +811,20 @@ fn publish_snapshot(
                 None => String::new(),
             };
             save.execute((file.sidecar, body, &file.path))?;
-            if let Some(observe) = &mut observe {
-                let stamp = document_text::Stamp::from(files[&file.path]);
-                observe.execute((stamp.size, stamp.time_inode, &file.path))?;
-            }
+            let stamp = document_text::Stamp::from(files[&file.path]);
+            observe.execute((stamp.size, stamp.time_inode, &file.path))?;
         }
     }
-    if version >= 14 {
-        tx.execute(
-            "DELETE FROM document_paths WHERE row_id NOT IN (SELECT row_id FROM snapshot)",
-            [],
-        )?;
-    }
+    tx.execute(
+        "DELETE FROM document_paths WHERE row_id NOT IN (SELECT row_id FROM snapshot)",
+        [],
+    )?;
     publish_terms(tx, workspace, binding, verified, false)
 }
 
 /// Rebuild only search terms from the last successful refresh.
 pub fn rebuild_index(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
-    with_store(workspace, binding, state, true, |db, version, verified| {
-        if version == 1 {
-            return Err(IndexError::NotRefreshed);
-        }
+    with_store(workspace, binding, state, true, |db, verified| {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         publish_terms(tx, workspace, binding, verified, true)
     })
@@ -920,21 +842,13 @@ fn publish_terms(
          INSERT INTO terms(rowid, path, body)
          SELECT row_id, path, body FROM occurrences JOIN snapshot USING(row_id);",
     )?;
-    let schema_version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if schema_version >= 7 {
-        tx.execute_batch(
-            "DELETE FROM extraction_terms;
-             INSERT INTO extraction_terms(rowid, body)
-             SELECT sequence, retained_text FROM extraction_attempts
-             JOIN publication USING(generation) JOIN occurrences USING(occurrence_id)
-             JOIN snapshot USING(row_id) WHERE status='succeeded';",
-        )?;
-    }
-    if rebuild && schema_version >= 14 {
+    if rebuild {
         tx.execute_batch(document_text::REBUILD_TERMS)?;
     }
     commit_verified(tx, workspace, binding, verified)?;
-    Ok(IndexStatus { schema_version })
+    Ok(IndexStatus {
+        schema_version: SCHEMA_VERSION,
+    })
 }
 
 fn commit_verified(
@@ -971,8 +885,6 @@ pub struct EnrichedSearchHit {
     pub hit: SearchHit,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub document_text_match: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub extraction_match: Option<ExtractionMatch>,
 }
 
 #[derive(Debug, Serialize)]
@@ -983,16 +895,6 @@ pub struct IndexSearch {
     pub withheld_text_hits: usize,
 }
 
-#[derive(Debug, Serialize)]
-pub struct ExtractionMatch {
-    pub attempt_id: extraction::AttemptId,
-    pub generation: associations::Generation,
-    pub profile: String,
-    pub adapter_sha256: String,
-    pub engine_sha256: String,
-    pub model_sha256: String,
-}
-
 /// Search paths and paired sidecar text for a token phrase, also joining tokens for digit queries.
 pub fn search_index(
     workspace: &Path,
@@ -1001,16 +903,6 @@ pub fn search_index(
     query: &str,
 ) -> Result<Vec<SearchHit>> {
     search(workspace, binding, state, query, false, |result| result.hit).map(|(hits, _, _)| hits)
-}
-
-/// Also search retained document text and successful extractions in the current snapshot.
-pub fn search_index_with_extractions(
-    workspace: &Path,
-    binding: &Path,
-    state: &Path,
-    query: &str,
-) -> Result<Vec<EnrichedSearchHit>> {
-    search_index_report(workspace, binding, state, query).map(|report| report.hits)
 }
 
 /// Include the number of unread supported paths and any withheld document-text hits.
@@ -1068,12 +960,9 @@ fn search<T>(
     if query.len() > 4096 || query.trim().is_empty() || query.contains('\0') {
         return Err(IndexError::Query);
     }
-    with_store(workspace, binding, state, false, |db, version, verified| {
-        if version == 1 {
-            return Err(IndexError::NotRefreshed);
-        }
+    with_store(workspace, binding, state, false, |db, verified| {
         let phrase = format!("\"{}\"", query.replace('"', "\"\""));
-        let joined = joined_ids(db, query, enriched && version >= 14)?;
+        let joined = joined_ids(db, query, enriched)?;
         let term_rows = |table, field, source| {
             let mut ids = format!("SELECT rowid FROM {table} WHERE {field} MATCH ?1");
             if joined.is_some() {
@@ -1084,16 +973,7 @@ fn search<T>(
         };
         let paths = term_rows("terms", "path", "paths");
         let sidecars = term_rows("terms", "body", "sidecars");
-        // A unique root and linear retries allow at most one success per observation.
-        let extracted = if enriched && version >= 7 {
-            "SELECT row_id, attempt_id, generation, profile, observed_adapter, observed_engine, observed_model
-             FROM extraction_terms JOIN extraction_attempts ON extraction_terms.rowid=sequence
-             JOIN publication USING(generation) JOIN occurrences USING(occurrence_id)
-             WHERE extraction_terms MATCH ?1 AND status='succeeded'"
-        } else {
-            "SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL WHERE FALSE"
-        };
-        let documents = if enriched && version >= 14 {
+        let documents = if enriched {
             let ids = term_rows("document_terms", "document_terms", "documents");
             format!(
                 "SELECT p.row_id, p.size, p.stamp FROM ({ids}) matched
@@ -1104,19 +984,17 @@ fn search<T>(
             "SELECT NULL,NULL,NULL WHERE FALSE".into()
         };
         let mut stmt = db.prepare(&format!(
-            "WITH extracted(id, attempt, generation, profile, adapter, engine, model) AS ({extracted}),
-             documents(id, size, stamp) AS ({documents}), hits AS (
+            "WITH documents(id, size, stamp) AS ({documents}), hits AS (
                 SELECT rowid AS id, 1 AS path_hit, 0 AS text_hit FROM ({paths})
                 UNION ALL SELECT rowid, 0, 1 FROM ({sidecars})
-                UNION ALL SELECT id, 0, 0 FROM extracted
                 UNION ALL SELECT id, 0, 0 FROM documents
             ) SELECT occurrence_id, path, sidecar, max(path_hit), max(text_hit),
-                     attempt, generation, profile, adapter, engine, model, documents.size, documents.stamp
+                     documents.size, documents.stamp
               FROM occurrences JOIN snapshot USING(row_id) JOIN hits ON row_id=hits.id
-              LEFT JOIN extracted USING(id) LEFT JOIN documents USING(id)
+              LEFT JOIN documents USING(id)
               GROUP BY row_id ORDER BY path COLLATE BINARY, occurrence_id"
         ))?;
-        let pending = if enriched && version >= 14 {
+        let pending = if enriched {
             document_text::pending(db)?
         } else {
             0
@@ -1129,10 +1007,10 @@ fn search<T>(
         };
         let rows = stmt.query_map(params, |r| {
             let path: String = r.get(1)?;
-            let document_text_match = if let Some(size) = r.get(11)? {
+            let document_text_match = if let Some(size) = r.get(5)? {
                 let stamp = document_text::Stamp {
                     size,
-                    time_inode: r.get(12)?,
+                    time_inode: r.get(6)?,
                 };
                 let current = verified.stat_file(&path).is_some_and(|stat| {
                     stat.st_nlink == 1 && document_text::Stamp::from(stat) == stamp
@@ -1151,29 +1029,12 @@ fn search<T>(
                     sidecar_match: r.get(4)?,
                 },
                 document_text_match,
-                extraction_match: if let Some(id) = r.get(5)? {
-                    let digest = |i| r.get::<_, [u8; 32]>(i).map(|d| crate::baseline::hex(&d));
-                    Some(ExtractionMatch {
-                        attempt_id: extraction::AttemptId(id),
-                        generation: associations::Generation(r.get(6)?),
-                        profile: r.get(7)?,
-                        adapter_sha256: digest(8)?,
-                        engine_sha256: digest(9)?,
-                        model_sha256: digest(10)?,
-                    })
-                } else {
-                    None
-                },
             })
         })?;
         let mut hits = Vec::new();
         for row in rows {
             let row = row?;
-            if row.document_text_match
-                || row.hit.path_match
-                || row.hit.sidecar_match
-                || row.extraction_match.is_some()
-            {
+            if row.document_text_match || row.hit.path_match || row.hit.sidecar_match {
                 hits.push(project(row));
             }
         }

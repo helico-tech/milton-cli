@@ -146,6 +146,19 @@ fn apply_and_undo_preserve_files_with_or_without_notes() {
         let original = evidence(&archive);
         let mut filing = Filing::new(f, "return 'invoice'");
         filing.select("archive/nota.txt");
+        let out = filing.plan_command().output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        let expected = if with_notes {
+            "Rule text: Paired note."
+        } else {
+            "Rule text: No paired note."
+        };
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .any(|line| line == expected)
+        );
         let plan = report(&mut filing.plan());
         report(&mut filing.approve(&plan));
         let moved = report(&mut filing.for_plan("apply", &plan));
@@ -895,70 +908,6 @@ fn refuses_an_original_already_in_its_category() {
     );
     assert_eq!(report(&mut filing.cli("list")), json!([]));
     assert_eq!(filing.f.snapshot(), before);
-}
-
-#[test]
-fn legacy_plan_checks_its_qualification_extraction_and_keeps_its_shape() {
-    use milton::{ExtractionRequest, ExtractionStatus, Generation, OccurrenceId, extract_scan};
-    use sha2::{Digest, Sha256};
-    let f = fixture();
-    let image = b"P5\n2 1\n255\n# ";
-    let original = f.workspace.join("archive/nota.txt");
-    fs::write(&original, image).unwrap();
-    let exe = f.binding.with_file_name("adapter");
-    let pin = super::scan::adapter(&exe);
-    let text = "synthetic extracted text";
-    fs::write(exe.with_extension("model"), text).unwrap();
-    let workspace = snapshot(&f.workspace);
-    f.valid("init");
-    f.success("refresh", &[]);
-    rusqlite::Connection::open(f.state.join("index/store.sqlite3")).unwrap().execute_batch(
-        "DROP TABLE document_terms; DROP TABLE document_paths; DROP TABLE document_content; PRAGMA user_version=13"
-    ).unwrap();
-    let filing = Filing::published(
-        f,
-        r#"if input.text == "notes" then return "invoice" end
-                                   if input.text == "synthetic extracted text" then return "statement" end"#,
-    );
-    let notes = report(&mut filing.plan());
-    assert_eq!(notes["category"], "invoice");
-    let f = &filing.f;
-    let extraction = extract_scan(
-        &f.workspace,
-        &f.binding,
-        &f.state,
-        &ExtractionRequest {
-            generation: &Generation(filing.generation.clone()),
-            occurrence_id: &OccurrenceId(filing.occurrence.clone()),
-            input_sha256: Sha256::digest(image).into(),
-            executable: &exe,
-            adapter_sha256: pin,
-            engine_sha256: pin,
-            model_sha256: Sha256::digest(text).into(),
-            prior_id: None,
-        },
-    )
-    .unwrap();
-    assert_eq!(extraction.status, ExtractionStatus::Succeeded);
-    reject(
-        &mut filing.approve(&notes),
-        "stale_plan",
-        "Filing plan is stale. Review a new plan.",
-    );
-    let plan = report(&mut filing.plan());
-    assert_eq!(plan["category"], "statement");
-    assert!(plan.get("text_evidence").is_none());
-    assert_ne!(plan["input_revision"], notes["input_revision"]);
-    fs::remove_file(&filing.rule).unwrap();
-    assert_eq!(
-        report(&mut filing.approve(&plan)),
-        json!({"plan_id":plan["plan_id"]})
-    );
-    assert_eq!(snapshot(&filing.f.workspace), workspace);
-    fs::write(&original, "replacement").unwrap();
-    let before = f.snapshot();
-    reject(&mut filing.plan(), "document_changed", DOCUMENT_CHANGED);
-    assert_eq!(f.snapshot(), before);
 }
 
 fn plan_with_child_hook(filing: &Filing, command: &str, paths: &[&Path]) -> milton::IndexError {

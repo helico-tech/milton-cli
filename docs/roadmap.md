@@ -49,6 +49,8 @@ Connect parties, correspondence, obligations, tasks and expectations, with optio
 
 ## 0.10 — Real documents
 
+The current `index read` uses locally installed document tools. New indexes start with the full schema, and filing rules can use retained text and paired notes.
+
 Read and find text in ordinary archived PDFs, scans and photos. **Exit:** a word that occurs only in a scanned PDF or photo is found with the real tools on macOS and Linux; failures are visible and can be retried; an archive on an external drive works after reconnection; no original changes.
 
 ## 1.0 — Bounded delegation

@@ -69,14 +69,11 @@ fn each_interrupted_reply_commit_can_be_recovered_and_retried() {
 }
 
 #[test]
-fn only_refresh_migrates_schema_twelve_and_preserves_prior_work_and_imports() {
+fn refresh_and_rebuild_preserve_work_and_imports_for_replies() {
     let f = fixture();
     let (w, b, s) = (&f.workspace, &f.binding, &f.state);
     init_index(w, b, s).unwrap();
     refresh_index(w, b, s).unwrap();
-    Connection::open(s.join(STORE)).unwrap().execute_batch(
-        "DROP TABLE document_terms; DROP TABLE document_paths; DROP TABLE document_content; DROP TABLE reply_sent; DROP TABLE reply_approvals; DROP TABLE reply_drafts; PRAGMA user_version=12",
-    ).unwrap();
     work_tests::add_task(w, b, s, "Review statements").unwrap();
     change_work_evidence(w, b, s, 1, Link(Path::new("nota.pdf"))).unwrap();
     import(&f);
@@ -86,15 +83,8 @@ fn only_refresh_migrates_schema_twelve_and_preserves_prior_work_and_imports() {
     let mail = || serde_json::to_value(list_mail(w, b, s).unwrap()).unwrap();
     let expected_work = work();
     let expected_mail = mail();
-    let before = f.snapshot();
-    assert_eq!(
-        list_replies(w, b, s, None).unwrap_err().code(),
-        "index_not_refreshed"
-    );
-    assert_eq!(propose(w, b, s).unwrap_err().code(), "index_not_refreshed");
-    assert_eq!(f.snapshot(), before);
-    assert_eq!(rebuild_index(w, b, s).unwrap().schema_version, 12);
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 14);
+    assert_eq!(rebuild_index(w, b, s).unwrap().schema_version, 15);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 15);
     assert_eq!(work(), expected_work);
     assert_eq!(mail(), expected_mail);
     propose(w, b, s).unwrap();

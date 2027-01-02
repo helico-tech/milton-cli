@@ -72,13 +72,13 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Index {
-    /// Create a new store in an empty private state directory.
+    /// Create a complete index store in an empty private state directory.
     Init(IndexPaths),
     /// Check an existing store without changing it.
     Status(IndexPaths),
     /// Resolve an interrupted database commit and verify the store.
     Recover(IndexPaths),
-    /// Refresh paths and paired Markdown, upgrading the store if necessary.
+    /// Publish archive paths, paired Markdown and current file observations.
     Refresh(IndexPaths),
     /// Read PDF, JPEG, PNG and TIFF text from the last refresh.
     Read {
@@ -97,23 +97,6 @@ enum Index {
     },
     /// Inspect published locations and explicit document assertions.
     Inspect(IndexPaths),
-    /// List extraction attempts in recorded order without paths or text.
-    Attempts(IndexPaths),
-    /// Extract one verified synthetic P5 scan (trusted qualification builds only).
-    Extract {
-        #[command(flatten)]
-        paths: IndexPaths,
-        #[arg(long)]
-        generation: String,
-        #[arg(long)]
-        occurrence: String,
-        /// Independently trusted lowercase SHA-256 of the entire original.
-        #[arg(long)]
-        input_sha256: String,
-        /// Explicit retry of the latest failed or interrupted attempt.
-        #[arg(long)]
-        prior_id: Option<String>,
-    },
     /// Assert one document with one or more explicitly selected forms.
     AssertDocument {
         #[command(flatten)]
@@ -199,7 +182,7 @@ struct FilingPlanArgs {
 enum Rule {
     /// Evaluate one rule against an explicit synthetic observation.
     Preview {
-        /// Version 2 or 3 observation JSON.
+        /// Version 3 observation JSON.
         #[arg(long, value_name = "INPUT_JSON")]
         input: PathBuf,
         /// Owner-written Lua source.
@@ -208,7 +191,7 @@ enum Rule {
     },
     /// Compare two rules against the same explicit synthetic observation.
     Diff {
-        /// Version 2 or 3 observation JSON.
+        /// Version 3 observation JSON.
         #[arg(long, value_name = "INPUT_JSON")]
         input: PathBuf,
         /// Old owner-written Lua source.
@@ -397,7 +380,6 @@ fn mail_evidence<T: serde::Serialize>(
         Err(error) => error,
     };
     let message = match error {
-        NotRefreshed => "Run `milton index refresh` to enable mail intake in this store.".into(),
         Empty => "Check the state directory. For a new store, run `milton index init` and `milton index refresh`.".into(),
         Busy => "The workspace or index is busy. Wait for the other command to finish and retry.".into(),
         Verification(_) => "Check that the verified workspace, archive and trusted binding are available, then retry.".into(),
@@ -691,16 +673,21 @@ fn print_document_read(cli: &Cli, p: &IndexPaths, retry: bool) -> Result<()> {
 
 fn print_filing_text(
     out: &mut impl Write,
-    evidence: Option<&milton::FilingTextEvidence>,
+    evidence: &milton::FilingTextEvidence,
+    paired: Option<bool>,
 ) -> io::Result<()> {
     use milton::FilingTextEvidence::*;
     let shortened = match evidence {
-        None => return Ok(()),
-        Some(Note { shortened }) => {
-            writeln!(out, "Rule text: Paired note (empty if absent).")?;
+        Note { shortened } => {
+            let source = match paired {
+                Some(true) => "Paired note.",
+                Some(false) => "No paired note.",
+                None => "Paired note (empty if absent).",
+            };
+            writeln!(out, "Rule text: {source}")?;
             *shortened
         }
-        Some(Document {
+        Document {
             recorded_at,
             recognized_pages,
             failed_pages,
@@ -708,7 +695,14 @@ fn print_filing_text(
             empty,
             shortened,
             notes_shortened,
-        }) => {
+        } => {
+            if let Some(paired) = paired {
+                writeln!(
+                    out,
+                    "Paired note: {}.",
+                    if paired { "present" } else { "absent" }
+                )?;
+            }
             writeln!(
                 out,
                 "Rule text: Document text recorded at {}.",
@@ -871,42 +865,6 @@ fn run(cli: &Cli) -> Result<()> {
                     return Ok(());
                 }
                 Index::Rebuild(p) => milton::rebuild_index(&p.workspace, &p.binding, &p.state),
-                Index::Extract {
-                    paths: p,
-                    generation,
-                    occurrence,
-                    input_sha256,
-                    prior_id,
-                } => {
-                    let attempt = index_result(
-                        cli,
-                        milton::extract_configured_scan(
-                            &p.workspace,
-                            &p.binding,
-                            &p.state,
-                            &milton::Generation(generation.clone()),
-                            &milton::OccurrenceId(occurrence.clone()),
-                            input_sha256,
-                            prior_id.clone().map(milton::AttemptId).as_ref(),
-                        ),
-                    )?;
-                    if attempt.status != milton::ExtractionStatus::Succeeded {
-                        if cli.json {
-                            fail(
-                                terminal_json(&serde_json::json!({"error": {"code": "extraction_failed", "message": "Extraction failed."}, "attempt": attempt}).to_string()),
-                                1,
-                            );
-                        }
-                        fail(terminal_json(&serde_json::to_string_pretty(&attempt)?), 1);
-                    }
-                    return print_evidence(cli, attempt);
-                }
-                Index::Attempts(p) => {
-                    return evidence(
-                        cli,
-                        milton::inspect_extraction_attempts(&p.workspace, &p.binding, &p.state),
-                    );
-                }
                 Index::Inspect(p) => {
                     return evidence(
                         cli,
@@ -949,7 +907,6 @@ fn run(cli: &Cli) -> Result<()> {
                         println!("Hits: {}", report.hits.len());
                         for milton::EnrichedSearchHit {
                             hit,
-                            extraction_match,
                             document_text_match,
                         } in report.hits
                         {
@@ -961,9 +918,6 @@ fn run(cli: &Cli) -> Result<()> {
                                 && let Some(path) = hit.sidecar
                             {
                                 print!(" [sidecar: {}]", path.escape_debug());
-                            }
-                            if let Some(source) = extraction_match {
-                                print!(" [extraction: {}]", source.attempt_id.0);
                             }
                             if document_text_match {
                                 print!(" [document text]");
@@ -1028,7 +982,7 @@ fn run(cli: &Cli) -> Result<()> {
                 };
                 let e = &plan.evidence;
                 writeln!(out, "Plan: {}\nCategory: {}", plan.plan_id, e.category)?;
-                print_filing_text(out, e.text_evidence.as_ref())?;
+                print_filing_text(out, &e.text_evidence, Some(e.sidecar.is_some()))?;
                 if e.create_category {
                     writeln!(out, "The category folder would be created.")?;
                 }
@@ -1057,7 +1011,7 @@ fn run(cli: &Cli) -> Result<()> {
             }
             write_report(cli, |out| {
                 writeln!(out, "Approved plan: {}", report.plan_id)?;
-                print_filing_text(out, report.text_evidence.as_ref())
+                print_filing_text(out, &report.text_evidence, None)
             });
             return Ok(());
         }

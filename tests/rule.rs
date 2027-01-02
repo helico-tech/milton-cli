@@ -28,7 +28,7 @@ const SLOW_PATTERN: &str =
 
 fn context(text: &str) -> Value {
     json!({
-        "version": 2,
+        "version": 3,
         "name": "sample.txt",
         "text": text,
         "generation": "a".repeat(32),
@@ -92,7 +92,6 @@ fn preview_version_three_exposes_notes_and_binds_their_revision() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().canonicalize().unwrap();
     let mut input = context("synthetic invoice");
-    input["version"] = json!(3);
     input["notes"] = json!("verified note");
     let rule = r#"if input.text == 'synthetic invoice' and input.notes == 'verified note' then return 'invoice' end"#;
     fs::write(root.join("input.json"), input.to_string()).unwrap();

@@ -35,11 +35,11 @@ fn json_index(f: &Fixture, action: &str, args: &[&str]) -> Value {
 }
 
 fn refresh(f: &Fixture) {
-    assert_eq!(json_index(f, "refresh", &[]), json!({"schema_version": 14}));
+    assert_eq!(json_index(f, "refresh", &[]), json!({"schema_version": 15}));
 }
 
 fn refreshed(f: &Fixture) {
-    assert_eq!(json_index(f, "init", &[]), json!({"schema_version": 1}));
+    assert_eq!(json_index(f, "init", &[]), json!({"schema_version": 15}));
     refresh(f);
 }
 
@@ -71,11 +71,14 @@ fn assert_json_error(output: Output, code: &str, context: &str) {
         "{context}: {output:?}"
     );
     let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+    let message = if code == "unsupported_index_schema" {
+        "This index was made by an earlier development version of Milton. Create a new index with `milton index init` in a separate empty state directory.".into()
+    } else {
+        format!("index operation failed: {code}")
+    };
     assert_eq!(
         error,
-        json!({"error": {
-            "code": code, "message": format!("index operation failed: {code}"),
-        }}),
+        json!({"error": {"code": code, "message": message}}),
         "{context}"
     );
 }
@@ -223,7 +226,12 @@ fn refresh_and_search_reject_invalid_refreshed_stores_without_writing() {
         for (action, args) in [("refresh", &[][..]), ("search", &["notes"][..])] {
             let output = index(&f, action).arg("--json").args(args).output().unwrap();
             let context = format!("{case}: {action}");
-            assert_json_error(output, "invalid_index_database", &context);
+            let code = if case == "version mismatch" {
+                "unsupported_index_schema"
+            } else {
+                "invalid_index_database"
+            };
+            assert_json_error(output, code, &context);
             assert_eq!(f.snapshot(), before, "{context} changed the fixture");
         }
     }

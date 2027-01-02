@@ -14,28 +14,6 @@ use std::{
 };
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
-pub(super) const MIGRATION: &str = "
-    CREATE TABLE reply_drafts (
-        number INTEGER PRIMARY KEY CHECK(number BETWEEN 1 AND 4294967295),
-        work_number INTEGER NOT NULL,
-        work_version INTEGER NOT NULL,
-        content TEXT NOT NULL,
-        recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-        FOREIGN KEY (work_number,work_version) REFERENCES work_versions(number,version)
-    ) STRICT;
-    CREATE INDEX reply_work ON reply_drafts(work_number,number);
-    CREATE TABLE reply_approvals (
-        number INTEGER PRIMARY KEY REFERENCES reply_drafts(number),
-        recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-    ) STRICT;
-    CREATE TABLE reply_sent (
-        number INTEGER PRIMARY KEY REFERENCES reply_approvals(number),
-        import_sequence INTEGER NOT NULL UNIQUE REFERENCES mail_imports(sequence),
-        evidence TEXT NOT NULL,
-        recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
-    ) STRICT;
-    PRAGMA user_version=13;";
-
 const REPLY_TEXT_LIMIT: usize = 64 * 1024;
 const COUNT_LIMIT: usize = 32;
 
@@ -294,10 +272,6 @@ fn load(db: &Connection, number: u32) -> Result<ReplyReport> {
         .ok_or(IndexError::ReplyNotFound)
 }
 
-fn ready(schema: u32) -> Result<()> {
-    (schema >= 13).then_some(()).ok_or(IndexError::NotRefreshed)
-}
-
 fn write(
     workspace: &Path,
     binding: &Path,
@@ -310,8 +284,7 @@ fn write(
         binding,
         state,
         StoreMode::Write,
-        |db, schema, verified, recheck| {
-            ready(schema)?;
+        |db, verified, recheck| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (number, changed) = change(&tx, verified)?;
             let report = load(&tx, number)?;
@@ -730,10 +703,7 @@ pub fn show_reply(
     state: &Path,
     number: u32,
 ) -> Result<ReplyReport> {
-    with_store(workspace, binding, state, false, |db, schema, _| {
-        ready(schema)?;
-        load(db, number)
-    })
+    with_store(workspace, binding, state, false, |db, _| load(db, number))
 }
 
 /// List replies in recording order, optionally matching a literal case-insensitive substring.
@@ -743,8 +713,7 @@ pub fn list_replies(
     state: &Path,
     find: Option<&str>,
 ) -> Result<Vec<ReplySummary>> {
-    with_store(workspace, binding, state, false, |db, schema, _| {
-        ready(schema)?;
+    with_store(workspace, binding, state, false, |db, _| {
         summaries(db, None, find)
     })
 }

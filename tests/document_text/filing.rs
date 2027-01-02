@@ -263,6 +263,6 @@ fn a_document_too_large_to_read_is_planned_from_its_note() {
     let proposal = plan(&d, "big.pdf", rule).unwrap().unwrap();
     assert_eq!(
         proposal.evidence.text_evidence,
-        Some(milton::FilingTextEvidence::Note { shortened: false })
+        milton::FilingTextEvidence::Note { shortened: false }
     );
 }

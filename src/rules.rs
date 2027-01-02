@@ -114,7 +114,7 @@ impl std::fmt::Display for RuleError {
 impl std::error::Error for RuleError {}
 
 // Update this by hand when the bundled Lua, offered functions or limits change.
-const RUNTIME_REVISION: &str = "lua-5.5.1-rules-3";
+const RUNTIME_REVISION: &str = "lua-5.5.1-rules-4";
 const RULE_LIMIT: usize = 32 * 1024;
 const MEMORY_LIMIT: usize = 4 * 1024 * 1024;
 const INSTRUCTION_LIMIT: u32 = 5_000_000;
@@ -215,26 +215,20 @@ fn evaluate_rule(
     payload.extend_from_slice(rule);
     let mut command = Command::new(executable);
     command.arg(RULE_CHILD_COMMAND).env_clear().current_dir("/");
-    let output =
-        run_bounded(command, &payload, &CHILD_LIMITS, &mut false).map_err(|error| match error {
-            AdapterError::Timeout
-            | AdapterError::InputLimit
-            | AdapterError::StdoutLimit
-            | AdapterError::StderrLimit => LimitExceeded,
-            _ => RuleFailed,
-        })?;
+    let output = run_bounded(command, &payload, &CHILD_LIMITS).map_err(|error| match error {
+        AdapterError::Timeout
+        | AdapterError::InputLimit
+        | AdapterError::StdoutLimit
+        | AdapterError::StderrLimit => LimitExceeded,
+        _ => RuleFailed,
+    })?;
     if output.starts_with('"') {
         return Err(serde_json::from_str(&output).unwrap_or(RuleFailed));
     }
     let preview = context.preview(&output).map_err(|_| InvalidResult)?;
     Ok(RulePreview {
         rule_revision: hex(&Sha256::digest(rule)),
-        runtime_revision: if context.version == 2 {
-            RUNTIME_REVISION
-        } else {
-            "lua-5.5.1-rules-4"
-        }
-        .into(),
+        runtime_revision: RUNTIME_REVISION.into(),
         preview,
     })
 }
@@ -396,9 +390,7 @@ fn environment(lua: &Lua, context: &Context) -> mlua::Result<Table> {
     )?;
     input.raw_set("name", context.name.as_str())?;
     input.raw_set("text", context.text())?;
-    if context.version == 3 {
-        input.raw_set("notes", context.notes())?;
-    }
+    input.raw_set("notes", context.notes())?;
     env.raw_set("input", input)?;
     Ok(env)
 }

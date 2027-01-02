@@ -75,7 +75,7 @@ grep -Fxq "Undone plan: $plan" "$tmp/filing-output"
 grep -Fxq "undone $plan \"nota.pdf\" -> \"invoice/nota.pdf\"" "$tmp/filing-output"
 test "$(grep -Ec '^Rule text: Document text recorded at .+Z\.$' "$tmp/filing-output")" = 2
 test "$(grep -Fxc 'Factuur' "$tmp/filing-output")" = 2
-test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 14)."
+test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 15)."
 run_example 'Inspect and import a synthetic mail file' > "$tmp/mail-output"
 cat "$tmp/mail-output"
 grep -Fq '"subject":["Synthetic example"]' "$tmp/mail-output"

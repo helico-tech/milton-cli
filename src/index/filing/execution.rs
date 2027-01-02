@@ -1,21 +1,6 @@
 use super::*;
 use rustix::fs::{Mode, RenameFlags, mkdirat, renameat_with};
 
-pub(in crate::index) const EXECUTION_MIGRATION: &str = "
-    CREATE TABLE filing_operations (
-        sequence INTEGER PRIMARY KEY,
-        plan_id TEXT NOT NULL REFERENCES filing_approvals(plan_id),
-        generation TEXT NOT NULL,
-        undo INTEGER NOT NULL CHECK(undo IN (0,1)),
-        outcome TEXT NOT NULL CHECK(outcome IN ('pending','completed','superseded')),
-        original BLOB NOT NULL CHECK(length(original)=16),
-        sidecar BLOB CHECK(length(sidecar)=16),
-        UNIQUE(plan_id,undo),
-        CHECK(outcome<>'superseded' OR undo=0)
-    ) STRICT;
-    CREATE UNIQUE INDEX filing_one_pending ON filing_operations (outcome) WHERE outcome='pending';
-    PRAGMA user_version=9;";
-
 fn unfinished(db: &Connection) -> Result<Option<(String, IndexError)>> {
     Ok(db
         .query_one(
@@ -33,10 +18,8 @@ fn unfinished(db: &Connection) -> Result<Option<(String, IndexError)>> {
         .optional()?)
 }
 
-pub(in crate::index) fn require_no_unfinished(db: &Connection, version: u32) -> Result<()> {
-    if version >= 9
-        && let Some((_, error)) = unfinished(db)?
-    {
+pub(in crate::index) fn require_no_unfinished(db: &Connection) -> Result<()> {
+    if let Some((_, error)) = unfinished(db)? {
         return Err(error);
     }
     Ok(())
@@ -44,18 +27,16 @@ pub(in crate::index) fn require_no_unfinished(db: &Connection, version: u32) -> 
 
 pub(super) fn require_fresh_after_undo(
     db: &Connection,
-    version: u32,
     current: &Generation,
     occurrence: &OccurrenceId,
 ) -> Result<()> {
-    if version >= 9
-        && db
-            .prepare(
-                "SELECT 1 FROM filing_operations o JOIN filing_plans p USING(plan_id)
+    if db
+        .prepare(
+            "SELECT 1 FROM filing_operations o JOIN filing_plans p USING(plan_id)
          WHERE o.undo=1 AND o.outcome='completed' AND o.generation=?
          AND p.evidence ->> 'occurrence_id' = ?",
-            )?
-            .exists((&current.0, &occurrence.0))?
+        )?
+        .exists((&current.0, &occurrence.0))?
     {
         return Err(IndexError::FilingNeedsRefresh);
     }
@@ -123,11 +104,8 @@ fn execute(
         binding,
         state,
         StoreMode::Write,
-        |db, version, v, recheck| {
-            if version < 9 {
-                return Err(IndexError::NotRefreshed);
-            }
-            super::super::mail_intake::require_no_pending(db, version)?;
+        |db, v, recheck| {
+            super::super::mail_intake::require_no_pending(db)?;
             if let Some((id, error)) = unfinished(db)?
                 && id != plan_id
             {
@@ -165,7 +143,7 @@ fn execute(
                 (dirs, op.identities, positions)
             } else {
                 let source = approved_inputs(db, v, e)?;
-                require_fresh_after_undo(db, version, &e.generation, &e.occurrence_id)?;
+                require_fresh_after_undo(db, &e.generation, &e.occurrence_id)?;
                 let dirs = Directories::open(v, e)?;
                 dirs.check_device(&source.original)?;
                 if let Some((stat, _)) = &source.sidecar {
@@ -223,14 +201,12 @@ fn execute(
                 return Err(IndexError::FilingConflict);
             }
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if version >= 14 {
-                let path = if undo {
-                    &e.original.from
-                } else {
-                    &e.original.to
-                };
-                document_text::link_filed(&tx, &format!("{}/{path}", v.root), stamp, sha)?;
-            }
+            let path = if undo {
+                &e.original.from
+            } else {
+                &e.original.to
+            };
+            document_text::link_filed(&tx, &format!("{}/{path}", v.root), stamp, sha)?;
             let changed = tx.execute(
                 "UPDATE filing_operations SET outcome='completed'
                  WHERE plan_id=? AND undo=? AND outcome='pending'",

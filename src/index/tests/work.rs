@@ -57,44 +57,6 @@ fn killed_evidence_commit_leaves_no_link_after_recovery() {
     assert_eq!(show_work(w, b, s, 1).unwrap().evidence.len(), 1);
 }
 
-#[test]
-fn schema_eleven_work_versions_survive_migration_without_a_case() {
-    let f = fixture();
-    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
-    init_index(w, b, s).unwrap();
-    refresh_index(w, b, s).unwrap();
-    {
-        let db = Connection::open(s.join(STORE)).unwrap();
-        db.execute_batch("DROP TABLE document_terms; DROP TABLE document_paths; DROP TABLE document_content; DROP TABLE reply_sent; DROP TABLE reply_approvals; DROP TABLE reply_drafts; DROP TABLE work_evidence; DROP TABLE work_versions;")
-            .unwrap();
-        db.execute_batch(work::MIGRATION).unwrap();
-        db.execute_batch(
-            "INSERT INTO work_versions VALUES
-            (1,1,'task','open','Collect',NULL,NULL,NULL,'2028-01-01T10:00:00.000Z'),
-            (1,2,'task','done','Collect',NULL,NULL,'Received','2028-01-02T10:00:00.000Z');",
-        )
-        .unwrap();
-    }
-    let archive = w.join("archive");
-    let before = fixture::snapshot(&archive);
-    assert_eq!(rebuild_index(w, b, s).unwrap().schema_version, 11);
-    assert_eq!(
-        show_work(w, b, s, 1).unwrap_err().code(),
-        "index_not_refreshed"
-    );
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 14);
-    let history = versions(w, b, s, 1);
-    assert_eq!(history.len(), 2);
-    assert!(history.iter().all(|version| version.case.is_none()));
-    assert_eq!(history[0].recorded_at, "2028-01-01T10:00:00.000Z");
-    assert_eq!(history[1].recorded_at, "2028-01-02T10:00:00.000Z");
-    assert_eq!(history[1].note.as_deref(), Some("Received"));
-    child_link(w, b, s);
-    assert_eq!(show_work(w, b, s, 1).unwrap().evidence.len(), 1);
-    assert_eq!(versions(w, b, s, 1), history);
-    assert_eq!(fixture::snapshot(&archive), before);
-}
-
 pub(super) fn child_change(w: &Path, b: &Path, s: &Path) {
     change_work(
         w,
@@ -156,7 +118,7 @@ pub(super) fn recover_work_commit(w: &Path, b: &Path, s: &Path) {
         assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
-            serde_json::json!({"schema_version":14,"recovered":true})
+            serde_json::json!({"schema_version":15,"recovered":true})
         );
     } else {
         assert!(recover_index(w, b, s).unwrap().recovered);
@@ -164,34 +126,12 @@ pub(super) fn recover_work_commit(w: &Path, b: &Path, s: &Path) {
 }
 
 #[test]
-fn refresh_from_schema_ten_preserves_operational_records() {
+fn refresh_preserves_operational_records() {
     let f = fixture();
     let (w, b, s) = (&f.workspace, &f.binding, &f.state);
-    let exe = prepare_extraction(&f);
-    fs::rename(w.join("archive/nota.pdf"), w.join("archive/scan.pdf")).unwrap();
     fs::write(w.join("archive/nota.pdf"), b"original").unwrap();
     init_index(w, b, s).unwrap();
-    // Create the shipped schema without ever creating a work table.
-    with_store(w, b, s, true, |db, version, v| {
-        assert_eq!(version, 1);
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(MIGRATION)?;
-        tx.execute_batch(associations::MIGRATION)?;
-        tx.execute_batch(intent::MIGRATION)?;
-        extraction::migrate(&tx)?;
-        tx.execute_batch(EXTRACTION_SEARCH)?;
-        tx.execute_batch(filing::MIGRATION)?;
-        tx.execute_batch(filing::EXECUTION_MIGRATION)?;
-        tx.execute_batch(mail_intake::MIGRATION)?;
-        publish_snapshot(
-            tx,
-            w,
-            b,
-            v,
-            crate::inventory::verified_files(v, None).unwrap(),
-        )
-    })
-    .unwrap();
+    refresh_index(w, b, s).unwrap();
     let old = crate::inspect_index(w, b, s).unwrap();
     let occurrence = &old.occurrences[0].occurrence_id;
     let assertion = crate::assert_document(
@@ -202,8 +142,6 @@ fn refresh_from_schema_ten_preserves_operational_records() {
         &[vec![crate::OccurrenceId(occurrence.0.clone())]],
     )
     .unwrap();
-    let attempt = crate::extract_scan(w, b, s, &extraction_request(&old, 1, &exe)).unwrap();
-    assert_eq!(attempt.status, crate::ExtractionStatus::Succeeded);
     filing_tests::prepare_rule_child(&f, "invoice");
     let plan = filing_tests::plan(w, b, s).unwrap();
     crate::approve_filing(w, b, s, &plan.plan_id).unwrap();
@@ -224,14 +162,7 @@ fn refresh_from_schema_ten_preserves_operational_records() {
     let imported = mail();
     let archive = w.join("archive");
     let sources = fixture::snapshot(&archive);
-    assert_eq!(rebuild_index(w, b, s).unwrap().schema_version, 10);
-    let before = f.snapshot();
-    assert_eq!(
-        add_task(w, b, s, "Collect").unwrap_err().code(),
-        "index_not_refreshed"
-    );
-    assert_eq!(f.snapshot(), before);
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 14);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 15);
     assert_eq!(fixture::snapshot(&archive), sources);
     let current = crate::inspect_index(w, b, s).unwrap();
     assert_ne!(current.generation, old.generation);
@@ -242,10 +173,6 @@ fn refresh_from_schema_ten_preserves_operational_records() {
             .any(|entry| &entry.occurrence_id == occurrence)
     );
     assert_eq!(current.assertions, [assertion]);
-    assert_eq!(
-        crate::inspect_extraction_attempts(w, b, s).unwrap(),
-        [attempt]
-    );
     assert_eq!(
         crate::inspect_pending_append(w, b, s).unwrap(),
         Some(pending)

@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import sqlite3
 import struct
 import subprocess
@@ -16,13 +17,15 @@ BACKUP_LIMIT = 1024 * 1024
 EVIDENCE_LIMIT = 16384
 STORE = 'state/index/store.sqlite3'
 # Pinned from independent, CLI-verified fresh stores, never from a backup (see restore.md).
-SCHEMA_14_SHA256 = '6faba49bd9fb6183617dbcd13670ee994d20ba7bebea9965c5b640ff5bf9ed02'
+SCHEMA_15_SHA256 = 'fdfc929899a50b4fe2d92cd1ee973460cbacacc30188452e07e750f5392acc55'
 ARCHIVE = 'workspace/archive'
+SCAN_TEXT = 'Synthetic recognized words'
+SCAN = b'\x89PNG\r\n\x1a\n' + SCAN_TEXT.encode()
 FIXTURE = {
     'workspace/milton.toml': b'format_version = 1\n[archive]\nroot = "archive"\n',
-    f'{ARCHIVE}/copy.bin': b'synthetic scan\x00',
-    f'{ARCHIVE}/scan.bin': b'synthetic scan\x00',
-    f'{ARCHIVE}/scan.bin.md': b'Synthetic notes\n',
+    f'{ARCHIVE}/copy.png': SCAN,
+    f'{ARCHIVE}/scan.png': SCAN,
+    f'{ARCHIVE}/scan.png.md': b'Synthetic notes\n',
     f'{ARCHIVE}/text.txt': b'Synthetic transcript\n',
 }
 ADDED = f'{ARCHIVE}/text.txt.md'
@@ -37,11 +40,11 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def milton(root, group, action, *args, relocated=False):
+def milton(root, group, action, *args, relocated=False, env=None):
     command = [MILTON, group, action, root / 'workspace', '--binding', root / 'binding', '--json']
     if group == 'index':
         command.extend(['--state', root / 'state'])
-    result = subprocess.run([*command, *args], capture_output=True)
+    result = subprocess.run([*command, *args], capture_output=True, env=env)
     if relocated:
         require(result.returncode > 0 and not result.stdout and
                 json.loads(result.stderr)['error']['code'] == 'unverified_workspace',
@@ -80,6 +83,15 @@ def populate(root):
     for doc in history:
         require([len(rep['files']) for rep in doc['representations']] == [2, 1],
                 'missing representations')
+    with TemporaryDirectory() as tmp:
+        fixture = MILTON.parents[2] / 'tests/fixtures/document-tools.py'
+        tool = Path(tmp) / 'tesseract'
+        tool.write_text('#!/bin/sh\nexec ' + shlex.join([sys.executable, '-IB', str(fixture),
+                                                       tmp, tool.name]) + ' "$@"\n')
+        tool.chmod(0o700)
+        report = milton(root, 'index', 'read', env={**os.environ, 'PATH': tmp})
+        require(report['read'] == 1 and not report['failed'], 'synthetic read failed')
+    require(milton(root, 'index', 'text', 'scan.png')['text'] == SCAN_TEXT, 'wrong read text')
     milton(root, 'index', 'status')
     return final
 
@@ -138,19 +150,14 @@ def check_store(root, files, view):
     with closing(sqlite3.connect(uri, uri=True)) as db:
         db.execute('PRAGMA trusted_schema=OFF')
 
-        def check(name, query, expected):
-            require(db.execute(query).fetchall() == expected, f'{name} mismatch')
+        def check(name, query, expected, params=()):
+            require(db.execute(query, params).fetchall() == expected, f'{name} mismatch')
 
         check('journal', 'PRAGMA journal_mode', [('delete',)])
-        check('schema', 'PRAGMA user_version', [(14,)])
+        check('schema', 'PRAGMA user_version', [(15,)])
         objects = db.execute('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name').fetchall()
         require(sha256(json.dumps(objects, separators=(',', ':')).encode()).hexdigest()
-                == SCHEMA_14_SHA256, 'schema objects mismatch')
-        check('extraction attempts', '''SELECT sequence,attempt_id,prior_id,generation,occurrence_id,
-              input_sha256,profile,expected_adapter,expected_engine,expected_model,observed_adapter,
-              observed_engine,observed_model,delivered_sha256,status,failure,retained_text
-              FROM extraction_attempts''', [])
-        check('extraction terms', 'SELECT rowid FROM extraction_terms', [])
+                == SCHEMA_15_SHA256, 'schema objects mismatch')
         check('filing plans', 'SELECT * FROM filing_plans', [])
         check('filing approvals', 'SELECT * FROM filing_approvals', [])
         check('filing operations', 'SELECT * FROM filing_operations', [])
@@ -160,16 +167,23 @@ def check_store(root, files, view):
         check('reply drafts', 'SELECT * FROM reply_drafts', [])
         check('reply approvals', 'SELECT * FROM reply_approvals', [])
         check('reply sent evidence', 'SELECT * FROM reply_sent', [])
-        check('document content', 'SELECT * FROM document_content', [])
-        check('document terms', 'SELECT rowid FROM document_terms', [])
+        scan_hash = sha256(SCAN).digest()
+        check('document content', '''SELECT id,size,sha256,body,failure,pages,failed_pages,languages,
+              recorded_at LIKE '%Z' FROM document_content''',
+              [(1, len(SCAN), scan_hash, SCAN_TEXT, None, '[1]', '[]', 'eng', 1)])
+        check('document term rows', 'SELECT rowid FROM document_terms', [(1,)])
+        check('document term match', 'SELECT rowid FROM document_terms WHERE document_terms MATCH ?',
+              [(1,)], (f'"{SCAN_TEXT}"',))
         check('document paths', '''SELECT path, size, length(stamp), sha256, too_large
               FROM document_paths JOIN occurrences USING(row_id) ORDER BY path''',
-              [(path, len(files['workspace/' + path]), 24, None, 0) for _, path in occurrences])
+              [(path, len(files['workspace/' + path]), 24,
+                scan_hash if path.endswith('.png') else None, 0) for _, path in occurrences])
         check('pending intent', 'SELECT * FROM pending_append', [])
         check('integrity', 'PRAGMA integrity_check', [('ok',)])
         check('foreign keys', 'PRAGMA foreign_key_check', [])
         check('ownership', 'SELECT id,digest FROM ownership', [(1, owner)])
-        check('publication', 'SELECT id,generation FROM publication', [(1, view['generation'])])
+        check('publication', 'SELECT id,generation,published FROM publication',
+              [(1, view['generation'], 1)])
         check('occurrences', 'SELECT occurrence_id,path FROM occurrences ORDER BY path', occurrences)
         check('documents', 'SELECT document_id,generation,origin FROM documents ORDER BY rowid', documents)
         check('representations', '''SELECT representation_id,document_id,generation
@@ -274,21 +288,21 @@ def rehearsal():
                 require(edit.rowcount == 2, 'missing historical control')
         reject(encode({**files, STORE: copy.read_bytes()}), evidence, 'backup mismatch')
 
-    # These valid SQLite stores still claim version 14. Match each test digest so
+    # These valid SQLite stores still claim version 15. Match each test digest so
     # the structural check, not the byte comparison, must reject the change.
-    for change in ('DROP TABLE extraction_terms', 'DROP INDEX extraction_roots', 'DROP TABLE filing_approvals',
+    for change in ('DROP TABLE filing_approvals',
                    'DROP INDEX filing_one_pending', 'DROP INDEX mail_one_pending', 'DROP TABLE work_versions',
                    'DROP TABLE work_evidence', 'DROP TABLE reply_drafts',
                    'DROP TABLE reply_approvals', 'DROP TABLE reply_sent',
                    'DROP TABLE document_terms', 'DROP TABLE document_paths', 'DROP TABLE document_content',
                    'ALTER TABLE document_content DROP COLUMN failed_pages',
-                   'ALTER TABLE extraction_attempts ADD COLUMN unexpected TEXT'):
+                   'ALTER TABLE document_content ADD COLUMN unexpected TEXT'):
         with TemporaryDirectory() as tmp:
             copy = Path(tmp) / 'changed.sqlite3'
             copy.write_bytes(files[STORE])
             with closing(sqlite3.connect(copy)) as db:
                 db.execute(change)
-                require(db.execute('PRAGMA user_version').fetchone() == (14,), 'wrong control version')
+                require(db.execute('PRAGMA user_version').fetchone() == (15,), 'wrong control version')
                 require(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'invalid control')
             changed = copy.read_bytes()
             test_evidence = json.loads(evidence)

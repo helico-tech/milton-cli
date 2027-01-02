@@ -1,3 +1,5 @@
+#[path = "index/closed_output.rs"]
+mod closed_output;
 #[path = "document_text/filing.rs"]
 mod filing;
 #[path = "index/fixture.rs"]
@@ -95,7 +97,7 @@ impl Docs {
     fn refresh(&self) {
         assert_eq!(
             parse(&success(self.cli("refresh").arg("--json").output().unwrap()).stdout)["schema_version"],
-            14
+            15
         );
     }
 
@@ -197,8 +199,9 @@ fn reads_mixed_pdf_and_photos_by_header_and_searches_after_rebuild() {
             .contains("pdftoppm -q -png -gray -f 2 -l 2 -scale-to 3508 -")
     );
     let search = || {
-        milton::search_index_with_extractions(&d.0.workspace, &d.0.binding, &d.0.state, "jacaranda")
+        milton::search_index_report(&d.0.workspace, &d.0.binding, &d.0.state, "jacaranda")
             .unwrap()
+            .hits
     };
     assert!(search()[0].document_text_match);
     let human = success(d.cli("search").arg("jacaranda").output().unwrap());
@@ -217,6 +220,41 @@ fn reads_mixed_pdf_and_photos_by_header_and_searches_after_rebuild() {
     assert_eq!(cached["without_text_paths"], json!(["archive/no-text.png"]));
     assert!(d.calls().is_empty());
     assert_eq!(snapshot(&d.archive()), archive);
+}
+
+#[test]
+fn read_commits_before_reporting_to_closed_stdout() {
+    let d = Docs::new();
+    d.doc("scan.png", PNG, b"retained synthetic words");
+    d.refresh();
+    let sources = snapshot(&d.archive());
+    let mut command = d.cli("read");
+    command.arg("--json");
+    let out = closed_output::run(command, false);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(parse(&out.stderr)["error"]["code"], "output_failed");
+    assert_eq!(d.text("scan.png")["text"], "retained synthetic words");
+    assert_eq!(d.read(&[], 0)["already_read"], 1);
+    assert_eq!(snapshot(&d.archive()), sources);
+}
+
+#[test]
+fn read_times_out_on_either_busy_guard_without_starting_tools() {
+    let d = Docs::new();
+    d.doc("scan.png", PNG, b"retained synthetic words");
+    d.refresh();
+    for path in [&d.0.workspace, &d.0.state] {
+        let before = d.0.snapshot();
+        let guard = fs::File::open(path).unwrap();
+        guard.try_lock().unwrap();
+        let out = d.cli("read").arg("--json").output().unwrap();
+        guard.unlock().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(parse(&out.stderr)["error"]["code"], "index_busy");
+        assert!(out.stdout.is_empty());
+        assert!(d.calls().is_empty());
+        assert_eq!(d.0.snapshot(), before);
+    }
 }
 
 #[test]
@@ -417,44 +455,8 @@ fn shares_content_and_refuses_changed_paths_until_refresh() {
 }
 
 #[test]
-fn only_refresh_migrates_schema_13_and_preserves_its_snapshot() {
-    let d = Docs::new();
-    d.doc("x.png", PNG, b"sample");
-    fs::write(d.archive().join("x.png.md"), "previous sidecar").unwrap();
-    d.refresh();
-    let search = || {
-        success(
-            d.cli("search")
-                .args(["previous", "--json"])
-                .output()
-                .unwrap(),
-        )
-        .stdout
-    };
-    let before = search();
-    assert_eq!(parse(&before)["without_current_text"], 1);
-    rusqlite::Connection::open(d.0.state.join("index/store.sqlite3"))
-        .unwrap()
-        .execute_batch("DROP TABLE document_terms; DROP TABLE document_paths; DROP TABLE document_content; PRAGMA user_version=13")
-        .unwrap();
-    let legacy = parse(&search());
-    assert_eq!(legacy["hits"], parse(&before)["hits"]);
-    assert_eq!(legacy["without_current_text"], 0);
-    let out = d.cli("read").arg("--json").output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(parse(&out.stderr)["error"]["code"], "index_not_refreshed");
-    assert!(d.calls().is_empty());
-    let out = success(d.cli("rebuild").arg("--json").output().unwrap());
-    assert_eq!(parse(&out.stdout)["schema_version"], 13);
-    d.refresh();
-    assert_eq!(search(), before);
-    assert_eq!(d.read(&[], 0)["read"], 1);
-    assert_eq!(d.text("x.png")["text"], "sample");
-}
-
-#[test]
 fn search_and_refresh_work_during_recognition_and_changed_bytes_are_not_linked() {
-    for change in [false, true] {
+    for (change, refresh) in [(false, true), (true, true), (true, false)] {
         let d = Docs::new();
         d.doc("first.png", PNG, b"previous commit");
         d.doc("slow.png", PNG, b"pause original");
@@ -469,7 +471,9 @@ fn search_and_refresh_work_during_recognition_and_changed_bytes_are_not_linked()
                 if change {
                     d.doc("slow.png", PNG, b"new words");
                 }
-                d.refresh();
+                if refresh {
+                    d.refresh();
+                }
                 d.toggle("resume");
             },
         );
@@ -479,6 +483,17 @@ fn search_and_refresh_work_during_recognition_and_changed_bytes_are_not_linked()
                 parse(&out.stdout)["failed"][0]["reason"],
                 "refresh_required"
             );
+            let stored: Vec<String> =
+                rusqlite::Connection::open(d.0.state.join("index/store.sqlite3"))
+                    .unwrap()
+                    .prepare("SELECT body FROM document_content")
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+            assert_eq!(stored, ["previous commit"]);
+            d.refresh();
             assert_eq!(d.read(&[], 0)["read"], 1);
             assert_eq!(d.text("slow.png")["text"], "new words");
         } else {

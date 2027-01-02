@@ -82,7 +82,7 @@ fn rebuild_restores_ordered_hits_from_the_last_snapshot_only() {
     assert!(f.hits("échéance").is_empty());
     assert_eq!(f.snapshot(), stale);
     for _ in 0..2 {
-        assert_eq!(f.success("rebuild", &[]), json!({"schema_version": 14}));
+        assert_eq!(f.success("rebuild", &[]), json!({"schema_version": 15}));
         assert!(f.hits("obsolete").is_empty());
         assert_eq!(f.hits("réunion"), paths);
         assert_eq!(f.hits("échéance"), text);

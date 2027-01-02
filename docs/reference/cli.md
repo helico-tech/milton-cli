@@ -102,15 +102,13 @@ Manage a local index for verified synthetic storage
 Usage: milton index [OPTIONS] <COMMAND>
 
 Commands:
-  init             Create a new store in an empty private state directory
+  init             Create a complete index store in an empty private state directory
   status           Check an existing store without changing it
   recover          Resolve an interrupted database commit and verify the store
-  refresh          Refresh paths and paired Markdown, upgrading the store if necessary
+  refresh          Publish archive paths, paired Markdown and current file observations
   read             Read PDF, JPEG, PNG and TIFF text from the last refresh
   text             Show retained text for a path from search or relative to the archive
   inspect          Inspect published locations and explicit document assertions
-  attempts         List extraction attempts in recorded order without paths or text
-  extract          Extract one verified synthetic P5 scan (trusted qualification builds only)
   assert-document  Assert one document with one or more explicitly selected forms
   rebuild          Rebuild search terms from the last refresh without rescanning the archive
   search           Search the last refresh without changing it
@@ -124,7 +122,7 @@ Options:
 ## `milton index init --help`
 
 ```text
-Create a new store in an empty private state directory
+Create a complete index store in an empty private state directory
 
 Usage: milton index init [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
 
@@ -175,7 +173,7 @@ Options:
 ## `milton index refresh --help`
 
 ```text
-Refresh paths and paired Markdown, upgrading the store if necessary
+Publish archive paths, paired Markdown and current file observations
 
 Usage: milton index refresh [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
 
@@ -240,52 +238,6 @@ Options:
       --state <PRIVATE_EXTERNAL_DIRECTORY>
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
-```
-
-## `milton index attempts --help`
-
-```text
-List extraction attempts in recorded order without paths or text
-
-Usage: milton index attempts [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
-
-Arguments:
-  <WORKSPACE>
-
-Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
-      --json                                Print machine-readable results to stdout
-  -h, --help                                Print help
-```
-
-## `milton index extract --help`
-
-```text
-Extract one verified synthetic P5 scan (trusted qualification builds only)
-
-Usage: milton index extract [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --generation <GENERATION> --occurrence <OCCURRENCE> --input-sha256 <INPUT_SHA256> <WORKSPACE>
-
-Arguments:
-  <WORKSPACE>
-
-Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
-
-      --generation <GENERATION>
-
-      --occurrence <OCCURRENCE>
-
-      --input-sha256 <INPUT_SHA256>
-          Independently trusted lowercase SHA-256 of the entire original
-      --prior-id <PRIOR_ID>
-          Explicit retry of the latest failed or interrupted attempt
-      --json
-          Print machine-readable results to stdout
-  -h, --help
-          Print help
 ```
 
 ## `milton index assert-document --help`
@@ -971,7 +923,7 @@ Evaluate one rule against an explicit synthetic observation
 Usage: milton rule preview [OPTIONS] --input <INPUT_JSON> --rule <RULE_LUA>
 
 Options:
-      --input <INPUT_JSON>  Version 2 or 3 observation JSON
+      --input <INPUT_JSON>  Version 3 observation JSON
       --rule <RULE_LUA>     Owner-written Lua source
       --json                Print machine-readable results to stdout
   -h, --help                Print help
@@ -985,7 +937,7 @@ Compare two rules against the same explicit synthetic observation
 Usage: milton rule diff [OPTIONS] --input <INPUT_JSON> --from <OLD_LUA> --to <NEW_LUA>
 
 Options:
-      --input <INPUT_JSON>  Version 2 or 3 observation JSON
+      --input <INPUT_JSON>  Version 3 observation JSON
       --from <OLD_LUA>      Old owner-written Lua source
       --to <NEW_LUA>        New owner-written Lua source
       --json                Print machine-readable results to stdout
