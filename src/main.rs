@@ -127,10 +127,11 @@ enum Index {
     },
     /// Rebuild search terms from the last refresh without rescanning the archive.
     Rebuild(IndexPaths),
-    /// Search the last refresh for a literal token phrase without changing it.
+    /// Search the last refresh without changing it.
     Search {
         #[command(flatten)]
         paths: IndexPaths,
+        /// Words in this order. A number of four or more characters is found with or without spaces and punctuation.
         query: String,
     },
 }

@@ -11,6 +11,54 @@ fn reading(d: &Docs) -> Command {
 }
 
 #[test]
+fn digit_search_keeps_match_flags_and_withholds_stale_joined_document_text() {
+    let d = Docs::new();
+    let body = b"Invoice SABLE 4827; IBAN NL12 ABCD 0123 4567 89; total 12.847,50";
+    d.doc("a-SABLE-4827.png", PNG, body);
+    d.doc("b.png", PNG, body);
+    fs::write(d.archive().join("a-SABLE-4827.png.md"), "SABLE / 4827").unwrap();
+    d.refresh();
+    assert_eq!(d.read(&[], 0)["read"], 1); // Equal bytes share the retained result.
+
+    let matches = report(&d, "SABLE4827");
+    let hits = matches["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    for (hit, path, other_sources) in [
+        (&hits[0], "archive/a-SABLE-4827.png", true),
+        (&hits[1], "archive/b.png", false),
+    ] {
+        assert_eq!(hit["path"], path);
+        assert_eq!(hit["path_match"], other_sources);
+        assert_eq!(hit["sidecar_match"], other_sources);
+        assert_eq!(hit["document_text_match"], true);
+    }
+    for query in ["NL12ABCD0123456789", "12847,50"] {
+        assert_eq!(
+            report(&d, query)["hits"].as_array().unwrap().len(),
+            2,
+            "{query}"
+        );
+    }
+    assert_eq!(report(&d, "827")["hits"], json!([]));
+
+    d.doc("b.png", PNG, b"edited original");
+    let after = report(&d, "SABLE4827");
+    assert_eq!(after["hits"], json!([hits[0]]));
+    assert_eq!(after["without_current_text"], 1);
+    d.doc("a-SABLE-4827.png", PNG, b"another edit");
+    let mut remaining = hits[0].clone();
+    remaining
+        .as_object_mut()
+        .unwrap()
+        .remove("document_text_match");
+    for query in ["SABLE4827", "SABLE 4827"] {
+        let after = report(&d, query);
+        assert_eq!(after["hits"], json!([remaining]));
+        assert_eq!(after["without_current_text"], 2);
+    }
+}
+
+#[test]
 fn partial_pdf_continues_past_scattered_failures_and_reports_skipped_pages() {
     let d = Docs::new();
     d.doc("partial.pdf", PDF, b"fail-page\x0cgood\x0cfail-page\x0cgood\x0cfail-page\x0cavailable\x0cfail-page\x0cfail-page\x0cfail-page\x0cskipped\x0cskipped again\x0c");

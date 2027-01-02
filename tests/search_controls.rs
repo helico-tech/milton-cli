@@ -81,6 +81,72 @@ fn assert_json_error(output: Output, code: &str, context: &str) {
 }
 
 #[test]
+fn digit_search_joins_whole_tokens_in_paths_and_notes_without_changing_letter_search() {
+    let f = fixture();
+    let archive = f.workspace.join("archive");
+    for (name, note) in [
+        (
+            "a-SABLE-4827.txt",
+            "SÁBLE 4827 · NL12 ABCD 0123 4567 89 · 12.847,50 · 020-345 67 89",
+        ),
+        ("b.txt", "SABLE4827 12847,50"),
+        ("c-SABLE4827.txt", "Only archived records."),
+        ("d.txt", "XSABLE4827 SABLE4827X 14827"),
+        ("e.txt", "Xa1 a1 a1"),
+        ("f.txt", "letter Ⅲ fraction ½"),
+    ] {
+        fs::write(archive.join(name), "synthetic original").unwrap();
+        fs::write(archive.join(format!("{name}.md")), note).unwrap();
+    }
+    refreshed(&f);
+    let before = f.snapshot();
+    let matches = |query| {
+        search(&f, query)["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| {
+                (
+                    hit["path"].as_str().unwrap().to_owned(),
+                    hit["path_match"].as_bool().unwrap(),
+                    hit["sidecar_match"].as_bool().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let a = "archive/a-SABLE-4827.txt";
+    let b = "archive/b.txt";
+    let c = "archive/c-SABLE4827.txt";
+    for query in ["SABLE4827", "sa\u{301}ble / 4827"] {
+        assert_eq!(
+            matches(query),
+            [
+                (a.into(), true, true),
+                (b.into(), false, true),
+                (c.into(), true, false)
+            ]
+        );
+    }
+    for query in ["NL12ABCD0123456789", "0203456789", "847"] {
+        assert_eq!(matches(query), [(a.into(), false, true)], "{query}");
+    }
+    for query in ["12847,50", "12.847,50"] {
+        assert_eq!(
+            matches(query),
+            [(a.into(), false, true), (b.into(), false, true)]
+        );
+    }
+    for query in ["4827", "SABLE"] {
+        assert_eq!(matches(query), [(a.into(), true, true)], "{query}");
+    }
+    for query in ["1284", "827", "SABLE 482", "sa ble", "letterⅢ", "fraction½"] {
+        assert!(matches(query).is_empty(), "{query}");
+    }
+    assert_eq!(matches("A1A1"), [("archive/e.txt".into(), false, true)]);
+    assert_eq!(f.snapshot(), before);
+}
+
+#[test]
 fn refresh_forgets_stale_hits_but_recovers_occurrence_ids_by_location() {
     let f = fixture();
     refreshed(&f);

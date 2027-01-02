@@ -113,7 +113,7 @@ Commands:
   extract          Extract one verified synthetic P5 scan (trusted qualification builds only)
   assert-document  Assert one document with one or more explicitly selected forms
   rebuild          Rebuild search terms from the last refresh without rescanning the archive
-  search           Search the last refresh for a literal token phrase without changing it
+  search           Search the last refresh without changing it
   help             Print this message or the help of the given subcommand(s)
 
 Options:
@@ -333,13 +333,13 @@ Options:
 ## `milton index search --help`
 
 ```text
-Search the last refresh for a literal token phrase without changing it
+Search the last refresh without changing it
 
 Usage: milton index search [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <QUERY>
 
 Arguments:
   <WORKSPACE>
-  <QUERY>
+  <QUERY>      Words in this order. A number of four or more characters is found with or without spaces and punctuation
 
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>
