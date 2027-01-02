@@ -56,7 +56,7 @@ The manifest has `format_version: 1`, the configured `archive_root`, `binding_sh
 - `original_path`: the paired original’s workspace-relative path for a sidecar, otherwise `null`.
 - `size_bytes` and `sha256` over raw bytes, without parsing, text conversion or execution. Both digest fields use lowercase hexadecimal.
 
-Capture takes a shared nonblocking workspace lock. A conflicting writer (`workspace_busy`), failed verification, unreadable file, invalid UTF-8 name, symlink, hard-linked file, special file or detected change stops capture without a partial manifest. With `--json`, errors use the verification envelope above; incomplete scans report `invalid_baseline_source`. File reads stream in 64 KiB chunks with no index text limit. Memory also scales with the number and length of paths and the resulting JSON, and directory handles with traversal depth.
+Capture waits up to two seconds for a shared workspace lock. An unresolved writer conflict (`workspace_busy`), failed verification, unreadable file, invalid UTF-8 name, symlink, hard-linked file, special file or detected change stops capture without a partial manifest. With `--json`, errors use the verification envelope above; incomplete scans report `invalid_baseline_source`. File reads stream in 64 KiB chunks with no index text limit. Memory also scales with the number and length of paths and the resulting JSON, and directory handles with traversal depth.
 
 **Check the saved manifest size before relying on it for comparison.** Capture can succeed with a manifest larger than the **8 MiB (8,388,608 bytes)** that `doctor` accepts, including whitespace. `--json` produces compact output but does not guarantee it fits. The limit applies to the manifest, not to the original files.
 
@@ -128,7 +128,7 @@ The Rust library’s `search_index` returns `SearchHit` for path and sidecar mat
 
 ### Read PDFs, scans and photos
 
-Install the tools on your PATH: macOS `brew install poppler tesseract tesseract-lang`; Debian/Ubuntu `sudo apt install poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-osd` plus any needed languages (e.g. `tesseract-ocr-nld`). In `milton.toml`, set `languages = ["nld", "eng"]` under `[text]` if needed. The default is `["eng"]`; changing it rereads results that needed recognition, not text taken directly from a PDF.
+For Dutch and English, install the tools on your PATH: macOS `brew install poppler tesseract tesseract-lang`; Debian/Ubuntu `sudo apt install poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-nld tesseract-ocr-osd`. In `milton.toml`, set `languages = ["nld", "eng"]` under `[text]` if needed. The default is `["eng"]`; changing it rereads results that needed recognition, not text taken directly from a PDF.
 
 With a synthetic scan at `archive/scan.pdf` containing the word “Jacaranda” but no text layer:
 
@@ -146,6 +146,12 @@ Equal bytes at different paths reuse one result. For PDF pages with fewer than 2
 If Ctrl-C interrupts a commit, you may need to run `index recover` before restarting `index read`; originals and results already committed are not lost.
 
 Originals are not changed and Milton makes no temporary copies. **Text stays in the private index and backups even after the original is removed.** The tools parse untrusted files with your permissions; [keep them updated](docs/security.md#reading-document-text). The existing storage binding may still reject a remount if the archive root's device number changes.
+
+#### Synthetic document-text probe
+
+After review and merge, maintainers can manually run the [native document probe](.github/workflows/documents.yml) on `main`. Its final job requires `DOCUMENT CASES 15` on macOS and `DOCUMENT CASES 14` on each Ubuntu runner; only the last-used attribute test is macOS-only. It uses the packages above and adds `qpdf` on runners only to make protected fixtures. The logs show tool versions, what happened to the copy-restricted PDF and seconds per page. The run exercises synthetic files in temporary storage only, not live archives.
+
+Run `python3 -IB scripts/documents/probe.py check` to validate the case list and the offline fixtures without installing or running those tools. Ordinary CI runs this check on all three platforms.
 
 ### Inspect and assert document relationships
 

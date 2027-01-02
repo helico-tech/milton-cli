@@ -49,6 +49,27 @@ fn partial_pdf_continues_past_scattered_failures_and_reports_skipped_pages() {
 }
 
 #[test]
+fn typed_page_breaks_the_streak_of_failed_scans() {
+    let d = Docs::new();
+    let typed = "Typed rent agreement. ".repeat(15);
+    let body = format!("fail-page\x0cfail-page\x0c{typed}\x0cfail-page\x0cscan\x0c");
+    d.doc("streak.pdf", PDF, body.as_bytes());
+    d.refresh();
+
+    assert_eq!(
+        d.read(&[], 1)["failed"],
+        json!([{
+            "path": "archive/streak.pdf", "reason": "recognition_failed", "failed_pages": [1, 2, 4]
+        }])
+    );
+    let text = d.text("streak.pdf");
+    assert_eq!(text["recognized_pages"], json!([5]));
+    let body = text["text"].as_str().unwrap();
+    assert!(body.contains(typed.trim()));
+    assert!(body.ends_with("rendered page 5"));
+}
+
+#[test]
 fn retry_without_any_text_keeps_search_terms_and_the_previous_result() {
     let d = Docs::new();
     d.doc("partial.pdf", PDF, b"recoverable\x0cfail-page\x0c");
