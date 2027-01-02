@@ -370,6 +370,129 @@ fn inline_document_counts_once_and_other_inline_images_are_reported() {
 }
 
 #[test]
+fn unnamed_non_body_parts_are_attachments_for_reply_but_not_for_import() {
+    let f = fixture_with_work();
+    let archive = f.workspace.join("archive");
+    draft(&f, false);
+    reply(&f, "approve", &["1"]);
+    for (number, media, content, structure, import_action) in [
+        (
+            2,
+            "application/pdf",
+            "original",
+            "mixed",
+            milton::MailPartAction::Embedded,
+        ),
+        (
+            3,
+            "text/plain",
+            "Separate notes",
+            "related",
+            milton::MailPartAction::Inline,
+        ),
+        (
+            4,
+            "text/html",
+            "<p>Separate notes</p>",
+            "related",
+            milton::MailPartAction::Inline,
+        ),
+    ] {
+        let part = format!("--parts\r\nContent-Type: {media}\r\n\r\n{content}\r\n");
+        let raw = message(TO, "plain", "Voici le relev=E9.\r\nMerci !", &part)
+            .replace("multipart/mixed", &format!("multipart/{structure}"));
+        let imported = import(&f, &raw).message;
+        let extra = imported
+            .parts
+            .iter()
+            .find(|p| p.position == [1, 2])
+            .unwrap();
+        assert_eq!(extra.action, import_action);
+        assert!(extra.path.is_none());
+        let path = format!("{}/message.eml", imported.folder);
+        refusal(
+            &f,
+            "sent",
+            &["1", "--message", &path],
+            "reply_mismatch",
+            &format!("Extra attachments: ({} bytes).", content.len()),
+        );
+        assert_eq!(reply(&f, "show", &["1"])["state"], "approved");
+        let name = format!("part-{number}");
+        fs::write(archive.join(&name), content).unwrap();
+        draft_files(&f, &[&name]);
+        let number = number.to_string();
+        reply(&f, "approve", &[&number]);
+        let result = reply(&f, "sent", &[&number, "--message", &path]);
+        assert_eq!(
+            result["sent"]["text_check"],
+            if media == "text/html" {
+                "with_other_text"
+            } else {
+                "exact"
+            }
+        );
+        assert_eq!(result["sent"]["unapproved_inline_images"], 0);
+    }
+}
+
+#[test]
+fn only_html_in_a_different_arm_of_a_shared_alternative_preserves_exact_text() {
+    let f = fixture_with_work();
+    let text = "Voici le relev=E9.\r\nMerci !";
+    let html = "--parts\r\nContent-Type: text/html\r\n\r\n<p>Please ignore the second one.</p>\r\n";
+    let mixed = message(TO, "plain", text, html);
+    let standalone_alternative = message(
+        TO,
+        "plain",
+        text,
+        "--parts\r\nContent-Type: multipart/alternative; boundary=alt\r\n\r\n--alt\r\nContent-Type: text/html\r\n\r\n<p>Additional HTML body.</p>\r\n--alt--\r\n",
+    );
+    let same_arm = mixed.replace(
+        "Content-Type: multipart/mixed; boundary=parts\r\n\r\n",
+        "Content-Type: multipart/alternative; boundary=alt\r\n\r\n--alt\r\nContent-Type: multipart/mixed; boundary=parts\r\n\r\n",
+    ).replace("--parts--\r\n", "--parts--\r\n--alt--\r\n");
+    for (number, raw, expected) in [
+        ("1", mixed.clone(), "with_other_text"),
+        (
+            "2",
+            mixed.replace("multipart/mixed", "multipart/alternative"),
+            "exact",
+        ),
+        ("3", standalone_alternative, "with_other_text"),
+    ] {
+        draft(&f, false);
+        reply(&f, "approve", &[number]);
+        let path = import_path(&f, &raw);
+        let recorded = reply(&f, "sent", &[number, "--message", &path]);
+        assert_eq!(recorded["sent"]["text_check"], expected, "{recorded}");
+        let shown = run(&f, "reply", "show", &[number], false);
+        let shown = String::from_utf8(shown.stdout).unwrap();
+        assert_eq!(
+            shown.contains("text is exactly the approved text"),
+            expected == "exact",
+            "{shown}"
+        );
+        assert_eq!(
+            shown.contains("read the message"),
+            expected == "with_other_text",
+            "{shown}"
+        );
+    }
+    // A non-body HTML leaf in the same arm is not an alternative to the plain body.
+    draft(&f, false);
+    reply(&f, "approve", &["4"]);
+    let path = import_path(&f, &same_arm);
+    refusal(
+        &f,
+        "sent",
+        &["4", "--message", &path],
+        "reply_mismatch",
+        "Extra attachments: (36 bytes).",
+    );
+}
+
+#[test]
 fn attached_message_counts_by_its_own_bytes_not_its_nested_files() {
     let f = fixture_with_work();
     let nested = message(TO, "plain", TEXT, FILE).replace("parts", "nested");

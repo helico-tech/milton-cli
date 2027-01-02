@@ -144,12 +144,9 @@ fn text_result(check: ReplyTextCheck) -> &'static str {
     match check {
         ReplyTextCheck::Exact => "plain text is exactly the approved text after normalization",
         ReplyTextCheck::WithOtherText => {
-            "plain text contains the approved text and other text; read the message"
+            "plain text contains the approved text; read the message for other content"
         }
         ReplyTextCheck::HtmlOnly => "text not compared (HTML only)",
-        ReplyTextCheck::LegacySubstring => {
-            "text checked only as a substring under earlier rules; read the message"
-        }
     }
 }
 
@@ -217,20 +214,16 @@ fn detail(out: &mut impl Write, reply: ReplyReport) -> io::Result<()> {
             msg.bytes.size,
             msg.bytes.sha256
         )?;
-        if let Some(count) = msg.unapproved_inline_images {
-            writeln!(
-                out,
-                "  Documents and recipients match; {}.",
-                text_result(msg.text_check)
-            )?;
-            writeln!(out, "  Inline images not approved: {count}.")?;
-        } else {
-            writeln!(
-                out,
-                "  Recorded under earlier attachment rules; {}.",
-                text_result(msg.text_check)
-            )?;
-        }
+        writeln!(
+            out,
+            "  Documents and recipients match; {}.",
+            text_result(msg.text_check)
+        )?;
+        writeln!(
+            out,
+            "  Inline images not approved: {}.",
+            msg.unapproved_inline_images
+        )?;
         if msg.subjects != [content.subject.as_str()] {
             writeln!(out, "  Approved subject: {}", path_text(&content.subject))?;
             writeln!(

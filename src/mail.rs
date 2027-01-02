@@ -1,10 +1,12 @@
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 
 use encodify::base64;
 use mail_parser::{
-    Encoding, HeaderForm, HeaderName, Message, MessageParser, MessagePart, PartFlags, PartKind,
+    Encoding, HeaderForm, HeaderName, Message, MessageParser, MessagePart, PartFlags, PartId,
+    PartKind,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -460,20 +462,80 @@ pub(crate) enum ReplyPartError {
     UnreadableText,
 }
 
+pub(crate) struct ReplyParts<'a> {
+    pub attachments: Vec<ReplyAttachment<'a>>,
+    pub has_html: bool,
+    pub separate_html: bool,
+}
+
+// Alternatives have a shared multipart/alternative ancestor but different immediate arms.
+fn alternative_arms(mut part: MessagePart<'_>) -> impl Iterator<Item = (PartId, PartId)> {
+    std::iter::from_fn(move || {
+        while let Some(parent) = part.parent() {
+            let child = part.id();
+            part = parent;
+            if parent.is_content_type("multipart", "alternative") {
+                return Some((parent.id(), child));
+            }
+        }
+        None
+    })
+}
+
+fn alternate_of(part: MessagePart<'_>, arms: &BTreeSet<(PartId, PartId)>) -> bool {
+    alternative_arms(part).any(|(parent, child)| {
+        arms.range((parent, 0)..=(parent, PartId::MAX))
+            .any(|&(_, other)| other != child)
+    })
+}
+
 /// The top-level MIME tree does not include the contents of attached messages.
 pub(crate) fn reply_parts<'a>(
     message: &'a Message<'_>,
     mut plain: impl FnMut(&str),
-) -> Result<(Vec<ReplyAttachment<'a>>, bool), ReplyPartError> {
-    let mut attachments = Vec::new();
+) -> Result<ReplyParts<'a>, ReplyPartError> {
+    let mut candidates = Vec::new();
+    let mut html = Vec::new();
     let mut has_html = false;
-    for part in message.root().parts() {
+    let mut body_arms = BTreeSet::new();
+    let mut plain_arms = BTreeSet::new();
+    for part in message.root().parts().filter(|part| !part.is_multipart()) {
+        let is_html = part.is_content_type("text", "html");
+        if is_html {
+            html.push(part);
+        }
         let kind = if forwarded(&part) {
             Separation::File
         } else {
-            separation(&part, part.is_multipart())
+            separation(&part, false)
         };
         if !matches!(kind, Separation::Embedded) {
+            candidates.push((part, kind));
+        } else if part.in_text_body()
+            && (part.content_type().is_none() || part.is_content_type("text", "plain"))
+        {
+            let (text, problems) = part.text_checked().ok_or(ReplyPartError::UnreadableText)?;
+            if !problems.is_empty() {
+                return Err(ReplyPartError::UnreadableText);
+            }
+            body_arms.extend(alternative_arms(part));
+            if !text.trim().is_empty() {
+                plain_arms.extend(alternative_arms(part));
+            }
+            plain(&text);
+        } else if part.in_html_body() && is_html {
+            body_arms.extend(alternative_arms(part));
+            has_html = true;
+        } else {
+            candidates.push((part, kind));
+        }
+    }
+    let mut attachments = Vec::new();
+    for (part, kind) in candidates {
+        if matches!(kind, Separation::Embedded) && part.is_text() && alternate_of(part, &body_arms)
+        {
+            has_html |= part.is_content_type("text", "html");
+        } else {
             let bytes = decoded(&part, false).map_err(|_| ReplyPartError::Incomplete)?;
             attachments.push(ReplyAttachment {
                 name: part
@@ -482,19 +544,15 @@ pub(crate) fn reply_parts<'a>(
                 bytes: MailBytes::of(&bytes),
                 inline: matches!(kind, Separation::InlineImage),
             });
-        } else if part.in_text_body()
-            && (part.content_type().is_none() || part.is_content_type("text", "plain"))
-        {
-            let (text, problems) = part.text_checked().ok_or(ReplyPartError::UnreadableText)?;
-            if !problems.is_empty() {
-                return Err(ReplyPartError::UnreadableText);
-            }
-            plain(&text);
-        } else {
-            has_html |= part.in_html_body() && part.is_content_type("text", "html");
         }
     }
-    Ok((attachments, has_html))
+    Ok(ReplyParts {
+        attachments,
+        has_html,
+        separate_html: html
+            .into_iter()
+            .any(|part| !alternate_of(part, &plain_arms)),
+    })
 }
 
 fn intact_headers(part: &MessagePart<'_>) -> bool {

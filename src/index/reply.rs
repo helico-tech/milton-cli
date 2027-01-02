@@ -85,8 +85,6 @@ pub enum ReplyTextCheck {
     Exact,
     WithOtherText,
     HtmlOnly,
-    #[serde(alias = "matched")]
-    LegacySubstring,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -98,9 +96,7 @@ pub struct ReplyMessage {
     pub from: Vec<String>,
     pub date: Option<String>,
     pub text_check: ReplyTextCheck,
-    /// Absent in older evidence, which did not count unapproved inline images.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unapproved_inline_images: Option<usize>,
+    pub unapproved_inline_images: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -510,7 +506,11 @@ fn compare(
     }
     let approved = normalized_text(&reply.text);
     let (mut plain_parts, mut nonempty_parts, mut exact, mut contained) = (0, 0, false, false);
-    let (mut attachments, html) = mail::reply_parts(&message, |body| {
+    let mail::ReplyParts {
+        mut attachments,
+        has_html,
+        separate_html,
+    } = mail::reply_parts(&message, |body| {
         let body = normalized_text(body);
         plain_parts += 1;
         nonempty_parts += usize::from(!body.is_empty());
@@ -521,11 +521,11 @@ fn compare(
         mail::ReplyPartError::Incomplete => IndexError::ReplyMessageIncomplete,
         mail::ReplyPartError::UnreadableText => IndexError::ReplyTextUnreadable,
     })?;
-    let text_check = if exact && nonempty_parts == 1 {
+    let text_check = if exact && nonempty_parts == 1 && !separate_html {
         Some(ReplyTextCheck::Exact)
     } else if exact || contained {
         Some(ReplyTextCheck::WithOtherText)
-    } else if plain_parts == 0 && html {
+    } else if plain_parts == 0 && has_html {
         Some(ReplyTextCheck::HtmlOnly)
     } else {
         None
@@ -588,7 +588,7 @@ fn compare(
         from,
         date,
         text_check,
-        unapproved_inline_images: Some(unapproved_inline_images),
+        unapproved_inline_images,
     })
 }
 
@@ -713,9 +713,7 @@ pub(super) fn summaries(
             state: reply.state,
             subject: c.subject,
             text_check: reply.sent.as_ref().map(|sent| sent.message.text_check),
-            unapproved_inline_images: reply
-                .sent
-                .and_then(|sent| sent.message.unapproved_inline_images),
+            unapproved_inline_images: reply.sent.map(|sent| sent.message.unapproved_inline_images),
         });
     }
     Ok(replies)
