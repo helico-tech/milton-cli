@@ -10,8 +10,6 @@ use std::{
 mod associations;
 #[path = "index/closed_output.rs"]
 mod closed_output;
-#[path = "index/extraction.rs"]
-mod extraction;
 #[path = "index/filing.rs"]
 mod filing;
 #[path = "index/fixture.rs"]
@@ -22,11 +20,9 @@ mod intent;
 mod rebuild;
 #[path = "index/reply.rs"]
 mod reply;
-#[path = "index/scan.rs"]
-mod scan;
 #[path = "index/work.rs"]
 mod work;
-use fixture::{Fixture, fixture, snapshot, watched, watched_for};
+use fixture::{Fixture, fixture, snapshot, watched};
 
 impl Fixture {
     fn cli(&self, action: &str) -> Command {
@@ -50,7 +46,7 @@ impl Fixture {
             ("rebuild", status_code),
             ("search", status_code),
             ("inspect", status_code),
-            ("attempts", status_code),
+            ("read", status_code),
             ("assert-document", status_code),
             (
                 "init",

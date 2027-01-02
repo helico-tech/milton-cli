@@ -276,10 +276,6 @@ fn only_refresh_adds_pending_storage_without_losing_generation_history() {
         .unwrap();
     assert_eq!(rebuild_index(w, b, s).unwrap().schema_version, 3);
     let before = f.snapshot();
-    assert!(matches!(
-        inspect_extraction_attempts(w, b, s),
-        Err(IndexError::NotRefreshed)
-    ));
     let baseline = capture_baseline(w, b).unwrap();
     assert!(matches!(
         prepare_sidecar_append(w, b, s, &request(&baseline)),

@@ -186,7 +186,7 @@ impl MailFetchRequest<'_> {
             stderr: Some(64 * 1024),
             time: self.timeout,
         };
-        adapter::run_bounded_bytes(cmd, &[], &limits, &mut false, true)
+        adapter::run_bounded_bytes(cmd, &[], &limits, true)
     }
 
     fn list(&self) -> Result<Page, MailFetchError> {

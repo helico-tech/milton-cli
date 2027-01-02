@@ -13,13 +13,11 @@ use std::{
 
 pub mod associations;
 pub mod document_text;
-pub mod extraction;
 pub mod filing;
 pub mod intent;
 mod joined_search;
 pub mod mail_intake;
 pub mod reply;
-pub mod scan;
 #[cfg(test)]
 pub(crate) mod tests;
 pub mod work;
@@ -96,9 +94,6 @@ pub enum IndexError {
     ReplyAlreadySent,
     ReplyMessageUsed,
     ReplyMismatch(Box<reply::ReplyMismatch>),
-    ExtractionConflict,
-    ExtractionUnavailable,
-    ScanTooLarge,
     InvalidTextLanguages,
     DocumentLanguagesChanged,
     DocumentToolsUnavailable,
@@ -118,7 +113,6 @@ impl IndexError {
             Self::Empty => "index_not_initialized",
             Self::Query => "invalid_query",
             Self::Source => "invalid_index_source",
-            Self::ScanTooLarge => "scan_too_large",
             Self::InvalidTextLanguages => "invalid_text_languages",
             Self::DocumentLanguagesChanged => "document_languages_changed",
             Self::DocumentToolsUnavailable => "document_tools_unavailable",
@@ -178,8 +172,6 @@ impl IndexError {
             Self::ReplyAlreadySent => "reply_already_sent",
             Self::ReplyMessageUsed => "reply_message_used",
             Self::ReplyMismatch(_) => "reply_mismatch",
-            Self::ExtractionConflict => "extraction_conflict",
-            Self::ExtractionUnavailable => "extraction_unavailable",
             Self::Busy => "index_busy",
             Self::InterruptedCommit => "interrupted_commit",
             Self::State => "invalid_index_state",
@@ -719,7 +711,7 @@ fn validate_store(db: &Connection, schema_version: u32, expected_owner: [u8; 32]
                 expected.execute_batch(intent::MIGRATION)?;
             }
             if schema_version >= 6 {
-                extraction::migrate(&expected)?;
+                filing::create_legacy_text(&expected)?;
             }
             if schema_version >= 7 {
                 expected.execute_batch(EXTRACTION_SEARCH)?;
@@ -770,7 +762,7 @@ fn validate_store(db: &Connection, schema_version: u32, expected_owner: [u8; 32]
         associations::generation(db)?;
     }
     if schema_version >= 6 {
-        extraction::validate(db)?;
+        filing::validate_legacy_text(db)?;
     }
     Ok(())
 }
@@ -821,7 +813,7 @@ pub fn refresh_index(workspace: &Path, binding: &Path, state: &Path) -> Result<I
             tx.execute_batch(intent::MIGRATION)?;
         }
         if version <= 4 {
-            extraction::migrate(&tx)?;
+            filing::create_legacy_text(&tx)?;
         }
         if version <= 4 || version == 6 {
             tx.execute_batch(EXTRACTION_SEARCH)?;
@@ -921,15 +913,6 @@ fn publish_terms(
          SELECT row_id, path, body FROM occurrences JOIN snapshot USING(row_id);",
     )?;
     let schema_version = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if schema_version >= 7 {
-        tx.execute_batch(
-            "DELETE FROM extraction_terms;
-             INSERT INTO extraction_terms(rowid, body)
-             SELECT sequence, retained_text FROM extraction_attempts
-             JOIN publication USING(generation) JOIN occurrences USING(occurrence_id)
-             JOIN snapshot USING(row_id) WHERE status='succeeded';",
-        )?;
-    }
     if rebuild && schema_version >= 14 {
         tx.execute_batch(document_text::REBUILD_TERMS)?;
     }
@@ -971,8 +954,6 @@ pub struct EnrichedSearchHit {
     pub hit: SearchHit,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub document_text_match: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub extraction_match: Option<ExtractionMatch>,
 }
 
 #[derive(Debug, Serialize)]
@@ -983,16 +964,6 @@ pub struct IndexSearch {
     pub withheld_text_hits: usize,
 }
 
-#[derive(Debug, Serialize)]
-pub struct ExtractionMatch {
-    pub attempt_id: extraction::AttemptId,
-    pub generation: associations::Generation,
-    pub profile: String,
-    pub adapter_sha256: String,
-    pub engine_sha256: String,
-    pub model_sha256: String,
-}
-
 /// Search paths and paired sidecar text for a token phrase, also joining tokens for digit queries.
 pub fn search_index(
     workspace: &Path,
@@ -1001,16 +972,6 @@ pub fn search_index(
     query: &str,
 ) -> Result<Vec<SearchHit>> {
     search(workspace, binding, state, query, false, |result| result.hit).map(|(hits, _, _)| hits)
-}
-
-/// Also search retained document text and successful extractions in the current snapshot.
-pub fn search_index_with_extractions(
-    workspace: &Path,
-    binding: &Path,
-    state: &Path,
-    query: &str,
-) -> Result<Vec<EnrichedSearchHit>> {
-    search_index_report(workspace, binding, state, query).map(|report| report.hits)
 }
 
 /// Include the number of unread supported paths and any withheld document-text hits.
@@ -1084,15 +1045,6 @@ fn search<T>(
         };
         let paths = term_rows("terms", "path", "paths");
         let sidecars = term_rows("terms", "body", "sidecars");
-        // A unique root and linear retries allow at most one success per observation.
-        let extracted = if enriched && version >= 7 {
-            "SELECT row_id, attempt_id, generation, profile, observed_adapter, observed_engine, observed_model
-             FROM extraction_terms JOIN extraction_attempts ON extraction_terms.rowid=sequence
-             JOIN publication USING(generation) JOIN occurrences USING(occurrence_id)
-             WHERE extraction_terms MATCH ?1 AND status='succeeded'"
-        } else {
-            "SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL WHERE FALSE"
-        };
         let documents = if enriched && version >= 14 {
             let ids = term_rows("document_terms", "document_terms", "documents");
             format!(
@@ -1104,16 +1056,14 @@ fn search<T>(
             "SELECT NULL,NULL,NULL WHERE FALSE".into()
         };
         let mut stmt = db.prepare(&format!(
-            "WITH extracted(id, attempt, generation, profile, adapter, engine, model) AS ({extracted}),
-             documents(id, size, stamp) AS ({documents}), hits AS (
+            "WITH documents(id, size, stamp) AS ({documents}), hits AS (
                 SELECT rowid AS id, 1 AS path_hit, 0 AS text_hit FROM ({paths})
                 UNION ALL SELECT rowid, 0, 1 FROM ({sidecars})
-                UNION ALL SELECT id, 0, 0 FROM extracted
                 UNION ALL SELECT id, 0, 0 FROM documents
             ) SELECT occurrence_id, path, sidecar, max(path_hit), max(text_hit),
-                     attempt, generation, profile, adapter, engine, model, documents.size, documents.stamp
+                     documents.size, documents.stamp
               FROM occurrences JOIN snapshot USING(row_id) JOIN hits ON row_id=hits.id
-              LEFT JOIN extracted USING(id) LEFT JOIN documents USING(id)
+              LEFT JOIN documents USING(id)
               GROUP BY row_id ORDER BY path COLLATE BINARY, occurrence_id"
         ))?;
         let pending = if enriched && version >= 14 {
@@ -1129,10 +1079,10 @@ fn search<T>(
         };
         let rows = stmt.query_map(params, |r| {
             let path: String = r.get(1)?;
-            let document_text_match = if let Some(size) = r.get(11)? {
+            let document_text_match = if let Some(size) = r.get(5)? {
                 let stamp = document_text::Stamp {
                     size,
-                    time_inode: r.get(12)?,
+                    time_inode: r.get(6)?,
                 };
                 let current = verified.stat_file(&path).is_some_and(|stat| {
                     stat.st_nlink == 1 && document_text::Stamp::from(stat) == stamp
@@ -1151,29 +1101,12 @@ fn search<T>(
                     sidecar_match: r.get(4)?,
                 },
                 document_text_match,
-                extraction_match: if let Some(id) = r.get(5)? {
-                    let digest = |i| r.get::<_, [u8; 32]>(i).map(|d| crate::baseline::hex(&d));
-                    Some(ExtractionMatch {
-                        attempt_id: extraction::AttemptId(id),
-                        generation: associations::Generation(r.get(6)?),
-                        profile: r.get(7)?,
-                        adapter_sha256: digest(8)?,
-                        engine_sha256: digest(9)?,
-                        model_sha256: digest(10)?,
-                    })
-                } else {
-                    None
-                },
             })
         })?;
         let mut hits = Vec::new();
         for row in rows {
             let row = row?;
-            if row.document_text_match
-                || row.hit.path_match
-                || row.hit.sidecar_match
-                || row.extraction_match.is_some()
-            {
+            if row.document_text_match || row.hit.path_match || row.hit.sidecar_match {
                 hits.push(project(row));
             }
         }

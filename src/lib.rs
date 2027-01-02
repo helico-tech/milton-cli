@@ -6,7 +6,6 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 mod adapter;
-pub use adapter::{AdapterError, run_text_adapter};
 mod baseline;
 pub use baseline::*;
 mod doctor;
@@ -16,17 +15,15 @@ pub use index::associations::*;
 pub use index::document_text::{
     DocumentRead, DocumentReadFailure, DocumentText, read_document_text, read_documents,
 };
-pub use index::extraction::*;
 pub use index::filing::*;
 pub use index::intent::*;
 pub use index::mail_intake::*;
 pub use index::reply::*;
-pub use index::scan::{VerifiedScan, verify_scan};
 pub use index::work::*;
 pub use index::{
-    EnrichedSearchHit, ExtractionMatch, IndexError, IndexRecovery, IndexSearch, IndexStatus,
-    SearchHit, index_status, init_index, rebuild_index, recover_index, refresh_index, search_index,
-    search_index_report, search_index_with_extractions,
+    EnrichedSearchHit, IndexError, IndexRecovery, IndexSearch, IndexStatus, SearchHit,
+    index_status, init_index, rebuild_index, recover_index, refresh_index, search_index,
+    search_index_report,
 };
 mod mail;
 pub use mail::*;

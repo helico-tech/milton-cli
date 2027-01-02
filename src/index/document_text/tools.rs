@@ -146,7 +146,7 @@ impl Tools {
             time: Duration::from_secs(seconds),
         };
         // Stay in Milton's process group so a terminal interrupt reaches both.
-        match adapter::run_bounded_bytes(command, input, &limits, &mut false, false) {
+        match adapter::run_bounded_bytes(command, input, &limits, false) {
             // Poppler releases differ on the numeric exit code for -v.
             Ok((output, status))
                 if status.success() || (args == ["-v"] && status.code().is_some()) =>

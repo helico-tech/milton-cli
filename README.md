@@ -100,13 +100,13 @@ With `--json`, errors use the storage verification envelope and codes above, plu
 
 ### Recover an interrupted commit
 
-A leftover rollback journal stops every other index command that reaches the store with `interrupted_commit`, without changing anything. Invalid arguments and `extraction_unavailable` are reported first. Run:
+A leftover rollback journal stops every other index command that reaches the store with `interrupted_commit`, without changing anything. Invalid arguments are reported first. Run:
 
 ```sh
 milton index recover "$workspace" --binding "$binding" --state "$state" --json
 ```
 
-SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":14,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
+SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":14,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, document read or retry runs automatically.
 
 If verification fails, Milton stops. An interrupted initialisation holds no history; preserve that state and initialise a new store in an empty private directory. SQLite may discard a damaged or incomplete journal, or replay only part of it. If the damage was not from an interrupted commit, integrity checks cannot catch every resulting error, and a verified backup is the way back.
 
@@ -120,11 +120,9 @@ Only `index refresh` upgrades schemas 1–4 and 6–13 to 14, skipping the isola
 
 JSON returns a `hits` array (empty when nothing matches) and `without_current_text`. On schema 14, the count includes published paths with supported extensions that have no recorded outcome, plus document-text matches withheld because an original changed or went missing. It excludes recorded empty and failed outcomes and does not open unread originals. The human report says whether to run `index read` or to refresh first. Each hit has `occurrence_id`, `path`, `sidecar` (path or null), `path_match` and `sidecar_match` (paired text). Results sort by UTF-8 path then ID. Each location keeps its opaque ID in this store, even after absence or replacement; moving to a new path gets a different ID. This is not a document identity or proof of unchanged bytes. Protect state: it retains paths and stores sidecar text without encryption.
 
-On schema 7 and later, a matching successful extraction adds `extraction_match` to the same hit, with `attempt_id` (the result ID), `generation`, `profile`, `adapter_sha256`, `engine_sha256` and `model_sha256`. Otherwise the field is absent. Only the current generation and occurrence qualify. Every successful refresh retires these matches, even at unchanged paths: refresh does not hash originals. A failed refresh preserves them. Search never returns the extracted text.
+The Rust library’s `search_index` returns `SearchHit` for path and sidecar matches only. The CLI uses `search_index_report`, which also reports document text matches and the coverage count. A document text match is marked `[document text]` or `"document_text_match":true` in JSON. A document text match can have both path and sidecar flags set to false. Search does not return the text.
 
-The Rust library’s `search_index` returns `SearchHit` for path and sidecar matches only. The CLI uses `search_index_report`, which also reports extraction and document text matches and the coverage count. A document text match is marked `[document text]` or `"document_text_match":true` in JSON. A match from either source can have both path and sidecar flags set to false.
-
-`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":14}` after a new refresh, or 2–4 and 6–13 for a legacy snapshot). Paths, paired text and IDs come from the last refresh. Rebuild restores extraction terms from retained current successes on schema 7 and later and document text terms on schema 14. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage.
+`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":14}` after a new refresh, or 2–4 and 6–13 for a legacy snapshot). Paths, paired text and IDs come from the last refresh. Rebuild restores document text terms from retained text on schema 14. It does not invoke document tools, read originals, rescan the archive, migrate or recover storage.
 
 ### Read PDFs, scans and photos
 
@@ -179,24 +177,6 @@ On schema 4 or 6–9, `prepare_sidecar_append` checks the caller’s binding dig
 ### Test-only recovery rehearsal
 
 `cargo test --locked --lib recovery::` rehearses staging, publication and compensation only inside the library test binary. It generates disposable pairs, kills the writer after intent, synced staging, publication before completion, and completion in each direction, and checks repeated inspection and retry. This requires local storage with user extended attributes and stable file identities. See [recovery limits](docs/architecture.md#recovery-rehearsal). This is not live-use authority, a power-loss guarantee or independent backup evidence.
-
-## Extraction history and qualification-only execution
-
-```sh
-milton index attempts "$workspace" --binding "$binding" --state "$state" --json
-milton index extract "$workspace" --binding "$binding" --state "$state" --json \
-  --generation "$generation" --occurrence "$occurrence" --input-sha256 "$sha256"
-```
-
-`attempts` returns a JSON array in insertion order, including retired history. **Ordinary builds, including default release builds, cannot execute extraction** (`extraction_unavailable`, no state access). Inspection, search and rebuild need no engine. The [hosted OCR rehearsal](scripts/ocr/README.md#what-counts) qualifies only two fixed synthetic binary PGM (P5) images in debug builds using the [trusted build contract](docs/architecture.md#fixed-native-profile). It does not qualify PDF, JPEG, languages other than English, installation or live use. No real OCR on development hosts. `cargo test --locked --test index extraction_cli` builds a disposable CLI with a generated native double, not a recognition test.
-
-For one [synthetic P5](docs/architecture.md#synthetic-scan-input), use the current `index inspect` generation and occurrence ID and a trusted lowercase SHA-256 of the entire original. With `--json`, success writes one redacted attempt to stdout. A recorded failure exits 1 with `error.code` = `extraction_failed` and the same record shape under `attempt` on stderr. For example, a missing provisioned model records `attempt.failure` = `unavailable`. Inspect history after **any** error: a write to stdout can fail after commit. Nothing retries automatically. To retry a failed or interrupted leaf, repeat the selection with unchanged pins and append `--prior-id <attempt_id>`; a new record links to the old one. Without `--json`, records are indented.
-
-`inspect_extraction_attempts(workspace, binding, state)` reads schemas 6–9 in recorded order. Earlier shipped schemas return `index_not_refreshed` without migration. Older binaries cannot open newer schemas; there is no downgrade. Schema 5 remains test-only. Use disposable synthetic stores only.
-
-The report distinguishes unfinished starts, sanitized failures and successes. It includes IDs and digest evidence, never paths, diagnostics or extracted text. **Protect the store, journals and backups:** successful history can retain up to 1 MiB of private UTF-8 text per attempt. Search terms are sensitive too. Refresh and rebuild preserve history. Only schemas 7–9 accept new attempts, committing success and derived terms together. After [commit recovery](#recover-an-interrupted-commit), an extraction interrupted in its final commit appears as an unfinished start. Inspect history before retrying explicitly.
-
-`extract_scan(workspace, binding, state, &request)` runs one [trusted synthetic fixture](docs/architecture.md#extraction-history) under exclusive guards. Supply a current generation and occurrence, trusted input SHA-256 and independently approved adapter, embedded engine and model SHA-256 pins. Start with `prior_id: None`. Only an explicit retry naming the latest failed or interrupted attempt with the same evidence is allowed. Check the returned status: a recorded failure also returns an attempt. After an error inspect history before taking any action. `cargo test --locked --test index scan::extraction` exercises this path, including process death. This is not an OCR qualification.
 
 ## Preview a filing rule
 

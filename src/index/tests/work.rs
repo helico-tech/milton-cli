@@ -167,8 +167,6 @@ pub(super) fn recover_work_commit(w: &Path, b: &Path, s: &Path) {
 fn refresh_from_schema_ten_preserves_operational_records() {
     let f = fixture();
     let (w, b, s) = (&f.workspace, &f.binding, &f.state);
-    let exe = prepare_extraction(&f);
-    fs::rename(w.join("archive/nota.pdf"), w.join("archive/scan.pdf")).unwrap();
     fs::write(w.join("archive/nota.pdf"), b"original").unwrap();
     init_index(w, b, s).unwrap();
     // Create the shipped schema without ever creating a work table.
@@ -178,7 +176,7 @@ fn refresh_from_schema_ten_preserves_operational_records() {
         tx.execute_batch(MIGRATION)?;
         tx.execute_batch(associations::MIGRATION)?;
         tx.execute_batch(intent::MIGRATION)?;
-        extraction::migrate(&tx)?;
+        filing::create_legacy_text(&tx)?;
         tx.execute_batch(EXTRACTION_SEARCH)?;
         tx.execute_batch(filing::MIGRATION)?;
         tx.execute_batch(filing::EXECUTION_MIGRATION)?;
@@ -202,8 +200,6 @@ fn refresh_from_schema_ten_preserves_operational_records() {
         &[vec![crate::OccurrenceId(occurrence.0.clone())]],
     )
     .unwrap();
-    let attempt = crate::extract_scan(w, b, s, &extraction_request(&old, 1, &exe)).unwrap();
-    assert_eq!(attempt.status, crate::ExtractionStatus::Succeeded);
     filing_tests::prepare_rule_child(&f, "invoice");
     let plan = filing_tests::plan(w, b, s).unwrap();
     crate::approve_filing(w, b, s, &plan.plan_id).unwrap();
@@ -242,10 +238,6 @@ fn refresh_from_schema_ten_preserves_operational_records() {
             .any(|entry| &entry.occurrence_id == occurrence)
     );
     assert_eq!(current.assertions, [assertion]);
-    assert_eq!(
-        crate::inspect_extraction_attempts(w, b, s).unwrap(),
-        [attempt]
-    );
     assert_eq!(
         crate::inspect_pending_append(w, b, s).unwrap(),
         Some(pending)

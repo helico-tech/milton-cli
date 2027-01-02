@@ -40,6 +40,22 @@ fn digit_search_keeps_match_flags_and_withholds_stale_joined_document_text() {
         );
     }
     assert_eq!(report(&d, "827")["hits"], json!([]));
+    let (w, b, s) = (&d.0.workspace, &d.0.binding, &d.0.state);
+    let plain = milton::search_index(w, b, s, "SABLE4827").unwrap();
+    assert_eq!(plain.len(), 1);
+    assert_eq!(plain[0].path, "archive/a-SABLE-4827.png");
+    assert!(plain[0].path_match && plain[0].sidecar_match);
+    assert!(milton::search_index(w, b, s, "Invoice").unwrap().is_empty());
+    assert_eq!(
+        report(&d, "Invoice SABLE")["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(report(&d, "Invoice OR SABLE")["hits"], json!([]));
+    success(d.cli("rebuild").output().unwrap());
+    assert_eq!(report(&d, "SABLE4827"), matches);
 
     d.doc("b.png", PNG, b"edited original");
     let after = report(&d, "SABLE4827");

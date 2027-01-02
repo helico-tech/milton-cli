@@ -215,14 +215,13 @@ fn evaluate_rule(
     payload.extend_from_slice(rule);
     let mut command = Command::new(executable);
     command.arg(RULE_CHILD_COMMAND).env_clear().current_dir("/");
-    let output =
-        run_bounded(command, &payload, &CHILD_LIMITS, &mut false).map_err(|error| match error {
-            AdapterError::Timeout
-            | AdapterError::InputLimit
-            | AdapterError::StdoutLimit
-            | AdapterError::StderrLimit => LimitExceeded,
-            _ => RuleFailed,
-        })?;
+    let output = run_bounded(command, &payload, &CHILD_LIMITS).map_err(|error| match error {
+        AdapterError::Timeout
+        | AdapterError::InputLimit
+        | AdapterError::StdoutLimit
+        | AdapterError::StderrLimit => LimitExceeded,
+        _ => RuleFailed,
+    })?;
     if output.starts_with('"') {
         return Err(serde_json::from_str(&output).unwrap_or(RuleFailed));
     }

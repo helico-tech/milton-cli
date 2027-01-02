@@ -1,3 +1,5 @@
+#[path = "index/closed_output.rs"]
+mod closed_output;
 #[path = "document_text/filing.rs"]
 mod filing;
 #[path = "index/fixture.rs"]
@@ -197,8 +199,9 @@ fn reads_mixed_pdf_and_photos_by_header_and_searches_after_rebuild() {
             .contains("pdftoppm -q -png -gray -f 2 -l 2 -scale-to 3508 -")
     );
     let search = || {
-        milton::search_index_with_extractions(&d.0.workspace, &d.0.binding, &d.0.state, "jacaranda")
+        milton::search_index_report(&d.0.workspace, &d.0.binding, &d.0.state, "jacaranda")
             .unwrap()
+            .hits
     };
     assert!(search()[0].document_text_match);
     let human = success(d.cli("search").arg("jacaranda").output().unwrap());
@@ -217,6 +220,41 @@ fn reads_mixed_pdf_and_photos_by_header_and_searches_after_rebuild() {
     assert_eq!(cached["without_text_paths"], json!(["archive/no-text.png"]));
     assert!(d.calls().is_empty());
     assert_eq!(snapshot(&d.archive()), archive);
+}
+
+#[test]
+fn read_commits_before_reporting_to_closed_stdout() {
+    let d = Docs::new();
+    d.doc("scan.png", PNG, b"retained synthetic words");
+    d.refresh();
+    let sources = snapshot(&d.archive());
+    let mut command = d.cli("read");
+    command.arg("--json");
+    let out = closed_output::run(command, false);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(parse(&out.stderr)["error"]["code"], "output_failed");
+    assert_eq!(d.text("scan.png")["text"], "retained synthetic words");
+    assert_eq!(d.read(&[], 0)["already_read"], 1);
+    assert_eq!(snapshot(&d.archive()), sources);
+}
+
+#[test]
+fn read_times_out_on_either_busy_guard_without_starting_tools() {
+    let d = Docs::new();
+    d.doc("scan.png", PNG, b"retained synthetic words");
+    d.refresh();
+    for path in [&d.0.workspace, &d.0.state] {
+        let before = d.0.snapshot();
+        let guard = fs::File::open(path).unwrap();
+        guard.try_lock().unwrap();
+        let out = d.cli("read").arg("--json").output().unwrap();
+        guard.unlock().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(parse(&out.stderr)["error"]["code"], "index_busy");
+        assert!(out.stdout.is_empty());
+        assert!(d.calls().is_empty());
+        assert_eq!(d.0.snapshot(), before);
+    }
 }
 
 #[test]

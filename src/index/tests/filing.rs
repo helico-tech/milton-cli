@@ -293,7 +293,7 @@ fn document_text_path_link_commits_with_completed_filing_in_both_directions() {
         );
         refresh_index(w, b, s).unwrap();
         assert_eq!(
-            search_index_with_extractions(w, b, s, "Factuur").unwrap()[0]
+            search_index_report(w, b, s, "Factuur").unwrap().hits[0]
                 .hit
                 .path,
             format!("archive/{target}")
@@ -593,14 +593,13 @@ fn schema_eight_refresh_keeps_exact_plans_and_approvals() {
 fn schema_seven_refresh_adds_filing_without_losing_history() {
     let f = fixture();
     let (w, b, s) = (&f.workspace, &f.binding, &f.state);
-    let exe = prepare_extraction(&f);
     let sources = fixture::snapshot(w);
     init_index(w, b, s).unwrap();
     seed_schema_four(&f);
     with_store(w, b, s, true, |db, version, _| {
         assert_eq!(version, 4);
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        extraction::migrate(&tx)?;
+        filing::create_legacy_text(&tx)?;
         tx.execute_batch(EXTRACTION_SEARCH)?;
         Ok(tx.commit()?)
     })
@@ -616,8 +615,6 @@ fn schema_seven_refresh_adds_filing_without_losing_history() {
         )]],
     )
     .unwrap();
-    let attempt = crate::extract_scan(w, b, s, &extraction_request(&view, 0, &exe)).unwrap();
-    assert_eq!(attempt.status, crate::ExtractionStatus::Succeeded);
     let pending =
         crate::prepare_sidecar_append(w, b, s, &append(&crate::capture_baseline(w, b).unwrap()))
             .unwrap();
@@ -633,12 +630,6 @@ fn schema_seven_refresh_adds_filing_without_losing_history() {
     ));
     assert_eq!(f.snapshot(), before);
     assert_eq!(rebuild_index(w, b, s).unwrap().schema_version, 7);
-    assert_eq!(
-        search_index_with_extractions(w, b, s, "previous extraction")
-            .unwrap()
-            .len(),
-        1
-    );
     assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 14);
     let after = crate::inspect_index(w, b, s).unwrap();
     assert_ne!(after.generation, view.generation);
@@ -647,10 +638,6 @@ fn schema_seven_refresh_adds_filing_without_losing_history() {
         view.occurrences[0].occurrence_id
     );
     assert_eq!(after.assertions, [assertion]);
-    assert_eq!(
-        crate::inspect_extraction_attempts(w, b, s).unwrap(),
-        [attempt]
-    );
     assert_eq!(
         crate::inspect_pending_append(w, b, s).unwrap(),
         Some(pending)

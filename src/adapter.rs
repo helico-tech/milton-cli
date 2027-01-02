@@ -1,8 +1,6 @@
-use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::{fs::PermissionsExt, process::CommandExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
@@ -12,8 +10,7 @@ use rustix::process::{Pid, Signal, kill_process_group};
 
 /// Failure categories never carry paths, input, partial text or diagnostics.
 #[derive(Debug, PartialEq, Eq)]
-pub enum AdapterError {
-    AbsolutePathRequired,
+pub(crate) enum AdapterError {
     InputLimit,
     StdoutLimit,
     StderrLimit,
@@ -32,31 +29,6 @@ impl std::fmt::Display for AdapterError {
 
 impl std::error::Error for AdapterError {}
 
-/// Run one caller-trusted offline executable by absolute path, without arguments
-/// or inherited environment, from `/`. Send at most 8 MiB on stdin. Return only
-/// successful UTF-8 stdout (at most 1 MiB); discard up to 64 KiB of stderr.
-/// The result is untrusted data. A successful write proves delivery to the pipe,
-/// not that the adapter consumed or recognised every byte.
-///
-/// This is not a sandbox. Require a stable local native executable that runs as
-/// one direct child, never spawns descendants and needs no network or archive.
-/// The five-second deadline covers pipe exchange and exit, not a hard bound on
-/// OS scheduling, spawn or mandatory kill and reap. Only the child is managed.
-pub fn run_text_adapter(executable: &Path, input: &[u8]) -> Result<String, AdapterError> {
-    Profile::Synthetic.run_with_delivery(executable, input, &mut false)
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum Profile<'a> {
-    Synthetic,
-    Tesseract(&'a Path),
-}
-
-const BEFORE_DIR: [&str; 3] = ["stdin", "stdout", "--tessdata-dir"];
-const AFTER_DIR: [&str; 8] = ["-l", "eng", "--oem", "1", "--psm", "7", "--dpi", "300"];
-const ENV: [(&str, &str); 2] = [("LC_ALL", "C"), ("OMP_THREAD_LIMIT", "1")];
-const MODEL: &str = "eng.traineddata";
-
 pub(crate) struct Limits {
     pub input: usize,
     pub stdout: usize,
@@ -64,83 +36,12 @@ pub(crate) struct Limits {
     pub time: Duration,
 }
 
-const ADAPTER_LIMITS: Limits = Limits {
-    input: 8 * 1024 * 1024,
-    stdout: 1024 * 1024,
-    stderr: Some(64 * 1024),
-    time: Duration::from_secs(5),
-};
-
-impl Profile<'_> {
-    pub(crate) fn model(self, executable: &Path) -> PathBuf {
-        match self {
-            Self::Synthetic => executable.with_extension("model"),
-            Self::Tesseract(dir) => dir.join(MODEL),
-        }
-    }
-
-    pub(crate) fn digest(self, engine: Option<[u8; 32]>) -> Option<[u8; 32]> {
-        if matches!(self, Self::Synthetic) {
-            return engine;
-        }
-        // NUL-terminated fields. Paths are installation slots, not revisions.
-        let mut hash = Sha256::new();
-        hash.update(b"p5-stdin-utf8-v1\0tesseract-5\0private-cwd\0env-clear\0");
-        for (key, value) in ENV {
-            hash.update(format!("{key}={value}\0"));
-        }
-        for field in ["<engine>"]
-            .into_iter()
-            .chain(BEFORE_DIR)
-            .chain(["<model-dir>"])
-            .chain(AFTER_DIR)
-            .chain([MODEL])
-        {
-            hash.update(field);
-            hash.update([0]);
-        }
-        Some(hash.finalize().into())
-    }
-
-    pub(crate) fn run_with_delivery(
-        self,
-        executable: &Path,
-        input: &[u8],
-        delivered: &mut bool,
-    ) -> Result<String, AdapterError> {
-        *delivered = false;
-        if !executable.is_absolute() {
-            return Err(AbsolutePathRequired);
-        }
-        if input.len() > ADAPTER_LIMITS.input {
-            return Err(InputLimit);
-        }
-        let mut command = Command::new(executable);
-        command.env_clear().current_dir("/");
-        let scratch;
-        if let Self::Tesseract(dir) = self {
-            scratch = tempfile::Builder::new()
-                .permissions(std::fs::Permissions::from_mode(0o700))
-                .tempdir_in("/tmp")
-                .map_err(|_| Invocation)?;
-            command
-                .args(BEFORE_DIR)
-                .arg(dir)
-                .args(AFTER_DIR)
-                .envs(ENV)
-                .current_dir(scratch.path());
-        }
-        run_bounded(command, input, &ADAPTER_LIMITS, delivered)
-    }
-}
-
 pub(crate) fn run_bounded(
     command: Command,
     input: &[u8],
     limits: &Limits,
-    delivered: &mut bool,
 ) -> Result<String, AdapterError> {
-    let (output, status) = run_bounded_bytes(command, input, limits, delivered, false)?;
+    let (output, status) = run_bounded_bytes(command, input, limits, false)?;
     if !status.success() {
         return Err(UnsuccessfulExit);
     }
@@ -151,7 +52,6 @@ pub(crate) fn run_bounded_bytes(
     mut command: Command,
     input: &[u8],
     limits: &Limits,
-    delivered: &mut bool,
     process_group: bool,
 ) -> Result<(Vec<u8>, ExitStatus), AdapterError> {
     if input.len() > limits.input {
@@ -171,7 +71,7 @@ pub(crate) fn run_bounded_bytes(
         })
         .spawn()
         .map_err(|_| Invocation)?;
-    let result = exchange(&mut child, input, deadline, limits, delivered);
+    let result = exchange(&mut child, input, deadline, limits);
     if result.is_err() {
         if process_group {
             let pid = Pid::from_child(&child);
@@ -209,7 +109,6 @@ fn exchange(
     mut input: &[u8],
     deadline: Instant,
     limits: &Limits,
-    delivered: &mut bool,
 ) -> Result<(Vec<u8>, ExitStatus), AdapterError> {
     let mut stdin = child.stdin.take();
     let mut stdout = child.stdout.take().unwrap();
@@ -234,7 +133,6 @@ fn exchange(
                 Ok(0) => return Err(InputClosed),
                 Ok(n) => {
                     input = &input[n..];
-                    *delivered = input.is_empty();
                     progress = true;
                 }
                 Err(e) if retry(&e) => (),
@@ -275,3 +173,6 @@ fn exchange(
     }
     Err(Timeout)
 }
+
+#[cfg(test)]
+mod tests;

@@ -653,3 +653,88 @@ impl Source {
         Ok((create, original, sidecar))
     }
 }
+
+// Bundled SQLite skips parsing CHECK constraints on read-only opens. Apply exactly
+// the same predicate when verifying history, independently of integrity_check.
+const LEGACY_TEXT_VALID: &str = "
+    length(attempt_id)=32 AND length(CAST(attempt_id AS BLOB))=32 AND attempt_id NOT GLOB '*[^0-9a-f]*'
+    AND length(generation)=32 AND length(CAST(generation AS BLOB))=32 AND generation NOT GLOB '*[^0-9a-f]*'
+    AND length(occurrence_id)=32 AND length(CAST(occurrence_id AS BLOB))=32 AND occurrence_id NOT GLOB '*[^0-9a-f]*'
+    AND length(input_sha256)=32 AND profile='p5-stdin-utf8-v1'
+    AND length(expected_adapter)=32 AND length(expected_engine)=32 AND length(expected_model)=32
+    AND (observed_adapter IS NULL OR length(observed_adapter)=32)
+    AND (observed_engine IS NULL OR length(observed_engine)=32)
+    AND (observed_model IS NULL OR length(observed_model)=32)
+    AND status IN ('started','failed','succeeded')
+    AND (status='failed')=(failure IS NOT NULL)
+    AND (failure IS NULL OR failure IN ('unavailable','revision_mismatch','adapter_failed','source_changed','invalid_output'))
+    AND (status='succeeded')=(retained_text IS NOT NULL)
+    AND (retained_text IS NULL OR (length(CAST(retained_text AS BLOB)) BETWEEN 1 AND 1048576 AND instr(retained_text,char(0))=0))
+    AND (status!='succeeded' OR delivered_sha256 IS NOT NULL)
+    AND (delivered_sha256 IS NULL OR (delivered_sha256=input_sha256 AND status!='started'
+        AND failure IS NOT 'unavailable' AND failure IS NOT 'revision_mismatch'
+        AND observed_adapter IS expected_adapter AND observed_engine IS expected_engine AND observed_model IS expected_model))";
+
+pub(super) fn create_legacy_text(db: &rusqlite::Connection) -> Result<()> {
+    db.execute_batch(&format!("
+    CREATE TABLE extraction_attempts (
+        sequence INTEGER PRIMARY KEY,
+        attempt_id TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
+        prior_id TEXT UNIQUE REFERENCES extraction_attempts(attempt_id),
+        generation TEXT NOT NULL,
+        occurrence_id TEXT NOT NULL REFERENCES occurrences(occurrence_id),
+        input_sha256 BLOB NOT NULL,
+        profile TEXT NOT NULL,
+        expected_adapter BLOB NOT NULL,
+        expected_engine BLOB NOT NULL,
+        expected_model BLOB NOT NULL,
+        observed_adapter BLOB,
+        observed_engine BLOB,
+        observed_model BLOB,
+        delivered_sha256 BLOB,
+        status TEXT NOT NULL,
+        failure TEXT,
+        retained_text TEXT,
+        CHECK({LEGACY_TEXT_VALID})
+    ) STRICT;
+    CREATE UNIQUE INDEX extraction_roots ON extraction_attempts(generation,occurrence_id) WHERE prior_id IS NULL;
+    PRAGMA user_version=6;"))?;
+    Ok(())
+}
+
+pub(super) fn validate_legacy_text(db: &rusqlite::Connection) -> Result<()> {
+    if db
+        .prepare(&format!(
+            "SELECT 1 FROM extraction_attempts WHERE ({LEGACY_TEXT_VALID}) IS NOT TRUE"
+        ))?
+        .exists([])?
+    {
+        return Err(IndexError::Database);
+    }
+    // Occurrences survive removal; only the current generation has a live snapshot.
+    if db
+        .prepare(
+            "SELECT 1 FROM extraction_attempts a JOIN publication USING(generation)
+         WHERE NOT EXISTS (SELECT 1 FROM occurrences JOIN snapshot USING(row_id)
+                           WHERE occurrence_id=a.occurrence_id)",
+        )?
+        .exists([])?
+    {
+        return Err(IndexError::Database);
+    }
+    // Foreign keys establish existence, not chronology or continuity across a retry.
+    if db.prepare("SELECT 1 FROM extraction_attempts a JOIN extraction_attempts p ON a.prior_id=p.attempt_id
+        WHERE p.sequence>=a.sequence OR p.status='succeeded'
+           OR (p.generation,p.occurrence_id,p.input_sha256,p.expected_adapter,p.expected_engine,p.expected_model)
+           != (a.generation,a.occurrence_id,a.input_sha256,a.expected_adapter,a.expected_engine,a.expected_model)")?.exists([])? {
+        return Err(IndexError::Database);
+    }
+    // SQLite permits invalid UTF-8 even in STRICT TEXT. Borrow one bounded value at a time.
+    let mut stmt = db
+        .prepare("SELECT retained_text FROM extraction_attempts WHERE retained_text IS NOT NULL")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        row.get_ref(0)?.as_str().map_err(|_| IndexError::Database)?;
+    }
+    Ok(())
+}

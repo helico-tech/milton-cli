@@ -1,10 +1,25 @@
-use std::{fs, path::Path, process::Command};
+use std::{fs, path::Path};
 
-use milton::{AdapterError::*, run_text_adapter};
+use super::*;
 use rustix::process::{Pid, test_kill_process};
 
-fn invoke(executable: &Path, input: &[u8]) -> Result<String, milton::AdapterError> {
-    let result = run_text_adapter(executable, input);
+fn run(executable: &Path, input: &[u8]) -> Result<String, AdapterError> {
+    let mut command = Command::new(executable);
+    command.env_clear().current_dir("/");
+    run_bounded(
+        command,
+        input,
+        &Limits {
+            input: 8 * 1024 * 1024,
+            stdout: 1024 * 1024,
+            stderr: Some(64 * 1024),
+            time: Duration::from_secs(2),
+        },
+    )
+}
+
+fn invoke(executable: &Path, input: &[u8]) -> Result<String, AdapterError> {
+    let result = run(executable, input);
     // The fixture records its own PID after receiving the first byte.
     let receipt = executable.with_extension("pid");
     let pid = fs::read_to_string(&receipt).unwrap().parse().unwrap();
@@ -17,7 +32,7 @@ fn invoke(executable: &Path, input: &[u8]) -> Result<String, milton::AdapterErro
 }
 
 #[test]
-fn trusted_byte_adapter() {
+fn bounded_pipe_exchange_enforces_limits_and_reaps_children() {
     let temp = tempfile::tempdir().unwrap();
     let executable = temp.path().join("synthetic adapter");
     assert!(
@@ -31,16 +46,9 @@ fn trusted_byte_adapter() {
     assert_eq!(invoke(&executable, b"=\0\xff$()"), Ok("résumé\n".into()));
     assert_eq!(invoke(&executable, b"!"), Err(UnsuccessfulExit));
     assert_eq!(invoke(&executable, b"?"), Err(InvalidUtf8));
+    assert_eq!(run(&temp.path().join("missing"), b""), Err(Invocation));
     assert_eq!(
-        run_text_adapter(Path::new("relative"), b""),
-        Err(AbsolutePathRequired)
-    );
-    assert_eq!(
-        run_text_adapter(&temp.path().join("missing"), b""),
-        Err(Invocation)
-    );
-    assert_eq!(
-        run_text_adapter(&executable, &vec![b'!'; 8 * 1024 * 1024 + 1]),
+        run(&executable, &vec![b'!'; 8 * 1024 * 1024 + 1]),
         Err(InputLimit)
     );
     assert!(!executable.with_extension("pid").exists());
@@ -57,6 +65,6 @@ fn trusted_byte_adapter() {
     for input in [full.as_slice(), b"L"] {
         let start = std::time::Instant::now();
         assert_eq!(invoke(&executable, input), Err(Timeout));
-        assert!((5..10).contains(&start.elapsed().as_secs()));
+        assert!((1..10).contains(&start.elapsed().as_secs()));
     }
 }
