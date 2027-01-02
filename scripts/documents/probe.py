@@ -31,7 +31,7 @@ TOOLS = ("pdftotext", "pdftoppm", "tesseract")
 CHECK_ERRORS = (AssertionError, KeyError, ValueError, OSError, sp.TimeoutExpired)
 
 CASES = (
-    ("Direct PDF text with accents and the euro sign", ("invoice.pdf",)),
+    ("Direct PDF text, accents, euro sign, grouped IBAN and amount", ("invoice.pdf",)),
     ("Same invoice in JPEG, PNG and TIFF", ("invoice.jpg", "invoice.png", "invoice.tiff")),
     ("Image-only PDF wrapping the JPEG", ("scan.pdf",)),
     ("Typed, scanned and signed scanned pages in order", ("mixed.pdf",)),
@@ -55,6 +55,8 @@ Invoice number: SABLE4827
 Customer: Maribel Verhoeven
 Amount due: EUR 12847
 Deposit received: €250
+Bank account: NL00 ZZZZ 0123 4567 89
+Invoice total: EUR 12.847,50
 Please include the invoice number with the payment.
 The furniture will be delivered on Tuesday morning.
 Our driver will call the reception desk on arrival.
@@ -368,10 +370,7 @@ class Store:
             note.append(f"{name} deposit OCR: {list(deposit)!r}" if deposit else f"{name} deposit OCR: not found")
         assert result["recognized_pages"] == pages and not result.get("failed_pages"), (name, result)
         assert result["languages"] == (LANGUAGES if pages else None), (name, result)
-        missing = [token for token in tokens if not word(token).search(text)]
-        assert not missing, f"{name}: missing whole words {missing!r} in {text!r}"
-        if tokens:
-            self.find(tokens[0], name)
+        check_each(tokens, lambda token: self.find(token, name))
         return text
 
 
@@ -406,13 +405,13 @@ def trace_tools(root, log):
     return dict(os.environ, PATH=str(bin_dir))
 
 
-def check_files(names, check):
+def check_each(items, check):
     errors = []
-    for name in names:
+    for item in items:
         try:
-            check(name)
+            check(item)
         except CHECK_ERRORS as error:
-            errors.append(f"{name}: {error}")
+            errors.append(f"{item}: {error}")
     assert not errors, " | ".join(errors)
 
 
@@ -474,9 +473,11 @@ def hosted_probe(root, originals, log):
     bad = failures(first)
     cases = Results()
     with cases.case(1) as ((name,), _):
-        store.text(name, INVOICE_WORDS + ("Café", "reële", "€250"), [])
+        tokens = INVOICE_WORDS + ("Café", "reële", "€250", "NL00ZZZZ0123456789", "12847,50")
+        text = store.text(name, tokens, [])
+        assert all(symbol in text for symbol in ("é", "ë", "€250")), (name, text)
     with cases.case(2) as (names, note):
-        check_files(names, lambda name: store.text(name, INVOICE_WORDS, [1], note))
+        check_each(names, lambda name: store.text(name, INVOICE_WORDS, [1], note))
     with cases.case(3) as ((name,), note):
         store.text(name, INVOICE_WORDS, [1], note)
     with cases.case(4) as ((name,), note):
@@ -484,14 +485,11 @@ def hosted_probe(root, originals, log):
         text = store.text(name, order + ("1365", "2794"), [2, 3], note)
         starts = [word(token).search(text).start() for token in order]
         assert starts == sorted(starts), text
-        for token in order[1:]:
-            store.find(token, name)
     with cases.case(5) as (names, note):
-        check_files(names, lambda name: store.text(name, INVOICE_WORDS, [1], note))
+        check_each(names, lambda name: store.text(name, INVOICE_WORDS, [1], note))
     with cases.case(6) as ((name,), note):
         text = store.text(name, INVOICE_WORDS + TAX_WORDS, [1, 2], note)
         assert word("Verhoeven").search(text).start() < word("Zilverbeek").search(text).start(), text
-        store.find("Zilverbeek", name)
     with cases.case(7) as ((name,), _):
         assert f"archive/{name}" in first["without_text_paths"], (name, bad.get(name), first["without_text_paths"])
         assert store.text(name, (), [1]) == "", name
@@ -505,16 +503,15 @@ def hosted_probe(root, originals, log):
                 store.text(name, INVOICE_WORDS, [])
                 note.append("copy restriction: direct text read")
 
-        check_files(names, protected)
+        check_each(names, protected)
     with cases.case(9) as (names, _):
         def shifted_or_joined(name):
             if name == "shifted.pdf":
                 store.text(name, ("Winterfield", "1365"), [])
             else:
                 store.text(name, ("filing", "floor"), [])
-                store.find("floor", name)
 
-        check_files(names, shifted_or_joined)
+        check_each(names, shifted_or_joined)
     with cases.case(10):
         expected_bad = {"broken.pdf": "pdf_unreadable", "broken.jpg": "recognition_failed",
                         "password.pdf": "pdf_unreadable"}
@@ -558,7 +555,6 @@ def hosted_probe(root, originals, log):
         print(f"SKIP 12: {CASES[11][0]} (macOS only)", flush=True)
     with cases.case(13) as ((name,), _):
         store.text(name, TAX_WORDS, [1])
-        store.find("Belastingplichtige", name)
     elapsed = None
     with cases.case(14) as ((name,), note):
         large.rename(store.archive / name)
