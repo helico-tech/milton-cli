@@ -339,7 +339,7 @@ Usage: milton index search [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <
 
 Arguments:
   <WORKSPACE>
-  <QUERY>      Literal token phrase. With a digit, also match whole tokens joined without spaces or punctuation
+  <QUERY>      Words in this order. A number of four or more characters is found with or without spaces and punctuation
 
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>

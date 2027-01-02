@@ -131,7 +131,7 @@ enum Index {
     Search {
         #[command(flatten)]
         paths: IndexPaths,
-        /// Literal token phrase. With a digit, also match whole tokens joined without spaces or punctuation.
+        /// Words in this order. A number of four or more characters is found with or without spaces and punctuation.
         query: String,
     },
 }

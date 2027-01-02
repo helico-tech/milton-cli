@@ -1,10 +1,32 @@
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
+// Shorter numbers would match far too much once spaces and punctuation are ignored.
+const SHORTEST: usize = 4;
+
 pub(super) fn query(text: &str) -> Option<String> {
-    text.contains(|c: char| c.is_ascii_digit())
-        .then(|| fold(text).0)
+    if !text.contains(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let joined = fold(text).0;
+    (joined.chars().filter(|c| c.is_alphanumeric()).count() >= SHORTEST).then_some(joined)
 }
 
+/// Whether two digits are the cents of an amount, as in `2,50`, and not part of a longer
+/// grouped number, as in `1234.56.789`.
+fn cents(before: &str, word: &str, after: &str) -> bool {
+    let point = |c| c == ',' || c == '.';
+    let digit = |c: char| c.is_ascii_digit();
+    word.len() == 2
+        && word.chars().all(digit)
+        && before
+            .strip_suffix(point)
+            .is_some_and(|rest| rest.ends_with(digit))
+        && !after
+            .strip_prefix(point)
+            .is_some_and(|rest| rest.starts_with(digit))
+}
+
+/// Join all words, and remember where each one ends. Cents keep a point, so 250 is not 2,50.
 fn fold(text: &str) -> (String, Vec<usize>) {
     let normalized;
     let text = if text.is_ascii() {
@@ -18,12 +40,17 @@ fn fold(text: &str) -> (String, Vec<usize>) {
         &normalized
     };
     let (mut joined, mut boundaries) = (String::with_capacity(text.len()), vec![0]);
-    for word in text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-    {
-        joined.push_str(word);
-        boundaries.push(joined.len());
+    let mut start = 0;
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        let end = start + word.len();
+        if !word.is_empty() {
+            if cents(&text[..start], word, &text[end..]) {
+                joined.push('.');
+            }
+            joined.push_str(word);
+            boundaries.push(joined.len());
+        }
+        start = end + text[end..].chars().next().map_or(0, char::len_utf8);
     }
     joined.make_ascii_lowercase();
     (joined, boundaries)
@@ -31,16 +58,34 @@ fn fold(text: &str) -> (String, Vec<usize>) {
 
 pub(super) fn contains(text: &str, query: &str) -> bool {
     let (text, boundaries) = fold(text);
-    let mut from = 0;
-    while let Some(next) = text[from..].find(query) {
-        let start = from + next;
-        if boundaries.binary_search(&start).is_ok()
-            && boundaries.binary_search(&(start + query.len())).is_ok()
-        {
-            return true;
-        }
-        // Advance one character, not the whole query: matches can overlap.
-        from = start + query.chars().next().unwrap().len_utf8();
+    boundaries.iter().any(|&start| {
+        text[start..].starts_with(query) && boundaries.binary_search(&(start + query.len())).is_ok()
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn numbers_match_however_they_are_written_but_cents_stay_cents() {
+    let found = |wanted: &str, text| query(wanted).is_some_and(|wanted| contains(text, &wanted));
+    for (wanted, text) in [
+        ("12847,50", "Totaal € 12.847,50 incl."),
+        ("12847.50", "EUR 12,847.50."),
+        ("12.847,50", "12847,50"),
+        ("12847", "€ 12.847,50"),
+        ("1250", "€ 1.250,-"),
+        ("123456789", "BSN 1234.56.789"),
+        ("0612345678", "06-12 34 56 78"),
+    ] {
+        assert!(found(wanted, text), "{wanted} in {text}");
     }
-    false
+    for (wanted, text) in [
+        ("€250", "€ 2,50"),
+        ("1250", "€ 12,50"),
+        ("1284750", "€ 12.847,50"),
+        ("12847,50", "€ 12.847,60"),
+        ("2847", "12.847,50"),
+        ("12 3", "1 23"),
+    ] {
+        assert!(!found(wanted, text), "{wanted} in {text}");
+    }
 }

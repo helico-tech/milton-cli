@@ -28,7 +28,7 @@ LANGUAGES = ["nld", "eng"]
 PAGES = 30
 TIME_LIMIT = 10 * PAGES  # seconds, including all renders and recognition
 TOOLS = ("pdftotext", "pdftoppm", "tesseract")
-CHECK_ERRORS = (AssertionError, KeyError, ValueError, OSError, sp.TimeoutExpired)
+CHECK_ERRORS = (AssertionError, AttributeError, KeyError, ValueError, OSError, sp.TimeoutExpired)
 
 CASES = (
     ("Direct PDF text, accents, euro sign, grouped IBAN and amount", ("invoice.pdf",)),
@@ -56,7 +56,7 @@ Customer: Maribel Verhoeven
 Amount due: EUR 12847
 Deposit received: €250
 Bank account: NL00 ZZZZ 0123 4567 89
-Invoice total: EUR 12.847,50
+Invoice total: EUR 31.906,50
 Please include the invoice number with the payment.
 The furniture will be delivered on Tuesday morning.
 Our driver will call the reception desk on arrival.
@@ -370,7 +370,10 @@ class Store:
             note.append(f"{name} deposit OCR: {list(deposit)!r}" if deposit else f"{name} deposit OCR: not found")
         assert result["recognized_pages"] == pages and not result.get("failed_pages"), (name, result)
         assert result["languages"] == (LANGUAGES if pages else None), (name, result)
-        check_each(tokens, lambda token: self.find(token, name))
+        try:
+            check_each(tokens, lambda token: self.find(token, name))
+        except AssertionError as error:
+            raise AssertionError(f"{error} in {text!r}") from error
         return text
 
 
@@ -473,7 +476,7 @@ def hosted_probe(root, originals, log):
     bad = failures(first)
     cases = Results()
     with cases.case(1) as ((name,), _):
-        tokens = INVOICE_WORDS + ("Café", "reële", "€250", "NL00ZZZZ0123456789", "12847,50")
+        tokens = INVOICE_WORDS + ("Café", "reële", "€250", "NL00ZZZZ0123456789", "31906,50")
         text = store.text(name, tokens, [])
         assert all(symbol in text for symbol in ("é", "ë", "€250")), (name, text)
     with cases.case(2) as (names, note):
