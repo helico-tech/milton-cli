@@ -45,7 +45,7 @@ Import EML and read from provider adapters without changing mailboxes. **Exit:**
 
 ## 0.9 — Administrative work
 
-Connect parties, correspondence, obligations, tasks and expectations, with optional cases. **Exit:** complete the [accountant scenario](vision.md#a-useful-end-to-end-test) from a body-only request to a reviewable package. Distinguish a draft from independently evidenced sent correspondence. Also track a standalone task without a case. Financial documents are in scope; finance is not.
+Connect parties, correspondence, obligations, tasks and expectations, with optional cases. **Exit:** complete the [accountant scenario](vision.md#a-useful-end-to-end-test) from a body-only request to a reviewable package. Distinguish the draft, exact approval and matching imported message without sending mail. See the [synthetic example](../README.md#track-synthetic-administrative-work). Also track a standalone task without a case. Financial documents are in scope; finance is not.
 
 ## 1.0 — Bounded delegation
 

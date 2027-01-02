@@ -137,7 +137,7 @@ fn absent_occurrence_is_valid_only_for_historical_attempts() {
         current.occurrences[0].occurrence_id,
         history[0].occurrence_id
     );
-    assert_eq!(f.status().unwrap().schema_version, 12);
+    assert_eq!(f.status().unwrap().schema_version, 13);
     assert_eq!(inspect_extraction_attempts(w, b, s).unwrap(), history);
     assert_eq!(f.snapshot(), before);
 
@@ -169,7 +169,7 @@ fn schema_six_preserves_history_and_ordinary_search_until_refresh() {
     assert_eq!(notes.len(), 1);
     Connection::open(f.db())
         .unwrap()
-        .execute_batch("DROP TABLE work_evidence; DROP TABLE work_versions; DROP TABLE mail_imports; DROP TABLE filing_operations; DROP TABLE filing_approvals; DROP TABLE filing_plans; DROP TABLE extraction_terms; PRAGMA user_version=6")
+        .execute_batch("DROP TABLE reply_sent; DROP TABLE reply_approvals; DROP TABLE reply_drafts; DROP TABLE work_evidence; DROP TABLE work_versions; DROP TABLE mail_imports; DROP TABLE filing_operations; DROP TABLE filing_approvals; DROP TABLE filing_plans; DROP TABLE extraction_terms; PRAGMA user_version=6")
         .unwrap();
     assert_eq!(inspect_extraction_attempts(w, b, s).unwrap(), history);
     let before = f.snapshot();
@@ -182,7 +182,7 @@ fn schema_six_preserves_history_and_ordinary_search_until_refresh() {
     assert!(refresh_index(w, b, s).is_err());
     assert_eq!(f.status().unwrap().schema_version, 6);
     std::fs::write(w.join("archive/nota.pdf.md"), "notes").unwrap();
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 12);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 13);
     assert_eq!(inspect_extraction_attempts(w, b, s).unwrap(), history);
     assert!(f.hits("privatepixels").is_empty());
 }

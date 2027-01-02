@@ -183,6 +183,12 @@ pub(super) fn run(cli: &Cli, command: &Work) -> anyhow::Result<()> {
                         )?;
                     }
                 }
+                if !shown.replies.is_empty() {
+                    writeln!(out, "Replies:")?;
+                    for reply in &shown.replies {
+                        super::reply_cli::summary_line(out, reply)?;
+                    }
+                }
                 Ok(())
             });
         }
@@ -287,7 +293,7 @@ fn quoted(text: &str) -> String {
     format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn path_text(path: &str) -> String {
+pub(super) fn path_text(path: &str) -> String {
     terminal_json(&format!("{path:?}"))
 }
 

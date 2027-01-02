@@ -15,6 +15,7 @@ pub mod extraction;
 pub mod filing;
 pub mod intent;
 pub mod mail_intake;
+pub mod reply;
 pub mod scan;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -78,6 +79,20 @@ pub enum IndexError {
     WorkPartyRequired,
     WorkNotFound,
     WorkLimit,
+    InvalidReplyDraft,
+    InvalidReplyTextFile,
+    ReplyNotFound,
+    OlderReplyDraft,
+    ReplyDocumentUnavailable(String),
+    ReplyDocumentChanged(String),
+    ReplyNotApproved,
+    ReplyImportNotFound,
+    ReplyMessageChanged,
+    ReplyMessageIncomplete,
+    ReplyTextUnreadable,
+    ReplyAlreadySent,
+    ReplyMessageUsed,
+    ReplyMismatch(Box<reply::ReplyMismatch>),
     ExtractionConflict,
     ExtractionUnavailable,
     ScanTooLarge,
@@ -136,6 +151,20 @@ impl IndexError {
             Self::WorkPartyRequired => "work_party_required",
             Self::WorkNotFound => "work_not_found",
             Self::WorkLimit => "work_limit",
+            Self::InvalidReplyDraft => "invalid_reply_draft",
+            Self::InvalidReplyTextFile => "invalid_reply_text_file",
+            Self::ReplyNotFound => "reply_not_found",
+            Self::OlderReplyDraft => "older_reply_draft",
+            Self::ReplyDocumentUnavailable(_) => "reply_document_unavailable",
+            Self::ReplyDocumentChanged(_) => "reply_document_changed",
+            Self::ReplyNotApproved => "reply_not_approved",
+            Self::ReplyImportNotFound => "reply_import_not_found",
+            Self::ReplyMessageChanged => "reply_message_changed",
+            Self::ReplyMessageIncomplete => "reply_message_incomplete",
+            Self::ReplyTextUnreadable => "reply_text_unreadable",
+            Self::ReplyAlreadySent => "reply_already_sent",
+            Self::ReplyMessageUsed => "reply_message_used",
+            Self::ReplyMismatch(_) => "reply_mismatch",
             Self::ExtractionConflict => "extraction_conflict",
             Self::ExtractionUnavailable => "extraction_unavailable",
             Self::Busy => "index_busy",
@@ -197,6 +226,20 @@ impl std::fmt::Display for IndexError {
             Self::WorkPartyRequired => f.write_str("An expectation or obligation needs a party. Supply or keep --party."),
             Self::WorkNotFound => f.write_str("No work item has that number. See `milton work list --all`."),
             Self::WorkLimit => f.write_str("The store has reached its limit for work numbers or versions. Keep the existing store and its history."),
+            Self::InvalidReplyDraft => f.write_str("Supply 1–32 bare recipient addresses, a nonempty single-line subject of at most 1024 bytes, nonempty text of at most 64 KiB, and at most 32 documents."),
+            Self::InvalidReplyTextFile => f.write_str("Choose a readable, single-link regular UTF-8 text file of at most 64 KiB, with no symlinks."),
+            Self::ReplyNotFound => f.write_str("No reply has that number. See `milton reply list`."),
+            Self::OlderReplyDraft => f.write_str("This is not the newest draft for the work item. See `milton reply list`."),
+            Self::ReplyDocumentUnavailable(path) => write!(f, "Reply document {} could not be read. Choose a readable, single-link file by its archive-relative path, without symlinks.", reply::short_name(path)),
+            Self::ReplyDocumentChanged(path) => write!(f, "Reply document {} is missing, changed or unsafe. Draft the reply again with the files you intend to send.", reply::short_name(path)),
+            Self::ReplyNotApproved => f.write_str("Approve this reply with `milton reply approve` first."),
+            Self::ReplyImportNotFound => f.write_str("Select a completed import folder from `milton mail list` or its archive-relative message.eml path."),
+            Self::ReplyMessageChanged => f.write_str("The archived message is missing, unsafe or no longer matches the recorded import bytes. Restore the original from a verified backup, or export and import a different copy and select that import."),
+            Self::ReplyMessageIncomplete => f.write_str("Milton could not read the message completely. Export and import a complete copy, or keep this message as evidence with `milton work link`."),
+            Self::ReplyTextUnreadable => f.write_str("Milton could not decode the plain text in the message. Export and import a readable copy, or keep this message as evidence with `milton work link`."),
+            Self::ReplyAlreadySent => f.write_str("This reply already has a different sent message."),
+            Self::ReplyMessageUsed => f.write_str("This imported message already belongs to another reply."),
+            Self::ReplyMismatch(differences) => differences.fmt(f),
             _ => write!(f, "index operation failed: {}", self.code()),
         }
     }
@@ -526,7 +569,7 @@ fn with_checked_store<T>(
     expected.execute_batch(SCHEMA)?;
     match schema_version {
         1 => (),
-        2..=4 | 6..=12 => {
+        2..=4 | 6..=13 => {
             expected.execute_batch(MIGRATION)?;
             if schema_version >= 3 {
                 expected.execute_batch(associations::MIGRATION)?;
@@ -554,6 +597,9 @@ fn with_checked_store<T>(
             }
             if schema_version >= 12 {
                 expected.execute_batch(work::CASE_EVIDENCE_MIGRATION)?;
+            }
+            if schema_version >= 13 {
+                expected.execute_batch(reply::MIGRATION)?;
             }
         }
         #[cfg(test)]
@@ -701,6 +747,9 @@ pub fn refresh_index(workspace: &Path, binding: &Path, state: &Path) -> Result<I
         }
         if matches!(version, 1..=4 | 6..=11) {
             tx.execute_batch(work::CASE_EVIDENCE_MIGRATION)?;
+        }
+        if matches!(version, 1..=4 | 6..=12) {
+            tx.execute_batch(reply::MIGRATION)?;
         }
         publish_snapshot(tx, workspace, binding, verified, inventory)
     })

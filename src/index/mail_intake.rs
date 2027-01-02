@@ -400,6 +400,21 @@ pub fn list_mail(workspace: &Path, binding: &Path, state: &Path) -> Result<MailL
     })
 }
 
+pub(super) fn completed_at(db: &Connection, path: &Path) -> Result<Option<(i64, ImportedMessage)>> {
+    let Some(path) = path.to_str() else {
+        return Ok(None);
+    };
+    let folder = path.strip_suffix("/message.eml").unwrap_or(path);
+    Ok(db
+        .query_row(
+            &format!("SELECT {ROW} FROM mail_imports WHERE folder=? AND outcome='completed'"),
+            [folder],
+            row,
+        )
+        .optional()?
+        .map(|record| (record.sequence, record.message)))
+}
+
 // Unlike list_mail, this does not consult the live archive or include a publication
 // whose completion has not been committed.
 pub(super) fn visit_completed(

@@ -17,6 +17,7 @@ pub use index::extraction::*;
 pub use index::filing::*;
 pub use index::intent::*;
 pub use index::mail_intake::*;
+pub use index::reply::*;
 pub use index::scan::{VerifiedScan, verify_scan};
 pub use index::work::*;
 pub use index::{

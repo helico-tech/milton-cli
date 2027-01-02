@@ -211,6 +211,54 @@ fn work_evidence_uses_only_completed_mail_imports() {
 }
 
 #[test]
+fn reply_requires_completion_even_when_the_import_folder_is_published() {
+    use crate::{ReplyDraft, approve_reply, draft_reply, mark_reply_sent, show_reply};
+    let f = store();
+    let (w, b, s) = paths(&f);
+    fs::write(
+        eml(&f),
+        b"To: accountant@example.test\nSubject: Recovery fixture\n\nSynthetic reply\n",
+    )
+    .unwrap();
+    work_tests::add_task(w, b, s, "Reply").unwrap();
+    draft_reply(
+        w,
+        b,
+        s,
+        1,
+        ReplyDraft {
+            recipients: &["accountant@example.test".into()],
+            subject: "Recovery fixture",
+            text: "Synthetic reply",
+            files: &[],
+        },
+    )
+    .unwrap();
+    approve_reply(w, b, s, 1).unwrap();
+    kill(&f, "mail_renamed");
+    let listing = list_mail(w, b, s).unwrap();
+    let pending = &listing.messages[0];
+    assert_eq!(pending.state, MailState::Published);
+    let path = format!("{}/message.eml", pending.message.folder);
+    let before = f.snapshot();
+    assert_eq!(
+        mark_reply_sent(w, b, s, 1, Path::new(&path))
+            .unwrap_err()
+            .code(),
+        "reply_import_not_found"
+    );
+    assert!(show_reply(w, b, s, 1).unwrap().sent.is_none());
+    assert_eq!(f.snapshot(), before);
+    import(&f).unwrap();
+    assert!(
+        mark_reply_sent(w, b, s, 1, Path::new(&path))
+            .unwrap()
+            .sent
+            .is_some()
+    );
+}
+
+#[test]
 fn kill_at_each_import_boundary_and_resume_exactly_once() {
     let uninterrupted = store();
     let message = import(&uninterrupted).unwrap().message;
@@ -831,7 +879,7 @@ fn schema_nine_refresh_preserves_earlier_records_and_enables_mail() {
     let f = store();
     let (w, b, s) = paths(&f);
     let db = Connection::open(s.join(STORE)).unwrap();
-    db.execute_batch("DROP TABLE work_evidence; DROP TABLE work_versions; DROP TABLE mail_imports; PRAGMA user_version=9")
+    db.execute_batch("DROP TABLE reply_sent; DROP TABLE reply_approvals; DROP TABLE reply_drafts; DROP TABLE work_evidence; DROP TABLE work_versions; DROP TABLE mail_imports; PRAGMA user_version=9")
         .unwrap();
     drop(db);
     filing_tests::prepare_rule_child(&f, "invoice");
@@ -859,7 +907,7 @@ fn schema_nine_refresh_preserves_earlier_records_and_enables_mail() {
         "index_not_refreshed"
     );
     let archive_before = fixture::snapshot(&archive(&f));
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 12);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 13);
     assert_eq!(fixture::snapshot(&archive(&f)), archive_before);
     assert_eq!(
         serde_json::to_value(crate::list_filing(w, b, s).unwrap()).unwrap(),

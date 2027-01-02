@@ -106,7 +106,7 @@ A leftover rollback journal stops every other index command that reaches the sto
 milton index recover "$workspace" --binding "$binding" --state "$state" --json
 ```
 
-SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":12,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
+SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":13,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
 
 If verification fails, Milton stops. An interrupted initialisation holds no history; preserve that state and initialise a new store in an empty private directory. SQLite may discard a damaged or incomplete journal, or replay only part of it. If the damage was not from an interrupted commit, integrity checks cannot catch every resulting error, and a verified backup is the way back.
 
@@ -114,7 +114,7 @@ If verification fails, Milton stops. An interrupted initialisation holds no hist
 
 ### Refresh, search and rebuild
 
-Only `index refresh` upgrades schemas 1–4 and 6–11 to 12, skipping the isolated rehearsal schema 5. It returns `{"schema_version":12}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact.
+Only `index refresh` upgrades schemas 1–4 and 6–12 to 13, skipping the isolated rehearsal schema 5. It returns `{"schema_version":13}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact.
 
 `index search` is read-only and requires a successful refresh (`index_not_refreshed` otherwise). It searches the last snapshot, not pending edits. Supply a nonblank UTF-8 query of at most 4096 bytes without NUL (`invalid_query`). The query is one literal FTS5 `unicode61` token phrase, not a substring or expression: case and many Latin accents fold, punctuation separates tokens, and `OR` is a word, not an operator.
 
@@ -124,7 +124,7 @@ On schema 7 and later, a matching successful extraction adds `extraction_match` 
 
 The Rust library’s `search_index` returns `SearchHit` for path and sidecar matches only. The CLI uses `search_index_with_extractions`, which returns `EnrichedSearchHit` with `hit` and optional `extraction_match`. An extraction-only match has both path and sidecar flags set to false.
 
-`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":12}` after a new refresh, or 2–4 and 6–11 for a legacy snapshot). Paths, paired text and IDs come from the last refresh, so pending archive edits stay invisible until you refresh again. Rebuild restores extraction terms from retained current successes on schema 7 and later. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage.
+`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":13}` after a new refresh, or 2–4 and 6–12 for a legacy snapshot). Paths, paired text and IDs come from the last refresh, so pending archive edits stay invisible until you refresh again. Rebuild restores extraction terms from retained current successes on schema 7 and later. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage.
 
 ### Inspect and assert document relationships
 
@@ -411,7 +411,56 @@ For `--file`, start at the archive root: if `index search` prints `archive/first
 
 Work can use a stable, published file while filing or mail import is interrupted: evidence concerns just that file, not a complete filing or import. If SQLite reports `interrupted_commit`, run `index recover` first. Sources shown come only from completed imports, including ones recorded later; they are not looked up in the live archive.
 
-With `--json`, list returns current items; add, edit and state changes return `changed` and `item`; link and unlink return `changed`, `number`, `status`, `path` and `sha256`. The status is `linked`, `unlinked`, `already_linked` or `not_linked`. The path is the recorded path when there is a matching link, otherwise the selected file (or `null` for an unmatched digest). Show returns `history` (versions, links and unlinks in recording order, tagged by `event`) and current `evidence` with source `messages`. Work is not indexed for search; protect the index and its backups.
+With `--json`, list returns current items; add, edit and state changes return `changed` and `item`; link and unlink return `changed`, `number`, `status`, `path` and `sha256`. The status is `linked`, `unlinked`, `already_linked` or `not_linked`. The path is the recorded path when there is a matching link, otherwise the selected file (or `null` for an unmatched digest). Show returns `history` (versions, links and unlinks in recording order, tagged by `event`), current `evidence` with source `messages`, and `replies`. Work is not indexed for search; protect the index and its backups.
+
+### Draft, approve and record the accountant’s reply
+
+Continue in the same shell. Draft a reply to the accountant with the two exact statement files. Review the proposed message and hashes, then approve it. Approval does not send anything.
+
+```sh
+printf 'Here are both statements.\n' > "$demo/reply.txt"
+run reply draft 1 --to accountant@example.test --subject 'Both statements' \
+  --text "$demo/reply.txt" --file first.txt --file "$statement"
+run reply list --find statements
+run reply show 1
+run reply approve 1
+run reply list --find statements
+```
+
+Normally you would now send the approved reply in your own mail program and export its EML or fetch it from the Sent folder. Here, create a synthetic EML instead. The mail program can add a subject prefix and rename attachments without changing their bytes.
+
+```sh
+python3 -I -B - "$demo/sent.eml" "$demo/reply.txt" \
+  "$workspace/archive/first.txt" "$workspace/archive/$statement" <<'PY'
+from email.message import EmailMessage
+from pathlib import Path
+import sys
+
+sent, text, *documents = map(Path, sys.argv[1:])
+message = EmailMessage()
+message['From'] = 'owner@example.test'
+message['To'] = 'Example Accountant <accountant@example.test>'
+message['Date'] = 'Fri, 01 Jan 2027 00:00:00 +0000'
+message['Subject'] = 'Re: Both statements'
+message.set_content(text.read_text(encoding='utf-8'))
+for i, path in enumerate(documents, 1):
+    message.add_attachment(path.read_bytes(), maintype='application',
+                           subtype='octet-stream', filename=f'statement-{i}.txt')
+sent.write_bytes(message.as_bytes())
+PY
+sent=$(run mail import --file "$demo/sent.eml" --json | \
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["message"]["folder"])')
+run reply sent 1 --message "$sent"
+run reply list --find statements
+run reply show 1
+run work show 1
+```
+
+The lists distinguish `draft`, `approved` and `sent`; the final show retains the exact proposal, all three UTC recording times and the imported message evidence. Drafts never change: use another `reply draft` to make a correction. Only the newest draft can receive a new approval, and approval refuses missing or changed documents. An existing approval stays attached to its own draft. Repeating an approval or the same sent recording does not add a record. Neither action changes the work item.
+
+`--to` takes one bare address per flag (1–32); `--file` accepts up to 32 archive-relative paths and counts a repeated path only once. `--text` takes a UTF-8 file of up to 64 KiB, and the subject is one line of up to 1024 bytes. `reply list --find` makes a literal case-insensitive match on the addresses, proposed subject, text and document paths. Use `--json` for the same records with unambiguous text and paths. Keep the index and its backups private: they contain draft text as well as hashes and dates.
+
+`reply sent` takes the folder printed by `mail import` or `mail list`, or its `message.eml` path. It compares To/Cc, document bytes and available plain text. Bcc, changed subjects, From and Date, extra inline images and unchecked signatures are only reported. Milton does not check HTML or prove sending or delivery. On refusal, follow the diagnostic or keep the message with `work link`. See the [full verification rules](docs/security.md#reply-approval-and-sent-evidence).
 
 ## Development
 

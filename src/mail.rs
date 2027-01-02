@@ -1,10 +1,12 @@
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
 
 use encodify::base64;
 use mail_parser::{
-    Encoding, HeaderForm, HeaderName, MessageParser, MessagePart, PartFlags, PartKind,
+    Encoding, HeaderForm, HeaderName, Message, MessageParser, MessagePart, PartFlags, PartId,
+    PartKind,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -188,6 +190,12 @@ pub(crate) enum Separation {
     Embedded,
 }
 
+fn forwarded(part: &MessagePart<'_>) -> bool {
+    part.is_message()
+        || part.is_content_type("message", "rfc822")
+        || part.is_content_type("message", "global")
+}
+
 fn separation(part: &MessagePart<'_>, container: bool) -> Separation {
     if container {
         return Separation::Embedded;
@@ -217,6 +225,11 @@ pub(crate) fn inspect_bytes(
     raw: &[u8],
     intake: &mut impl FnMut(&[usize], &[u8], Separation),
 ) -> Result<MailInspection, MailError> {
+    let message = parse(raw)?;
+    Ok(inspect_message(raw, &message, intake))
+}
+
+pub(crate) fn parse(raw: &[u8]) -> Result<Message<'_>, MailError> {
     if raw.len() > FILE_LIMIT {
         return Err(MailError::SizeLimit);
     }
@@ -252,6 +265,15 @@ pub(crate) fn inspect_bytes(
     {
         return Err(MailError::NotMessage);
     }
+    Ok(message)
+}
+
+fn inspect_message(
+    raw: &[u8],
+    message: &Message<'_>,
+    intake: &mut impl FnMut(&[usize], &[u8], Separation),
+) -> MailInspection {
+    use HeaderName::{Cc, Date, From, MessageId, Subject, To};
     let mut report = MailInspection {
         file: MailBytes::of(raw),
         headers: MailHeaders::default(),
@@ -260,7 +282,7 @@ pub(crate) fn inspect_bytes(
         parts: Vec::new(),
         problems: Vec::new(),
     };
-    for field in fields.iter() {
+    for field in message.headers().iter() {
         let values = match field.name() {
             From => &mut report.headers.from,
             To => &mut report.headers.to,
@@ -273,7 +295,7 @@ pub(crate) fn inspect_bytes(
         values.push(field.value().as_text().unwrap_or_default().into());
     }
     report.visit(message.root_part(), &mut vec![1], true, false, intake);
-    Ok(report)
+    report
 }
 
 impl MailInspection {
@@ -290,9 +312,7 @@ impl MailInspection {
         let ct = part.content_type();
         let media = ct.as_ref().map(|ct| ct.ctype());
         let multipart = media.is_some_and(|ty| ty.eq_ignore_ascii_case("multipart"));
-        let forwarded = part.is_message()
-            || part.is_content_type("message", "rfc822")
-            || part.is_content_type("message", "global");
+        let forwarded = forwarded(&part);
         let first_problem = self.problems.len();
         let mut problem = |kind| {
             self.problems.push(MailProblem {
@@ -429,6 +449,132 @@ impl MailInspection {
             position.pop();
         }
     }
+}
+
+pub(crate) struct ReplyAttachment<'a> {
+    pub name: Option<&'a str>,
+    pub bytes: MailBytes,
+    pub inline: bool,
+}
+
+pub(crate) enum ReplyPartError {
+    Incomplete,
+    UnreadableText,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ReplySignature {
+    pub name: Option<String>,
+    pub size: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct ReplyParts<'a> {
+    pub attachments: Vec<ReplyAttachment<'a>>,
+    pub has_html: bool,
+    pub separate_html: bool,
+    pub signatures: Vec<ReplySignature>,
+}
+
+// Alternatives have a shared multipart/alternative ancestor but different immediate arms.
+fn alternative_arms(mut part: MessagePart<'_>) -> impl Iterator<Item = (PartId, PartId)> {
+    std::iter::from_fn(move || {
+        while let Some(parent) = part.parent() {
+            let child = part.id();
+            part = parent;
+            if parent.is_content_type("multipart", "alternative") {
+                return Some((parent.id(), child));
+            }
+        }
+        None
+    })
+}
+
+fn alternate_of(part: MessagePart<'_>, arms: &BTreeSet<(PartId, PartId)>) -> bool {
+    alternative_arms(part).any(|(parent, child)| {
+        arms.range((parent, 0)..=(parent, PartId::MAX))
+            .any(|&(_, other)| other != child)
+    })
+}
+
+/// The top-level MIME tree does not include the contents of attached messages.
+pub(crate) fn reply_parts<'a>(
+    message: &'a Message<'_>,
+    mut plain: impl FnMut(&str),
+) -> Result<ReplyParts<'a>, ReplyPartError> {
+    let mut reply = ReplyParts::default();
+    let mut html = Vec::new();
+    let mut plain_arms = BTreeSet::new();
+    let mut opaque_end = 0;
+    for part in message.root().parts() {
+        if part.offset_header() < opaque_end {
+            continue;
+        }
+        let signature_slot = part.parent().is_some_and(|parent| {
+            parent.is_content_type("multipart", "signed")
+                && parent
+                    .children()
+                    .nth(1)
+                    .is_some_and(|child| child.id() == part.id())
+        });
+        if part.is_multipart() && !signature_slot {
+            continue;
+        }
+        let is_html = part.is_content_type("text", "html");
+        if is_html {
+            html.push(part);
+        }
+        let kind = if signature_slot {
+            // Even a container in the signature slot is one attachment, not body content.
+            opaque_end = part.offset_end();
+            Separation::File
+        } else {
+            separation(&part, false)
+        };
+        if matches!(kind, Separation::Embedded) {
+            if part.in_text_body()
+                && (part.content_type().is_none() || part.is_content_type("text", "plain"))
+            {
+                let (text, problems) = part.text_checked().ok_or(ReplyPartError::UnreadableText)?;
+                if !problems.is_empty() {
+                    return Err(ReplyPartError::UnreadableText);
+                }
+                if !text.trim().is_empty() {
+                    plain_arms.extend(alternative_arms(part));
+                }
+                plain(&text);
+                continue;
+            }
+            if is_html && part.in_html_body() {
+                reply.has_html = true;
+                continue;
+            }
+        }
+        let name = part
+            .attachment_name()
+            .filter(|name| !name.trim().is_empty());
+        let bytes = decoded(&part, part.is_multipart()).map_err(|_| ReplyPartError::Incomplete)?;
+        if signature_slot
+            && ["pkcs7-signature", "x-pkcs7-signature", "pgp-signature"]
+                .iter()
+                .any(|ty| part.is_content_type("application", ty))
+        {
+            reply.signatures.push(ReplySignature {
+                name: name.map(str::to_owned),
+                size: bytes.len(),
+            });
+        } else {
+            reply.attachments.push(ReplyAttachment {
+                name,
+                bytes: MailBytes::of(&bytes),
+                inline: matches!(kind, Separation::InlineImage),
+            });
+        }
+    }
+    reply.separate_html = html
+        .into_iter()
+        .any(|part| !alternate_of(part, &plain_arms));
+    Ok(reply)
 }
 
 fn intact_headers(part: &MessagePart<'_>) -> bool {

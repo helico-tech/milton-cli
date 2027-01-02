@@ -5,6 +5,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 use milton::Workspace;
 
+mod reply_cli;
 mod work_cli;
 use work_cli::Work;
 
@@ -49,6 +50,9 @@ enum Command {
     /// Track administrative work and inspect its history.
     #[command(subcommand)]
     Work(Work),
+    /// Draft, approve and verify replies without sending mail.
+    #[command(subcommand)]
+    Reply(reply_cli::Reply),
     /// Evaluate owner-written filing rules without changing anything.
     #[command(subcommand)]
     Rule(Rule),
@@ -283,6 +287,7 @@ fn main() -> Result<()> {
                 | "filing"
                 | "mail"
                 | "work"
+                | "reply"
                 | milton::RULE_CHILD_COMMAND),
             ) = command.as_ref().and_then(|arg| arg.to_str())
         {
@@ -901,6 +906,7 @@ fn run(cli: &Cli) -> Result<()> {
             });
             return Ok(());
         }
+        Command::Reply(command) => return reply_cli::run(cli, command),
         Command::Work(command) => {
             return work_cli::run(cli, command);
         }
