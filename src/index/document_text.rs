@@ -1,6 +1,5 @@
 use super::{
-    IndexError, Result, StoreMode, StoreSession, commit_checkpoint, use_checked_store,
-    with_read_wait,
+    IndexError, Result, StoreMode, StoreSession, commit_checkpoint, use_checked_store, with_store,
 };
 use crate::storage::{self, Verified};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -159,6 +158,8 @@ pub struct DocumentReadFailure {
 pub struct DocumentText {
     pub text: String,
     pub recognized_pages: Vec<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_pages: Vec<usize>,
     pub languages: Option<Vec<String>>,
     pub recorded_at: String,
 }
@@ -169,7 +170,7 @@ pub fn read_document_text(
     state: &Path,
     archive_path: &str,
 ) -> Result<DocumentText> {
-    with_read_wait(workspace, binding, state, |db, version, verified| {
+    with_store(workspace, binding, state, false, |db, version, verified| {
         ready(version)?;
         let path = if archive_path
             .strip_prefix(&verified.root)
@@ -182,16 +183,17 @@ pub fn read_document_text(
         } else {
             format!("{}/{archive_path}", verified.root)
         };
-        let (size, time_inode, text, pages, languages, recorded_at): (
+        let (size, time_inode, text, pages, failed, languages, recorded_at): (
             i64,
             [u8; 24],
+            String,
             String,
             String,
             Option<String>,
             String,
         ) = db
             .query_row(
-                "SELECT p.size,p.stamp,c.body,c.pages,c.languages,c.recorded_at
+                "SELECT p.size,p.stamp,c.body,c.pages,c.failed_pages,c.languages,c.recorded_at
              FROM document_paths p JOIN occurrences USING(row_id)
              JOIN document_content c USING(size,sha256) WHERE path=? AND c.body IS NOT NULL",
                 [&path],
@@ -203,6 +205,7 @@ pub fn read_document_text(
                         row.get(3)?,
                         row.get(4)?,
                         row.get(5)?,
+                        row.get(6)?,
                     ))
                 },
             )
@@ -215,6 +218,7 @@ pub fn read_document_text(
             text,
             recognized_pages: serde_json::from_str::<Vec<usize>>(&pages)
                 .map_err(|_| IndexError::Database)?,
+            failed_pages: serde_json::from_str(&failed).map_err(|_| IndexError::Database)?,
             languages: languages.map(|value| value.split('+').map(str::to_owned).collect()),
             recorded_at,
         })
@@ -471,9 +475,6 @@ impl Original {
             return Err("refresh_required");
         }
         let sha = Sha256::digest(&bytes).into();
-        if self.sha.is_some_and(|previous| previous != sha) {
-            return Err("refresh_required");
-        }
         Ok((
             Key {
                 size: self.stamp.size,
@@ -517,7 +518,7 @@ impl Reader<'_> {
             self.workspace,
             self.binding,
             self.state,
-            StoreMode::WriteWaiting,
+            StoreMode::DocumentSave,
             Some(&mut self.session),
             |db, version, verified, recheck| {
                 ready(version)?;
@@ -572,11 +573,14 @@ fn retain(db: &Connection, key: Key, value: &Outcome, languages: &str) -> Result
         .map_or(&[][..], |issue| issue.pages.as_slice());
     let failed_pages = serde_json::to_string(failed).map_err(|_| IndexError::Database)?;
     let languages = value.used_ocr.then_some(languages);
-    let id: i64 = db.query_one("INSERT INTO document_content(size,sha256,body,failure,pages,failed_pages,languages)
+    let id = db.query_row("INSERT INTO document_content(size,sha256,body,failure,pages,failed_pages,languages)
         VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(size,sha256) DO UPDATE SET
         body=excluded.body,failure=excluded.failure,pages=excluded.pages,failed_pages=excluded.failed_pages,
-        languages=excluded.languages,recorded_at=excluded.recorded_at RETURNING id",
-        params![key.size, key.sha, text, failure, pages, failed_pages, languages], |r| r.get(0))?;
+        languages=excluded.languages,recorded_at=excluded.recorded_at
+        WHERE coalesce(excluded.body, '') != '' OR coalesce(document_content.body, '') = ''
+        RETURNING id",
+        params![key.size, key.sha, text, failure, pages, failed_pages, languages], |r| r.get::<_, i64>(0)).optional()?;
+    let Some(id) = id else { return Ok(()) };
     db.execute("DELETE FROM document_terms WHERE rowid=?", [id])?;
     if let Some(text) = text.filter(|text| !text.is_empty()) {
         db.execute(
@@ -599,7 +603,7 @@ pub fn read_documents(
 ) -> Result<DocumentRead> {
     let verified = storage::verified(workspace, binding).map_err(IndexError::Verification)?;
     let (languages, originals, mut outcomes) =
-        with_read_wait(workspace, binding, state, |db, version, current| {
+        with_store(workspace, binding, state, false, |db, version, current| {
             ready(version)?;
             same_storage(&verified, current)?;
             let languages = configuration(current)?;
@@ -675,7 +679,7 @@ pub fn read_documents(
                         }
                     };
                     if let Some(recorded) = outcomes.get(&key) {
-                        if original.sha.is_none()
+                        if original.sha != Some(key.sha)
                             && let Some(issue) = reader.save(&original, Some(key), None)?
                         {
                             return Ok(Some(issue));

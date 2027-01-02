@@ -7,7 +7,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::Path,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 pub mod associations;
@@ -371,7 +371,11 @@ fn guard(
 
 /// Create the first store in an existing, dedicated private state directory.
 pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
-    let (_root, parent, verified) = guard(workspace, binding, state, true)?;
+    let (_root, parent, verified) = storage::wait_for_lock(
+        storage::LOCK_WAIT,
+        || guard(workspace, binding, state, true),
+        |error| matches!(error, IndexError::Busy),
+    )?;
     if let Err(error) = contents(state, &[]) {
         return Err(match store_files(state, &parent.dir) {
             Ok(files) if files.journal => IndexError::InterruptedCommit,
@@ -483,7 +487,7 @@ fn store_files(state: &Path, parent: &File) -> Result<StoreFiles> {
 
 /// Verify an existing index without creating, upgrading or recovering it.
 pub fn index_status(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
-    with_read_wait(workspace, binding, state, |_, schema_version, _| {
+    with_store(workspace, binding, state, false, |_, schema_version, _| {
         Ok(IndexStatus { schema_version })
     })
 }
@@ -525,28 +529,11 @@ fn with_store<T>(
     .map(|(value, _)| value)
 }
 
-fn with_read_wait<T>(
-    workspace: &Path,
-    binding: &Path,
-    state: &Path,
-    operation: impl FnOnce(&mut Connection, u32, &storage::Verified) -> Result<T>,
-) -> Result<T> {
-    with_checked_store(
-        workspace,
-        binding,
-        state,
-        StoreMode::ReadWaiting,
-        |db, version, verified, _| operation(db, version, verified),
-    )
-    .map(|(value, _)| value)
-}
-
 #[derive(PartialEq, Eq)]
 enum StoreMode {
     Read,
-    ReadWaiting,
     Write,
-    WriteWaiting,
+    DocumentSave,
     Recover,
 }
 
@@ -588,21 +575,17 @@ fn use_checked_store<T>(
         &dyn Fn() -> Result<()>,
     ) -> Result<T>,
 ) -> Result<(T, bool)> {
-    let read_only = matches!(mode, StoreMode::Read | StoreMode::ReadWaiting);
-    let deadline = Instant::now()
-        + Duration::from_secs(match mode {
-            StoreMode::ReadWaiting => 2,
-            StoreMode::WriteWaiting => 60,
-            _ => 0,
-        });
-    let (_root, parent, verified) = loop {
-        match guard(workspace, binding, state, !read_only) {
-            Err(IndexError::Busy) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            result => break result?,
-        }
+    let read_only = mode == StoreMode::Read;
+    let wait = if mode == StoreMode::DocumentSave {
+        Duration::from_secs(60)
+    } else {
+        storage::LOCK_WAIT
     };
+    let (_root, parent, verified) = storage::wait_for_lock(
+        wait,
+        || guard(workspace, binding, state, !read_only),
+        |error| matches!(error, IndexError::Busy),
+    )?;
     if fs::read_dir(state)?.next().is_none() {
         return Err(IndexError::Empty);
     }
@@ -1052,7 +1035,7 @@ fn search<T>(
     if query.len() > 4096 || query.trim().is_empty() || query.contains('\0') {
         return Err(IndexError::Query);
     }
-    with_read_wait(workspace, binding, state, |db, version, verified| {
+    with_store(workspace, binding, state, false, |db, version, verified| {
         if version == 1 {
             return Err(IndexError::NotRefreshed);
         }

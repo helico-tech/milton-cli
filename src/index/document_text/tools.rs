@@ -227,50 +227,51 @@ impl Tools {
                 .count()
                 < 200
         };
-        let all = page_texts(&text);
-        let count = all
-            .clone()
-            .filter(|page| scan(page))
-            .take(RECOGNITION_PAGES + 1)
-            .count();
-        let mut outcome = Outcome {
-            used_ocr: count != 0,
-            ..Outcome::default()
-        };
-        if count > RECOGNITION_PAGES {
-            outcome.issue = Some("too_many_pages".into());
-            return Ok(outcome);
-        }
+        let mut outcome = Outcome::default();
         let mut body = String::new();
-        for (index, page) in all.enumerate() {
+        let mut attempts = 0;
+        let mut streak = 0;
+        let mut output_full = false;
+        for (index, page) in page_texts(&text).enumerate() {
             let number = index + 1;
-            if scan(page)
-                && outcome
+            if scan(page) {
+                outcome.used_ocr = true;
+                let reason = if output_full {
+                    "output_limit"
+                } else if streak == FAILED_PAGES {
+                    "recognition_failed"
+                } else if attempts == RECOGNITION_PAGES {
+                    "too_many_pages"
+                } else {
+                    attempts += 1;
+                    match self
+                        .pdf_page(input, number, languages)
+                        .and_then(|recognized| Ok(append(&mut body, index, page, &recognized)?))
+                    {
+                        Ok(()) => {
+                            outcome.pages.push(number);
+                            streak = 0;
+                            continue;
+                        }
+                        Err(ToolError::Failed(reason)) => {
+                            streak += 1;
+                            reason
+                        }
+                        Err(ToolError::Unavailable) => return Err(ToolError::Unavailable),
+                    }
+                };
+                outcome
                     .issue
-                    .as_ref()
-                    .is_none_or(|issue| issue.pages.len() < FAILED_PAGES)
-            {
-                match self
-                    .pdf_page(input, number, languages)
-                    .and_then(|recognized| Ok(append(&mut body, index, page, &recognized)?))
-                {
-                    Ok(()) => {
-                        outcome.pages.push(number);
-                        continue;
-                    }
-                    Err(ToolError::Failed(reason)) => {
-                        outcome
-                            .issue
-                            .get_or_insert_with(|| reason.into())
-                            .pages
-                            .push(number);
-                    }
-                    Err(ToolError::Unavailable) => return Err(ToolError::Unavailable),
-                }
+                    .get_or_insert_with(|| reason.into())
+                    .pages
+                    .push(number);
+            } else if streak < FAILED_PAGES {
+                // A direct-text page breaks a streak, but cannot restart stopped OCR.
+                streak = 0;
             }
-            if let Err(reason) = append(&mut body, index, page, "") {
+            if !output_full && let Err(reason) = append(&mut body, index, page, "") {
                 outcome.issue.get_or_insert_with(|| reason.into());
-                break;
+                output_full = true;
             }
         }
         outcome.text = Some(body);

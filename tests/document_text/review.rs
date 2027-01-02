@@ -11,28 +11,126 @@ fn reading(d: &Docs) -> Command {
 }
 
 #[test]
-fn partial_pdf_text_stays_searchable_and_only_three_failed_pages_are_attempted() {
+fn partial_pdf_continues_past_scattered_failures_and_reports_skipped_pages() {
     let d = Docs::new();
-    d.doc("partial.pdf", PDF, b"notice\x0cfail-page 2\x0cfail-page 3\x0cavailable\x0cfail-page 5\x0cfail-page 6\x0clater direct text\x0c");
+    d.doc("partial.pdf", PDF, b"fail-page\x0cgood\x0cfail-page\x0cgood\x0cfail-page\x0cavailable\x0cfail-page\x0cfail-page\x0cfail-page\x0cskipped\x0cskipped again\x0c");
     d.refresh();
-    let failed = json!([{"path":"archive/partial.pdf", "reason":"recognition_failed", "failed_pages":[2,3,5]}]);
+    let pages = json!([1, 3, 5, 7, 8, 9, 10, 11]);
+    let failed = json!([{"path":"archive/partial.pdf", "reason":"recognition_failed", "failed_pages":pages}]);
     assert_eq!(d.read(&[], 1)["failed"], failed);
-    assert!(!d.calls().contains("-f 6"));
+    assert!(d.calls().contains("-f 9 -l 9"));
+    assert!(!d.calls().contains("-f 10 -l 10"));
     assert_eq!(
-        d.text("partial.pdf")["text"],
-        "notice\nrendered page 1\n\nfail-page 2\n\nfail-page 3\n\navailable\nrendered page 4\n\nfail-page 5\n\nfail-page 6\n\nlater direct text"
-    );
-    assert_eq!(
-        report(&d, "rendered page 4")["hits"][0]["document_text_match"],
+        report(&d, "rendered page 6")["hits"][0]["document_text_match"],
         true
     );
-    assert_eq!(report(&d, "rendered page 4")["without_current_text"], 0);
+    assert_eq!(
+        report(&d, "skipped again")["hits"][0]["document_text_match"],
+        true
+    );
+    assert_eq!(report(&d, "rendered page 6")["without_current_text"], 0);
+    let retained = d.text("partial.pdf");
+    assert_eq!(retained["failed_pages"], pages);
+    let show = success(d.cli("text").arg("partial.pdf").output().unwrap());
+    assert_eq!(
+        String::from_utf8_lossy(&show.stderr).trim(),
+        "Missing recognition on pages: 1, 3, 5, 7–11"
+    );
+    let summary = d.cli("read").output().unwrap();
+    assert_eq!(summary.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&summary.stdout).contains("failed pages: 1, 3, 5, 7–11"));
     d.clear_calls();
     assert_eq!(d.read(&[], 1)["failed"], failed);
     assert!(d.calls().is_empty());
+
     d.toggle("fixed");
     assert_eq!(d.read(&["--retry"], 0)["read"], 1);
-    assert!(d.calls().contains("-f 6"));
+    assert!(d.calls().contains("-f 10 -l 10"));
+}
+
+#[test]
+fn retry_without_any_text_keeps_search_terms_and_the_previous_result() {
+    let d = Docs::new();
+    d.doc("partial.pdf", PDF, b"recoverable\x0cfail-page\x0c");
+    d.refresh();
+    let original = d.read(&[], 1);
+    let retained = d.text("partial.pdf");
+    d.toggle("pdf-text-fails");
+    assert_eq!(
+        d.read(&["--retry"], 1)["failed"],
+        json!([{"path":"archive/partial.pdf", "reason":"pdf_unreadable"}])
+    );
+    assert_eq!(d.text("partial.pdf"), retained);
+    assert_eq!(
+        report(&d, "recoverable")["hits"][0]["document_text_match"],
+        true
+    );
+    assert_eq!(d.read(&[], 1)["failed"], original["failed"]);
+
+    fs::remove_file(d.root().join("pdf-text-fails")).unwrap();
+    d.toggle("blank-pdf");
+    assert_eq!(
+        d.read(&["--retry"], 0)["without_text_paths"],
+        json!(["archive/partial.pdf"])
+    );
+    assert_eq!(d.text("partial.pdf"), retained);
+}
+
+#[test]
+fn caps_pdf_recognition_at_five_hundred_scanned_pages_but_keeps_direct_text() {
+    let d = Docs::new();
+    let body = format!(
+        "{}{}\x0clate margin note\x0clast margin note\x0c",
+        "scan\x0c".repeat(500),
+        "Typed page after the cap. ".repeat(12),
+    );
+    d.doc("long.pdf", PDF, body.as_bytes());
+    d.refresh();
+    assert_eq!(
+        d.read(&[], 1)["failed"],
+        json!([{
+            "path": "archive/long.pdf", "reason": "too_many_pages", "failed_pages": [502, 503]
+        }])
+    );
+    let text = d.text("long.pdf");
+    let recognized = text["recognized_pages"].as_array().unwrap();
+    assert_eq!(recognized.len(), 500);
+    assert_eq!(recognized.last().unwrap(), 500);
+    assert_eq!(text["failed_pages"], json!([502, 503]));
+    assert!(
+        text["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("late margin note\n\nlast margin note")
+    );
+    assert_eq!(
+        report(&d, "last margin note")["hits"][0]["document_text_match"],
+        true
+    );
+}
+
+#[test]
+fn retry_accepts_revised_bytes_when_size_and_mtime_match_the_snapshot() {
+    let d = Docs::new();
+    for file in ["a.png", "b.png"] {
+        d.doc(file, PNG, b"broken");
+    }
+    d.refresh();
+    assert_eq!(d.read(&[], 1)["failed"].as_array().unwrap().len(), 2);
+    for file in ["a.png", "b.png"] {
+        let path = d.archive().join(file);
+        let before = fs::metadata(&path).unwrap().modified().unwrap();
+        d.doc(file, PNG, b"usable");
+        fs::File::open(&path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(before))
+            .unwrap();
+    }
+    let retry = d.read(&["--retry"], 0);
+    assert_eq!(retry["read"], 1);
+    assert_eq!(retry["already_read"], 1);
+    assert_eq!(d.text("a.png")["text"], "usable");
+    assert_eq!(d.text("b.png")["text"], "usable");
 }
 
 #[test]
@@ -178,7 +276,7 @@ fn waits_to_save_during_continuous_searches_without_repeating_recognition() {
 }
 
 #[test]
-fn text_search_and_status_wait_for_short_writer_lock() {
+fn readers_and_writers_wait_for_short_writer_lock() {
     let d = Docs::new();
     d.doc("scan.png", PNG, b"legible");
     d.refresh();
@@ -190,6 +288,7 @@ fn text_search_and_status_wait_for_short_writer_lock() {
             ("text", &["scan.png"][..]),
             ("search", &["legible"][..]),
             ("status", &[][..]),
+            ("refresh", &[][..]),
         ] {
             let d = &d;
             scope.spawn(move || success(d.cli(command).args(args).output().unwrap()));

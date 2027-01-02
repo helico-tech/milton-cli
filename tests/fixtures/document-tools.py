@@ -36,15 +36,16 @@ def main(root, program, *args):
             return 1
     if b'timeout' in data:
         time.sleep(40)
+    if (root / 'blank-pdf').exists() and program in ('pdftotext', 'tesseract'):
+        return 0
     if program == 'pdftotext':
         assert args == ('-q', '-enc', 'UTF-8', '-', '-') and b'%PDF-' in data[:1024]
-        if data.endswith(b'password') and not (root / 'fixed').exists():
+        if ((root / 'pdf-text-fails').exists()
+                or (data.endswith(b'password') and not (root / 'fixed').exists())):
             print('SECRET pdf diagnostic', file=sys.stderr)
             print('SECRET partial stdout')
             return 1
         pages = data[data.index(b'%PDF-'):].partition(b'\n')[2]
-        if pages == b'501-scans':
-            pages = b'\f' * 501
         sys.stdout.buffer.write(pages)
     elif program == 'pdftoppm':
         page = args[4]

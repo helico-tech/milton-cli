@@ -181,15 +181,11 @@ fn initialization_boundaries() {
             } else {
                 &[]
             };
-            for operation in [init_index, refresh_index, rebuild_index] {
-                let result = assert_released(acquired, || operation(workspace, binding, state));
+            // Check each kind of guard once; commands retry it on Busy.
+            for writer in [false, true] {
+                let result = assert_released(acquired, || guard(workspace, binding, state, writer));
                 assert!(matches!(result, Err(IndexError::Busy)));
             }
-            // Check one read-guard attempt; search and status retry this guard on Busy.
-            let result = assert_released(acquired, || guard(workspace, binding, state, false));
-            assert!(matches!(result, Err(IndexError::Busy)));
-            let result = assert_released(acquired, || recover_index(workspace, binding, state));
-            assert!(matches!(result, Err(IndexError::Busy)));
             println!("CHECKED {stage}");
             return;
         }

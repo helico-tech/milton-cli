@@ -4,6 +4,7 @@ use std::{
     io::Read,
     os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::Path,
+    time::{Duration, Instant},
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -30,6 +31,24 @@ impl std::fmt::Display for VerificationError {
     }
 }
 impl std::error::Error for VerificationError {}
+
+pub(crate) const LOCK_WAIT: Duration = Duration::from_secs(2);
+
+pub(crate) fn wait_for_lock<T, E>(
+    wait: Duration,
+    mut attempt: impl FnMut() -> Result<T, E>,
+    busy: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match attempt() {
+            Err(error) if busy(&error) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => return result,
+        }
+    }
+}
 
 pub(crate) struct DirectoryLock {
     pub dir: File,

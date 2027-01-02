@@ -576,7 +576,7 @@ fn error(output: std::process::Output, expected: &str) {
 }
 
 #[test]
-fn competing_cli_fails_fast_before_creating_state() {
+fn competing_cli_times_out_without_writing_but_waits_for_brief_contention() {
     use std::process::Stdio;
     let f = fixture();
     let mut inherited = Vec::new();
@@ -584,15 +584,26 @@ fn competing_cli_fails_fast_before_creating_state() {
         let guard = fs::File::open(dir).unwrap();
         guard.try_lock().unwrap();
         inherited.push(guard.try_clone().unwrap());
+        let started = std::time::Instant::now();
         let result = watched(
             f.cli("init").stdout(Stdio::piped()).stderr(Stdio::piped()),
             |_| {},
         );
         error(result, "index_busy");
+        assert!(started.elapsed() >= std::time::Duration::from_secs(2));
         assert_eq!(fs::read_dir(&f.state).unwrap().count(), 0);
         guard.unlock().unwrap();
     }
-    f.init().unwrap();
+    let lock = fs::File::open(&f.state).unwrap();
+    lock.try_lock().unwrap();
+    let out = watched(
+        f.cli("init").stdout(Stdio::piped()).stderr(Stdio::piped()),
+        |_| {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            lock.unlock().unwrap();
+        },
+    );
+    assert!(out.status.success(), "{out:?}");
     let before = f.snapshot();
     for dir in [&f.workspace, &f.state] {
         let guard = fs::File::open(dir).unwrap();

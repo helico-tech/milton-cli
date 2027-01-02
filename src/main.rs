@@ -660,7 +660,7 @@ fn print_document_read(cli: &Cli, p: &IndexPaths, retry: bool) -> Result<()> {
                     entry.reason
                 )?;
                 if !entry.failed_pages.is_empty() {
-                    write!(out, " (failed pages: {:?})", entry.failed_pages)?;
+                    write!(out, " (failed pages: {})", page_ranges(&entry.failed_pages))?;
                 }
                 writeln!(out)?;
             }
@@ -684,6 +684,25 @@ fn print_document_read(cli: &Cli, p: &IndexPaths, retry: bool) -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn page_ranges(mut pages: &[usize]) -> String {
+    let mut ranges = Vec::new();
+    while let Some((&start, rest)) = pages.split_first() {
+        let run = rest
+            .iter()
+            .zip(pages)
+            .take_while(|(next, prior)| prior.checked_add(1) == Some(**next))
+            .count();
+        let end = pages[run];
+        ranges.push(if start == end {
+            start.to_string()
+        } else {
+            format!("{start}–{end}")
+        });
+        pages = &rest[run..];
+    }
+    ranges.join(", ")
 }
 
 fn print_document_text(out: &mut impl Write, text: &str) -> io::Result<()> {
@@ -781,6 +800,12 @@ fn run(cli: &Cli) -> Result<()> {
                     )?;
                     if cli.json {
                         return print_evidence(cli, report);
+                    }
+                    if !report.failed_pages.is_empty() {
+                        eprintln!(
+                            "Missing recognition on pages: {}",
+                            page_ranges(&report.failed_pages)
+                        );
                     }
                     write_report(cli, |out| print_document_text(out, &report.text));
                     return Ok(());

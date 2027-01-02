@@ -276,7 +276,6 @@ fn failures_do_not_leak_diagnostics_and_only_retry_on_request() {
     d.doc("password.pdf", PDF, b"password");
     d.doc("broken.jpeg", JPEG, b"broken");
     d.doc("oversized-output.png", PNG, b"huge");
-    d.doc("too-many.pdf", PDF, b"501-scans");
     let mut tiff = b"MM\0*\0\0\0\x08".to_vec();
     for i in 1_u32..=501 {
         tiff.extend_from_slice(&[0, 0]);
@@ -300,7 +299,6 @@ fn failures_do_not_leak_diagnostics_and_only_retry_on_request() {
         ("password.pdf", "pdf_unreadable"),
         ("broken.jpeg", "recognition_failed"),
         ("oversized-output.png", "output_limit"),
-        ("too-many.pdf", "too_many_pages"),
         ("too-many.tif", "too_many_pages"),
         ("bad-render.pdf", "recognition_failed"),
         (r"list\u{1b}.jpg", "not_this_format"),
@@ -328,7 +326,7 @@ fn failures_do_not_leak_diagnostics_and_only_retry_on_request() {
     }
     assert!(!d.root().join("unrecognised-input").exists());
     d.clear_calls();
-    assert_eq!(d.read(&[], 1)["failed"].as_array().unwrap().len(), 8);
+    assert_eq!(d.read(&[], 1)["failed"].as_array().unwrap().len(), 7);
     assert!(d.calls().is_empty());
     d.toggle("fixed");
     assert_eq!(d.read(&["--retry"], 1)["read"], 2);
