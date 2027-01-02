@@ -213,6 +213,7 @@ impl std::fmt::Display for IndexError {
                 write!(f, "This index was made by {other} development version of Milton. Create a new index with `milton index init` in a separate empty state directory.")
             }
             Self::NotRefreshed => f.write_str("Run `milton index refresh` first."),
+            Self::Source => f.write_str("The archive could not be read completely, or something in it changed meanwhile. Check the drive and run the command again. The last published index is unchanged."),
             Self::Rule(error) => error.fmt(f),
             Self::Verification(error) => error.fmt(f),
             Self::StalePlan => f.write_str("Filing plan is stale. Review a new plan."),
