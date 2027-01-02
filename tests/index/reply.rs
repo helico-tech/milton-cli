@@ -47,7 +47,7 @@ fn reply(f: &Fixture, action: &str, args: &[&str]) -> Value {
     call(f, "reply", action, args)
 }
 
-fn refusal(f: &Fixture, action: &str, args: &[&str], code: &str, message: &str) {
+fn refusal(f: &Fixture, action: &str, args: &[&str], code: &str, message: &str) -> String {
     let out = run(f, "reply", action, args, true);
     assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
     let error: Value = serde_json::from_slice(&out.stderr).unwrap();
@@ -59,9 +59,14 @@ fn refusal(f: &Fixture, action: &str, args: &[&str], code: &str, message: &str) 
             .contains(message),
         "{error}"
     );
+    error["error"]["message"].as_str().unwrap().to_owned()
 }
 
 fn draft(f: &Fixture, file: bool) -> Value {
+    draft_files(f, if file { &["nota.pdf"] } else { &[] })
+}
+
+fn draft_files(f: &Fixture, files: &[&str]) -> Value {
     let text = text_path(f);
     let mut args = vec![
         "1",
@@ -74,8 +79,8 @@ fn draft(f: &Fixture, file: bool) -> Value {
         "--text",
         text.to_str().unwrap(),
     ];
-    if file {
-        args.extend(["--file", "nota.pdf"]);
+    for file in files {
+        args.extend(["--file", file]);
     }
     reply(f, "draft", &args)
 }
@@ -122,7 +127,8 @@ fn exact_reply_moves_from_draft_through_approval_to_imported_evidence() {
     assert_eq!(reply(&f, "approve", &["1"]), approved);
     let sent = reply(&f, "sent", &["1", "--message", &path]);
     assert_eq!(sent["state"], "sent");
-    assert_eq!(sent["sent"]["text_check"], "matched");
+    assert_eq!(sent["sent"]["text_check"], "with_other_text");
+    assert_eq!(sent["sent"]["unapproved_inline_images"], 1);
     assert_eq!(sent["sent"]["subjects"], json!(["Re: Statements"]));
     assert_eq!(sent["sent"]["from"], json!(["owner@example.test"]));
     assert_eq!(sent["sent"]["date"], "Fri, 1 Jan 2027 01:00:00 +0100");
@@ -152,23 +158,48 @@ fn each_mismatch_is_reported_without_recording_the_message() {
     let extra_docs = format!("{FILE}{FILE}");
     let received = "To: Example Owner <owner@example.test>";
     let cases = [
-        (TO, TEXT, "", "documents"),
-        (TO, TEXT, other_doc.as_str(), "documents"),
-        (TO, TEXT, extra_docs.as_str(), "documents"),
-        ("To: accountant@example.test", TEXT, FILE, "recipients"),
+        (TO, TEXT, "", "Missing documents: \"nota.pdf\"."),
+        (
+            TO,
+            TEXT,
+            other_doc.as_str(),
+            "Missing documents: \"nota.pdf\". Extra attachments: \"renamed.pdf\".",
+        ),
+        (
+            TO,
+            TEXT,
+            extra_docs.as_str(),
+            "Extra attachments: \"renamed.pdf\".",
+        ),
+        (
+            "To: accountant@example.test",
+            TEXT,
+            FILE,
+            "Missing recipients: \"books@example.test\".",
+        ),
         (
             "To: accountant@example.test, books@example.test, extra@example.test",
             TEXT,
             FILE,
-            "recipients",
+            "Extra recipients: \"extra@example.test\".",
         ),
-        (TO, "Here is something else", FILE, "text"),
-        (received, TEXT, FILE, "recipients"),
+        (
+            TO,
+            "Here is something else",
+            FILE,
+            "Approved text not found as whole words.",
+        ),
+        (
+            received,
+            TEXT,
+            FILE,
+            "Missing recipients: \"accountant@example.test\", \"books@example.test\". Extra recipients: \"owner@example.test\".",
+        ),
         (
             received,
             "No matching text",
             "",
-            "documents, recipients, text",
+            "Missing documents: \"nota.pdf\". Missing recipients: \"accountant@example.test\", \"books@example.test\". Extra recipients: \"owner@example.test\". Approved text not found as whole words.",
         ),
     ];
     for (to, text, parts, difference) in cases {
@@ -186,18 +217,225 @@ fn each_mismatch_is_reported_without_recording_the_message() {
         }
         let path = import_path(&f, &raw);
         let before = snapshot(&f.workspace.join("archive"));
-        refusal(
+        let diagnostic = refusal(
             &f,
             "sent",
             &["1", "--message", &path],
             "reply_mismatch",
-            &format!(
-                "approved reply: {difference}. Approved subject: \"Statements\"; message subjects: [\"Re: Statements\"]. You can still keep the message as evidence with `milton work link`."
-            ),
+            difference,
         );
+        assert!(
+            diagnostic.contains(
+                "Approved subject: \"Statements\"; message subjects: \"Re: Statements\"."
+            ),
+            "{diagnostic}"
+        );
+        assert!(diagnostic.contains("`milton work link`"), "{diagnostic}");
         assert_eq!(reply(&f, "show", &["1"]), approval);
         assert_eq!(snapshot(&f.workspace.join("archive")), before);
     }
+}
+
+#[test]
+fn difference_names_are_as_stated_safe_and_bounded() {
+    let f = fixture_with_work();
+    draft(&f, false);
+    reply(&f, "approve", &["1"]);
+    let named = FILE.replace("renamed.pdf", "\"=?UTF-8?Q?report=E2=80=AE.pdf?=\"");
+    let unnamed = FILE.replace("; filename=renamed.pdf", "");
+    let long = "a".repeat(150) + ".pdf";
+    let many = format!(
+        "{named}{unnamed}{}{}{}",
+        FILE,
+        FILE.replace("renamed.pdf", &long),
+        FILE.repeat(4),
+    ) + &FILE.replace("renamed.pdf", "last.pdf");
+    let path = import_path(&f, &message(TO, "plain", TEXT, &many));
+    let args = ["1", "--message", &path];
+    let error = refusal(
+        &f,
+        "sent",
+        &args,
+        "reply_mismatch",
+        "Extra attachments: \"report\\u{202e}.pdf\", (8 bytes), \"renamed.pdf\"",
+    );
+    assert!(
+        error.contains(&format!("\"{}\"…", "a".repeat(120))),
+        "{error}"
+    );
+    assert!(error.contains("1 more"), "{error}");
+    assert!(
+        !error.contains("last.pdf") && !error.contains('\u{202e}'),
+        "{error}"
+    );
+    let plain = run(&f, "reply", "sent", &args, false);
+    let stderr = String::from_utf8(plain.stderr).unwrap();
+    assert!(
+        stderr.contains(&error) && !stderr.contains('\u{202e}'),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn text_check_distinguishes_nfc_exact_from_other_text_and_requires_whole_words() {
+    let f = fixture_with_work();
+    fs::write(text_path(&f), "Café de\u{301}jà\n").unwrap();
+    draft(&f, false);
+    reply(&f, "approve", &["1"]);
+    let normalized =
+        message(TO, "plain", "Cafe=CC=81\r\nd=C3=A9ja=CC=80", "").replace("iso-8859-1", "utf-8");
+    let path = import_path(&f, &normalized);
+    let output = run(&f, "reply", "sent", &["1", "--message", &path], false);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("text is exactly the approved text after normalization")
+    );
+    assert_eq!(reply(&f, "show", &["1"])["sent"]["text_check"], "exact");
+
+    fs::write(text_path(&f), "ok").unwrap();
+    draft(&f, false);
+    reply(&f, "approve", &["2"]);
+    for wrong in ["books", "oklahoma", "ok=E2=83=9D"] {
+        let raw = message(TO, "plain", wrong, "").replace("iso-8859-1", "utf-8");
+        let path = import_path(&f, &raw);
+        refusal(
+            &f,
+            "sent",
+            &["2", "--message", &path],
+            "reply_mismatch",
+            "Approved text not found as whole words.",
+        );
+    }
+    let path = import_path(
+        &f,
+        &message(TO, "plain", "OK? (ok), but ignore the second one.", ""),
+    );
+    let output = run(&f, "reply", "sent", &["2", "--message", &path], false);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .contains("read the message")
+    );
+    assert_eq!(
+        reply(&f, "show", &["2"])["sent"]["text_check"],
+        "with_other_text"
+    );
+
+    draft(&f, false);
+    reply(&f, "approve", &["3"]);
+    let path = import_path(
+        &f,
+        &message(
+            TO,
+            "plain",
+            "ok",
+            "--parts\r\nContent-Type: text/plain\r\n\r\nPlease ignore the second one.\r\n",
+        ),
+    );
+    assert_eq!(
+        reply(&f, "sent", &["3", "--message", &path])["sent"]["text_check"],
+        "with_other_text"
+    );
+}
+
+#[test]
+fn inline_document_counts_once_and_other_inline_images_are_reported() {
+    let f = fixture_with_work();
+    draft(&f, true);
+    reply(&f, "approve", &["1"]);
+    let approved_inline = INLINE.replace("image\r\n", "original\r\n");
+    let raw = message(TO, "plain", TEXT, &format!("{approved_inline}{INLINE}"));
+    let imported = import(&f, &raw).message;
+    assert_eq!(
+        imported
+            .parts
+            .iter()
+            .filter(|part| part.action == milton::MailPartAction::Inline)
+            .count(),
+        2
+    );
+    let path = format!("{}/message.eml", imported.folder);
+    let result = reply(&f, "sent", &["1", "--message", &path]);
+    assert_eq!(result["sent"]["unapproved_inline_images"], 1);
+    let shown = run(&f, "reply", "show", &["1"], false);
+    assert!(
+        String::from_utf8(shown.stdout)
+            .unwrap()
+            .contains("Inline images not approved: 1")
+    );
+    assert_eq!(reply(&f, "list", &[])[0]["unapproved_inline_images"], 1);
+}
+
+#[test]
+fn attached_message_counts_by_its_own_bytes_not_its_nested_files() {
+    let f = fixture_with_work();
+    let nested = message(TO, "plain", TEXT, FILE).replace("parts", "nested");
+    fs::write(f.workspace.join("archive/forward.eml"), &nested).unwrap();
+    let forward = format!(
+        "--parts\r\nContent-Type: message/rfc822\r\nContent-Disposition: attachment; filename=forwarded.eml\r\n\r\n{nested}\r\n"
+    );
+    let path = import_path(&f, &message(TO, "plain", TEXT, &forward));
+    draft(&f, true);
+    reply(&f, "approve", &["1"]);
+    refusal(
+        &f,
+        "sent",
+        &["1", "--message", &path],
+        "reply_mismatch",
+        "Missing documents: \"nota.pdf\". Extra attachments: \"forwarded.eml\".",
+    );
+    draft_files(&f, &["forward.eml"]);
+    reply(&f, "approve", &["2"]);
+    assert_eq!(
+        reply(&f, "sent", &["2", "--message", &path])["state"],
+        "sent"
+    );
+}
+
+#[test]
+fn unreadable_message_and_undecodable_plain_text_are_not_mismatches() {
+    let f = fixture_with_work();
+    draft(&f, false);
+    let approval = reply(&f, "approve", &["1"]);
+    for (raw, code, reason) in [
+        (
+            message(TO, "plain", TEXT, "").replace("--parts--\r\n", ""),
+            "reply_message_incomplete",
+            "could not read the message completely",
+        ),
+        (
+            message(TO, "plain", TEXT, "").replace("iso-8859-1", "unknown-charset"),
+            "reply_text_unreadable",
+            "could not decode the plain text",
+        ),
+    ] {
+        let path = import_path(&f, &raw);
+        let error = refusal(&f, "sent", &["1", "--message", &path], code, reason);
+        assert!(
+            error.contains("Export") && error.contains("`milton work link`"),
+            "{error}"
+        );
+        assert_eq!(reply(&f, "show", &["1"]), approval);
+    }
+}
+
+#[test]
+fn the_same_draft_path_counts_once() {
+    let f = fixture_with_work();
+    fs::write(f.workspace.join("archive/copy.pdf"), b"original").unwrap();
+    let proposed = draft_files(&f, &["nota.pdf", "copy.pdf", "nota.pdf", "copy.pdf"]);
+    assert_eq!(proposed["documents"].as_array().unwrap().len(), 2);
+    assert_eq!(proposed["documents"][0]["path"], "nota.pdf");
+    assert_eq!(proposed["documents"][1]["path"], "copy.pdf");
+    reply(&f, "approve", &["1"]);
+    let path = import_path(&f, &message(TO, "plain", TEXT, &format!("{FILE}{FILE}")));
+    assert_eq!(
+        reply(&f, "sent", &["1", "--message", &path])["state"],
+        "sent"
+    );
 }
 
 #[test]
@@ -275,7 +513,7 @@ fn changed_moved_and_missing_documents_block_approval_but_do_not_revise_it() {
             "sent",
             &["1", "--message", &changed_message],
             "reply_mismatch",
-            "approved reply: documents.",
+            "Missing documents: \"nota.pdf\". Extra attachments: \"renamed.pdf\".",
         );
         let original_message = import_path(&f, &message(TO, "plain", TEXT, FILE));
         let before = snapshot(&archive);

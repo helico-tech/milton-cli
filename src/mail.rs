@@ -188,6 +188,12 @@ pub(crate) enum Separation {
     Embedded,
 }
 
+fn forwarded(part: &MessagePart<'_>) -> bool {
+    part.is_message()
+        || part.is_content_type("message", "rfc822")
+        || part.is_content_type("message", "global")
+}
+
 fn separation(part: &MessagePart<'_>, container: bool) -> Separation {
     if container {
         return Separation::Embedded;
@@ -304,9 +310,7 @@ impl MailInspection {
         let ct = part.content_type();
         let media = ct.as_ref().map(|ct| ct.ctype());
         let multipart = media.is_some_and(|ty| ty.eq_ignore_ascii_case("multipart"));
-        let forwarded = part.is_message()
-            || part.is_content_type("message", "rfc822")
-            || part.is_content_type("message", "global");
+        let forwarded = forwarded(&part);
         let first_problem = self.problems.len();
         let mut problem = |kind| {
             self.problems.push(MailProblem {
@@ -445,26 +449,52 @@ impl MailInspection {
     }
 }
 
-pub(crate) fn reply_bodies(message: &Message<'_>, mut plain: impl FnMut(&str)) -> (bool, bool) {
-    let mut has_plain = false;
+pub(crate) struct ReplyAttachment<'a> {
+    pub name: Option<&'a str>,
+    pub bytes: MailBytes,
+    pub inline: bool,
+}
+
+pub(crate) enum ReplyPartError {
+    Incomplete,
+    UnreadableText,
+}
+
+/// The top-level MIME tree does not include the contents of attached messages.
+pub(crate) fn reply_parts<'a>(
+    message: &'a Message<'_>,
+    mut plain: impl FnMut(&str),
+) -> Result<(Vec<ReplyAttachment<'a>>, bool), ReplyPartError> {
+    let mut attachments = Vec::new();
     let mut has_html = false;
-    for part in message.parts() {
-        if !matches!(separation(&part, false), Separation::Embedded) {
-            continue;
-        }
-        if part.in_text_body()
+    for part in message.root().parts() {
+        let kind = if forwarded(&part) {
+            Separation::File
+        } else {
+            separation(&part, part.is_multipart())
+        };
+        if !matches!(kind, Separation::Embedded) {
+            let bytes = decoded(&part, false).map_err(|_| ReplyPartError::Incomplete)?;
+            attachments.push(ReplyAttachment {
+                name: part
+                    .attachment_name()
+                    .filter(|name| !name.trim().is_empty()),
+                bytes: MailBytes::of(&bytes),
+                inline: matches!(kind, Separation::InlineImage),
+            });
+        } else if part.in_text_body()
             && (part.content_type().is_none() || part.is_content_type("text", "plain"))
         {
-            has_plain = true;
-            if let Some((text, problems)) = part.text_checked()
-                && problems.is_empty()
-            {
-                plain(&text);
+            let (text, problems) = part.text_checked().ok_or(ReplyPartError::UnreadableText)?;
+            if !problems.is_empty() {
+                return Err(ReplyPartError::UnreadableText);
             }
+            plain(&text);
+        } else {
+            has_html |= part.in_html_body() && part.is_content_type("text", "html");
         }
-        has_html |= part.in_html_body() && part.is_content_type("text", "html");
     }
-    (has_plain, has_html)
+    Ok((attachments, has_html))
 }
 
 fn intact_headers(part: &MessagePart<'_>) -> bool {

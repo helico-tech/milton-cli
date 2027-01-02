@@ -140,23 +140,39 @@ fn checked<T>(cli: &Cli, result: Result<T, IndexError>) -> T {
     );
 }
 
-const HTML_ONLY: &str = "text not compared (HTML only)";
+fn text_result(check: ReplyTextCheck) -> &'static str {
+    match check {
+        ReplyTextCheck::Exact => "plain text is exactly the approved text after normalization",
+        ReplyTextCheck::WithOtherText => {
+            "plain text contains the approved text and other text; read the message"
+        }
+        ReplyTextCheck::HtmlOnly => "text not compared (HTML only)",
+        ReplyTextCheck::LegacySubstring => {
+            "text checked only as a substring under earlier rules; read the message"
+        }
+    }
+}
 
 pub(super) fn summary_line(out: &mut impl Write, reply: &ReplySummary) -> io::Result<()> {
-    writeln!(
+    write!(
         out,
-        "Reply #{} for work #{}: {}{} — {}{}",
+        "Reply #{} for work #{}: {}{} — {}",
         reply.number,
         reply.work_number,
         reply.state.as_str(),
         if reply.newest { " (newest)" } else { "" },
         path_text(&reply.subject),
-        if reply.text_check == Some(ReplyTextCheck::HtmlOnly) {
-            " — text not compared (HTML only)"
-        } else {
-            ""
-        }
-    )
+    )?;
+    if let Some(check) = reply
+        .text_check
+        .filter(|check| *check != ReplyTextCheck::Exact)
+    {
+        write!(out, " — {}", text_result(check))?;
+    }
+    if let Some(count) = reply.unapproved_inline_images.filter(|&count| count > 0) {
+        write!(out, " — inline images not approved: {count}")?;
+    }
+    writeln!(out)
 }
 
 fn detail(out: &mut impl Write, reply: ReplyReport) -> io::Result<()> {
@@ -201,14 +217,20 @@ fn detail(out: &mut impl Write, reply: ReplyReport) -> io::Result<()> {
             msg.bytes.size,
             msg.bytes.sha256
         )?;
-        writeln!(
-            out,
-            "  Documents and recipients match; {}.",
-            match msg.text_check {
-                ReplyTextCheck::Matched => "text matches",
-                ReplyTextCheck::HtmlOnly => HTML_ONLY,
-            }
-        )?;
+        if let Some(count) = msg.unapproved_inline_images {
+            writeln!(
+                out,
+                "  Documents and recipients match; {}.",
+                text_result(msg.text_check)
+            )?;
+            writeln!(out, "  Inline images not approved: {count}.")?;
+        } else {
+            writeln!(
+                out,
+                "  Recorded under earlier attachment rules; {}.",
+                text_result(msg.text_check)
+            )?;
+        }
         if msg.subjects != [content.subject.as_str()] {
             writeln!(out, "  Approved subject: {}", path_text(&content.subject))?;
             writeln!(

@@ -124,7 +124,8 @@ done
 grep -Eq '^Drafted: .+Z$' "$tmp/work-output"
 grep -Eq '^Approved: .+Z$' "$tmp/work-output"
 grep -Eq '^Sent recorded: .+Z$' "$tmp/work-output"
-grep -Fxq '  Documents and recipients match; text matches.' "$tmp/work-output"
+grep -Fxq '  Documents and recipients match; plain text is exactly the approved text after normalization.' "$tmp/work-output"
+grep -Fxq '  Inline images not approved: 0.' "$tmp/work-output"
 grep -Fxq '  From (as stated): ["owner@example.test"]' "$tmp/work-output"
 grep -Fxq '  Date (as stated): "Fri, 01 Jan 2027 00:00:00 +0000"' "$tmp/work-output"
 

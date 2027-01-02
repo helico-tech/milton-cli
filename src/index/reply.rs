@@ -2,11 +2,17 @@ use super::{
     IndexError, Result, StoreMode, commit_checkpoint, mail_intake, with_checked_store, with_store,
     work,
 };
-use crate::{MailBytes, MailPartAction, mail, storage};
+use crate::{MailBytes, mail, storage};
 use mail_parser::{HeaderForm, HeaderName};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, io::Read, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    io::Read,
+    path::Path,
+};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 pub(super) const MIGRATION: &str = "
     CREATE TABLE reply_drafts (
@@ -76,8 +82,11 @@ impl ReplyState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReplyTextCheck {
-    Matched,
+    Exact,
+    WithOtherText,
     HtmlOnly,
+    #[serde(alias = "matched")]
+    LegacySubstring,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -89,6 +98,9 @@ pub struct ReplyMessage {
     pub from: Vec<String>,
     pub date: Option<String>,
     pub text_check: ReplyTextCheck,
+    /// Absent in older evidence, which did not count unapproved inline images.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unapproved_inline_images: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -119,43 +131,98 @@ pub struct ReplySummary {
     pub state: ReplyState,
     pub subject: String,
     pub text_check: Option<ReplyTextCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unapproved_inline_images: Option<usize>,
 }
 
 #[derive(Debug)]
 pub struct ReplyMismatch {
-    pub documents_differ: bool,
-    pub recipients_differ: bool,
-    pub text_differs: bool,
-    pub html_only: bool,
+    pub missing_documents: Vec<String>,
+    pub extra_attachments: Vec<ExtraAttachment>,
+    pub missing_recipients: Vec<String>,
+    pub extra_recipients: Vec<String>,
+    pub unreadable_recipients: bool,
+    pub text_check: Option<ReplyTextCheck>,
     pub approved_subject: String,
     pub message_subjects: Vec<String>,
 }
 
-impl std::fmt::Display for ReplyMismatch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let fields = [
-            (self.documents_differ, "documents"),
-            (self.recipients_differ, "recipients"),
-            (self.text_differs, "text"),
-        ];
-        let differences: Vec<_> = fields
-            .into_iter()
-            .filter_map(|(differs, field)| differs.then_some(field))
-            .collect();
-        write!(
-            f,
-            "Message does not match the approved reply: {}.",
-            differences.join(", ")
-        )?;
+#[derive(Debug)]
+pub struct ExtraAttachment {
+    pub name: Option<String>,
+    pub size: usize,
+}
+
+fn short_name(name: &str) -> String {
+    let mut chars = name.chars();
+    let prefix: String = chars.by_ref().take(120).collect();
+    format!(
+        "{prefix:?}{}",
+        if chars.next().is_some() { "…" } else { "" }
+    )
+}
+
+fn names<T>(
+    f: &mut fmt::Formatter<'_>,
+    items: &[T],
+    label: &str,
+    render: impl Fn(&T) -> String,
+) -> fmt::Result {
+    const LIMIT: usize = 8;
+    if !items.is_empty() {
+        let shown = items
+            .iter()
+            .take(LIMIT)
+            .map(render)
+            .collect::<Vec<_>>()
+            .join(", ");
+        write!(f, " {label}: {shown}")?;
+        if items.len() > LIMIT {
+            write!(f, " ({} more)", items.len() - LIMIT)?;
+        }
+        f.write_str(".")?;
+    }
+    Ok(())
+}
+
+impl fmt::Display for ReplyMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Message does not match the approved reply.")?;
+        names(f, &self.missing_documents, "Missing documents", |name| {
+            short_name(name)
+        })?;
+        names(f, &self.extra_attachments, "Extra attachments", |part| {
+            part.name
+                .as_deref()
+                .map_or_else(|| format!("({} bytes)", part.size), short_name)
+        })?;
+        names(f, &self.missing_recipients, "Missing recipients", |name| {
+            short_name(name)
+        })?;
+        names(f, &self.extra_recipients, "Extra recipients", |name| {
+            short_name(name)
+        })?;
+        if self.unreadable_recipients {
+            f.write_str(" Some To or Cc addresses could not be read.")?;
+        }
+        match self.text_check {
+            None => f.write_str(" Approved text not found as whole words.")?,
+            Some(ReplyTextCheck::HtmlOnly) => f.write_str(" Text was not compared (HTML only).")?,
+            _ => (),
+        }
         if self.message_subjects != [self.approved_subject.as_str()] {
             write!(
                 f,
-                " Approved subject: {:?}; message subjects: {:?}.",
-                self.approved_subject, self.message_subjects
+                " Approved subject: {};",
+                short_name(&self.approved_subject)
             )?;
-        }
-        if self.html_only {
-            f.write_str(" Text was not compared (HTML only).")?;
+            if self.message_subjects.is_empty() {
+                f.write_str(" message subject missing.")?;
+            } else {
+                names(f, &self.message_subjects, "message subjects", |name| {
+                    short_name(name)
+                })?;
+            }
         }
         f.write_str(" You can still keep the message as evidence with `milton work link`.")
     }
@@ -292,6 +359,7 @@ pub fn draft_reply(
         "reply_draft_commit",
         |db, verified| {
             let version: u32 = db.query_row("SELECT version FROM work_versions WHERE number=? ORDER BY version DESC LIMIT 1", [work_number], |r| r.get(0)).optional()?.ok_or(IndexError::WorkNotFound)?;
+            let mut seen = BTreeSet::new();
             let content = ReplyContent {
                 recipients: draft.recipients.to_vec(),
                 subject: draft.subject.into(),
@@ -299,6 +367,7 @@ pub fn draft_reply(
                 documents: draft
                     .files
                     .iter()
+                    .filter(|path| seen.insert(path.as_os_str()))
                     .map(|path| observe(verified, path))
                     .collect::<Result<_>>()?,
             };
@@ -342,14 +411,21 @@ pub fn approve_reply(
     )
 }
 
-fn same_addresses(expected: &[String], actual: &[String]) -> bool {
-    let fold = |addresses: &[String]| {
-        addresses
-            .iter()
-            .map(|address| address.to_lowercase())
-            .collect::<BTreeSet<_>>()
-    };
-    fold(expected) == fold(actual)
+fn address_set(addresses: &[String]) -> BTreeMap<String, &str> {
+    addresses
+        .iter()
+        .map(|address| (address.to_lowercase(), address.as_str()))
+        .collect()
+}
+
+fn address_difference(
+    left: &BTreeMap<String, &str>,
+    right: &BTreeMap<String, &str>,
+) -> Vec<String> {
+    left.iter()
+        .filter(|(key, _)| !right.contains_key(*key))
+        .map(|(_, address)| (*address).to_owned())
+        .collect()
 }
 
 fn normalized_text(text: &str) -> String {
@@ -358,9 +434,23 @@ fn normalized_text(text: &str) -> String {
         if !normalized.is_empty() {
             normalized.push(' ');
         }
-        normalized.push_str(word);
+        normalized.extend(word.nfc());
     }
     normalized
+}
+
+fn contains_words(text: &str, approved: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_' || is_combining_mark(c);
+    let starts_word = approved.chars().next().is_some_and(word);
+    let ends_word = approved.chars().next_back().is_some_and(word);
+    text.match_indices(approved).any(|(start, _)| {
+        (!starts_word || !text[..start].chars().next_back().is_some_and(word))
+            && (!ends_word
+                || !text[start + approved.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(word))
+    })
 }
 
 fn compare(
@@ -370,7 +460,10 @@ fn compare(
     path: String,
     bytes: MailBytes,
 ) -> Result<ReplyMessage> {
-    let message = mail::parse(raw)?;
+    if !imported.problems.is_empty() {
+        return Err(IndexError::ReplyMessageIncomplete);
+    }
+    let message = mail::parse(raw).map_err(|_| IndexError::ReplyMessageIncomplete)?;
     let mut subjects = Vec::new();
     let mut to = Vec::new();
     let mut from = Vec::new();
@@ -415,44 +508,78 @@ fn compare(
             _ => (),
         }
     }
-    let mut expected = reply
-        .documents
-        .iter()
-        .map(|doc| (doc.size, doc.sha256.as_str()))
-        .collect::<Vec<_>>();
-    let mut actual = Vec::new();
-    for part in &imported.parts {
-        if matches!(part.action, MailPartAction::Saved | MailPartAction::Reused) {
-            let bytes = part.decoded.as_ref().ok_or(IndexError::Database)?;
-            actual.push((bytes.size as i64, bytes.sha256.as_str()));
+    let approved = normalized_text(&reply.text);
+    let (mut plain_parts, mut nonempty_parts, mut exact, mut contained) = (0, 0, false, false);
+    let (mut attachments, html) = mail::reply_parts(&message, |body| {
+        let body = normalized_text(body);
+        plain_parts += 1;
+        nonempty_parts += usize::from(!body.is_empty());
+        exact |= body == approved;
+        contained |= contains_words(&body, &approved);
+    })
+    .map_err(|error| match error {
+        mail::ReplyPartError::Incomplete => IndexError::ReplyMessageIncomplete,
+        mail::ReplyPartError::UnreadableText => IndexError::ReplyTextUnreadable,
+    })?;
+    let text_check = if exact && nonempty_parts == 1 {
+        Some(ReplyTextCheck::Exact)
+    } else if exact || contained {
+        Some(ReplyTextCheck::WithOtherText)
+    } else if plain_parts == 0 && html {
+        Some(ReplyTextCheck::HtmlOnly)
+    } else {
+        None
+    };
+
+    let mut missing: Vec<_> = reply.documents.iter().collect();
+    let mut extra_attachments = Vec::new();
+    let mut unapproved_inline_images = 0;
+    // Consume ordinary attachments first; an inline image only fills a missing document.
+    attachments.sort_by_key(|part| part.inline);
+    for part in attachments {
+        if let Some(position) = missing
+            .iter()
+            .position(|doc| doc.size == part.bytes.size as i64 && doc.sha256 == part.bytes.sha256)
+        {
+            missing.remove(position);
+        } else if part.inline {
+            unapproved_inline_images += 1;
+        } else {
+            extra_attachments.push(ExtraAttachment {
+                name: part.name.map(str::to_owned),
+                size: part.bytes.size,
+            });
         }
     }
-    expected.sort_unstable();
-    actual.sort_unstable();
-    let normalized = normalized_text(&reply.text);
-    let mut matched = false;
-    let (plain, html) = mail::reply_bodies(&message, |body| {
-        matched = matched || normalized_text(body).contains(&normalized);
-    });
-    let html_only = !plain && html;
-    // An incomplete MIME tree cannot establish that no attachments are missing or extra.
-    let documents_differ = actual != expected || !imported.problems.is_empty();
-    let recipients_differ = bad_recipients || !same_addresses(&reply.recipients, &to);
-    let text_differs = !matched && !html_only;
-    if documents_differ || recipients_differ || text_differs {
-        return Err(IndexError::ReplyMismatch(ReplyMismatch {
-            documents_differ,
-            recipients_differ,
-            text_differs,
-            html_only,
-            approved_subject: reply.subject.clone(),
-            message_subjects: subjects,
-        }));
-    }
-    let text_check = if html_only {
-        ReplyTextCheck::HtmlOnly
-    } else {
-        ReplyTextCheck::Matched
+    let expected = address_set(&reply.recipients);
+    let actual = address_set(&to);
+    let missing_recipients = address_difference(&expected, &actual);
+    let extra_recipients = address_difference(&actual, &expected);
+    let text_check = match text_check {
+        Some(check)
+            if missing.is_empty()
+                && extra_attachments.is_empty()
+                && missing_recipients.is_empty()
+                && extra_recipients.is_empty()
+                && !bad_recipients =>
+        {
+            check
+        }
+        _ => {
+            return Err(IndexError::ReplyMismatch(Box::new(ReplyMismatch {
+                missing_documents: missing
+                    .into_iter()
+                    .map(|document| document.path.clone())
+                    .collect(),
+                extra_attachments,
+                missing_recipients,
+                extra_recipients,
+                unreadable_recipients: bad_recipients,
+                text_check,
+                approved_subject: reply.subject.clone(),
+                message_subjects: subjects,
+            })));
+        }
     };
     Ok(ReplyMessage {
         path,
@@ -461,6 +588,7 @@ fn compare(
         from,
         date,
         text_check,
+        unapproved_inline_images: Some(unapproved_inline_images),
     })
 }
 
@@ -584,7 +712,10 @@ pub(super) fn summaries(
             newest: reply.newest,
             state: reply.state,
             subject: c.subject,
-            text_check: reply.sent.map(|sent| sent.message.text_check),
+            text_check: reply.sent.as_ref().map(|sent| sent.message.text_check),
+            unapproved_inline_images: reply
+                .sent
+                .and_then(|sent| sent.message.unapproved_inline_images),
         });
     }
     Ok(replies)
