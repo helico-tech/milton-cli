@@ -15,6 +15,7 @@ pub mod document_text;
 pub mod extraction;
 pub mod filing;
 pub mod intent;
+mod joined_search;
 pub mod mail_intake;
 pub mod reply;
 pub mod scan;
@@ -988,7 +989,7 @@ pub struct ExtractionMatch {
     pub model_sha256: String,
 }
 
-/// Search paths and paired sidecar text for a literal token phrase.
+/// Search paths and paired sidecar text for a token phrase, also joining tokens for digit queries.
 pub fn search_index(
     workspace: &Path,
     binding: &Path,
@@ -1040,6 +1041,17 @@ fn search<T>(
             return Err(IndexError::NotRefreshed);
         }
         let phrase = format!("\"{}\"", query.replace('"', "\"\""));
+        let joined = joined_search::matches(db, version, enriched, query)?;
+        let term_rows = |table, field, source| {
+            let mut ids = format!("SELECT rowid FROM {table} WHERE {field} MATCH ?1");
+            if joined.is_some() {
+                // UNION, not UNION ALL: the existing phrase and the joined phrase can both match.
+                ids += &format!(" UNION SELECT value FROM json_each(?2, '$.{source}')");
+            }
+            ids
+        };
+        let paths = term_rows("terms", "path", "paths");
+        let sidecars = term_rows("terms", "body", "sidecars");
         // A unique root and linear retries allow at most one success per observation.
         let extracted = if enriched && version >= 7 {
             "SELECT row_id, attempt_id, generation, profile, observed_adapter, observed_engine, observed_model
@@ -1050,17 +1062,20 @@ fn search<T>(
             "SELECT NULL,NULL,NULL,NULL,NULL,NULL,NULL WHERE FALSE"
         };
         let documents = if enriched && version >= 14 {
-            "SELECT p.row_id, p.size, p.stamp FROM document_terms
-             JOIN document_content c ON document_terms.rowid=c.id AND c.body IS NOT NULL
-             JOIN document_paths p USING(size,sha256) WHERE document_terms MATCH ?1"
+            let ids = term_rows("document_terms", "document_terms", "documents");
+            format!(
+                "SELECT p.row_id, p.size, p.stamp FROM ({ids}) matched
+             JOIN document_content c ON matched.rowid=c.id AND c.body IS NOT NULL
+             JOIN document_paths p USING(size,sha256)"
+            )
         } else {
-            "SELECT NULL,NULL,NULL WHERE FALSE"
+            "SELECT NULL,NULL,NULL WHERE FALSE".into()
         };
         let mut stmt = db.prepare(&format!(
             "WITH extracted(id, attempt, generation, profile, adapter, engine, model) AS ({extracted}),
              documents(id, size, stamp) AS ({documents}), hits AS (
-                SELECT rowid AS id, 1 AS path_hit, 0 AS text_hit FROM terms WHERE path MATCH ?1
-                UNION ALL SELECT rowid, 0, 1 FROM terms WHERE body MATCH ?1
+                SELECT rowid AS id, 1 AS path_hit, 0 AS text_hit FROM ({paths})
+                UNION ALL SELECT rowid, 0, 1 FROM ({sidecars})
                 UNION ALL SELECT id, 0, 0 FROM extracted
                 UNION ALL SELECT id, 0, 0 FROM documents
             ) SELECT occurrence_id, path, sidecar, max(path_hit), max(text_hit),
@@ -1075,7 +1090,12 @@ fn search<T>(
             0
         };
         let mut withheld = 0;
-        let rows = stmt.query_map([phrase], |r| {
+        let params: &[&dyn rusqlite::ToSql] = if let Some(joined) = &joined {
+            &[&phrase, joined]
+        } else {
+            &[&phrase]
+        };
+        let rows = stmt.query_map(params, |r| {
             let path: String = r.get(1)?;
             let document_text_match = if let Some(size) = r.get(11)? {
                 let stamp = document_text::Stamp {

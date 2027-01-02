@@ -127,10 +127,11 @@ enum Index {
     },
     /// Rebuild search terms from the last refresh without rescanning the archive.
     Rebuild(IndexPaths),
-    /// Search the last refresh for a literal token phrase without changing it.
+    /// Search the last refresh without changing it.
     Search {
         #[command(flatten)]
         paths: IndexPaths,
+        /// Literal token phrase. With a digit, also match whole tokens joined without spaces or punctuation.
         query: String,
     },
 }
