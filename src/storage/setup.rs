@@ -1,7 +1,7 @@
 use super::*;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use rustix::{
-    fs::{Access, Dir, accessat, mkdirat},
+    fs::{Access, Dir, RenameFlags, accessat, mkdirat, renameat_with},
     io::Errno,
 };
 use serde::Serialize;
@@ -15,7 +15,7 @@ use std::{
 
 const MARKER: &str = ".milton-id";
 const CONFIG: &str = "milton.toml";
-const SIGNATURE: &[u8] = b"MSET";
+const FOLDER_HINT: &str = "Use a dedicated workspace parent, for example ~/Paperwork/Archive with ~/Paperwork as the workspace.";
 
 #[derive(Debug, Serialize)]
 pub struct SetupIssue {
@@ -27,6 +27,7 @@ pub struct SetupIssue {
 pub struct StorageSetup {
     pub applied: bool,
     pub already_set_up: bool,
+    pub restores_archive_marker: bool,
     pub workspace: PathBuf,
     pub binding: PathBuf,
     pub state: PathBuf,
@@ -54,6 +55,12 @@ fn data_root() -> Option<PathBuf> {
     Some(home()?.join(".local/share/milton"))
 }
 
+fn binding_file(dir: &File) -> Option<File> {
+    let file = regular(dir, Path::new("binding"))?;
+    crate::index::private(&file).ok()?;
+    Some(file)
+}
+
 /// Resolve omitted CLI paths without creating anything. Explicit paths are returned as supplied.
 pub fn storage_defaults(
     workspace: &Path,
@@ -79,8 +86,7 @@ pub fn storage_defaults(
     let binding = if let Some(path) = binding {
         path.to_owned()
     } else {
-        let file = regular(&folder, Path::new("binding")).ok_or(PrivateStorage)?;
-        crate::index::private(&file).map_err(|_| PrivateStorage)?;
+        binding_file(&folder).ok_or(PrivateStorage)?;
         private.join("binding")
     };
     let state = match (needs_state, state) {
@@ -95,7 +101,7 @@ pub fn storage_defaults(
     Ok((binding, state))
 }
 
-fn entry(dir: &File, name: &str) -> rustix::io::Result<bool> {
+fn exists(dir: &File, name: &str) -> rustix::io::Result<bool> {
     match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(_) => Ok(true),
         Err(Errno::NOENT) => Ok(false),
@@ -103,11 +109,8 @@ fn entry(dir: &File, name: &str) -> rustix::io::Result<bool> {
     }
 }
 
-fn present(dir: Option<&File>, name: &str) -> Result<bool> {
-    let Some(dir) = dir else {
-        return Ok(false);
-    };
-    if !entry(dir, name)? {
+fn present(dir: &File, name: &str) -> Result<bool> {
+    if !exists(dir, name)? {
         return Ok(false);
     }
     ensure!(
@@ -126,19 +129,25 @@ fn writable(dir: &File) -> rustix::io::Result<()> {
     )
 }
 
-// Walk from a trusted open directory. In looking mode stop at the first missing component.
-fn private_tree(path: &Path, workspace: &File, create: bool) -> Result<Option<File>> {
+fn id(dir: &File) -> rustix::io::Result<(u64, u64)> {
+    let stat = fstat(dir)?;
+    #[allow(clippy::unnecessary_cast)] // rustix stat fields have platform-dependent widths.
+    Ok((stat.st_dev as u64, stat.st_ino as u64))
+}
+
+fn private_tree(path: &Path, workspace: (u64, u64), create: bool) -> Result<Option<File>> {
     ensure!(
         path.is_absolute() && !path.components().any(|c| c == Component::ParentDir),
         "use an absolute private data path without '..'"
     );
     let mut dir = File::from(open("/", DIRECTORY, Mode::empty())?);
-    let root = workspace.metadata()?;
     for component in path.components() {
-        let name = match component {
-            Component::RootDir => continue,
-            Component::Normal(name) => name,
-            _ => bail!("use a physical private data path without '..'"),
+        ensure!(
+            id(&dir)? != workspace,
+            "private data must be outside the workspace. {FOLDER_HINT}"
+        );
+        let Component::Normal(name) = component else {
+            continue;
         };
         dir = match openat(&dir, name, DIRECTORY, Mode::empty()) {
             Ok(child) => File::from(child),
@@ -155,110 +164,89 @@ fn private_tree(path: &Path, workspace: &File, create: bool) -> Result<Option<Fi
                 return Err(error).context("the private data path is unsafe or inaccessible");
             }
         };
-        let meta = dir.metadata()?;
-        ensure!(
-            (root.dev(), root.ino()) != (meta.dev(), meta.ino()),
-            "private data must be outside the workspace; check HOME or XDG_DATA_HOME"
-        );
     }
+    ensure!(
+        id(&dir)? != workspace,
+        "private data must be outside the workspace. {FOLDER_HINT}"
+    );
+    crate::index::private(&dir)
+        .context("the Milton data folder must belong to you and be private (mode 0700)")?;
     Ok(Some(dir))
 }
 
-fn read_private<const N: usize>(dir: &File, name: &str) -> Result<[u8; N]> {
-    let file = regular(dir, Path::new(name)).with_context(|| format!("unsafe private {name:?}"))?;
-    crate::index::private(&file)?;
-    fixed(file)
-        .with_context(|| format!("wrong length for private {name:?}; preserve it for review"))
-}
-
-fn put_file(dir: &File, name: &str, bytes: &[u8], exists: bool) -> Result<()> {
-    if exists {
-        // A killed process may have left complete bytes just before syncing them.
-        regular(dir, Path::new(name))
-            .context("a setup file changed before publication")?
-            .sync_all()?;
-        dir.sync_all()?;
-        return Ok(());
-    }
-    let mut file = File::from(
-        openat(
-            dir,
-            name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
-        )
-        .with_context(|| format!("cannot exclusively create {name:?}"))?,
-    );
-    file.write_all(bytes)?;
+fn put_file(dir: &File, name: &str, bytes: &[u8], present: bool) -> Result<()> {
+    let file = if present {
+        regular(dir, Path::new(name)).context("a setup file changed before publication")?
+    } else {
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut file = File::from(
+            openat(dir, name, flags, Mode::from_raw_mode(0o600))
+                .with_context(|| format!("cannot exclusively create {name:?}"))?,
+        );
+        file.write_all(bytes)?;
+        file
+    };
     file.sync_all()?;
     dir.sync_all()?;
     Ok(())
 }
 
-fn random<const N: usize>() -> Result<[u8; N]> {
-    let mut bytes = [0; N];
+fn random_token() -> Result<[u8; 16]> {
+    let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("cannot get random bytes: {e}"))?;
     Ok(bytes)
 }
 
-fn evidence(dir: &File, token: &[u8; 16]) -> Result<[u8; 32]> {
-    let stat = dir.metadata()?;
+fn publish_private(
+    data: &Path,
+    base: &File,
+    key: &str,
+    workspace: (u64, u64),
+    archive: (u64, u64),
+    token: [u8; 16],
+) -> Result<[u8; 16]> {
+    let archive_token = random_token()?;
     ensure!(
-        stat.ino() != 0,
-        "this filesystem does not supply usable inode numbers"
+        archive_token != token,
+        "duplicate random storage tokens; try setup again"
     );
-    let mut bytes = [0; 32];
-    bytes[..8].copy_from_slice(&stat.dev().to_le_bytes());
-    bytes[8..16].copy_from_slice(&stat.ino().to_le_bytes());
-    bytes[16..].copy_from_slice(token);
-    Ok(bytes)
-}
-
-fn setup_children(parent: Option<&File>, allowed: &[&str]) -> Result<()> {
-    if let Some(dir) = parent {
-        crate::index::private(dir)?;
-        for entry in Dir::read_from(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            ensure!(
-                matches!(name.to_bytes(), b"." | b"..")
-                    || allowed
-                        .iter()
-                        .any(|allowed| name.to_bytes() == allowed.as_bytes()),
-                "unexpected private entry {name:?}; preserve it for review"
-            );
-        }
+    let mut binding = [0; 72];
+    binding[..8].copy_from_slice(b"MILTON\0\x01");
+    for (record, ((dev, ino), token)) in binding[8..]
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip([(workspace, token), (archive, archive_token)])
+    {
+        record[..8].copy_from_slice(&dev.to_le_bytes());
+        record[8..16].copy_from_slice(&ino.to_le_bytes());
+        record[16..].copy_from_slice(&token);
     }
-    Ok(())
-}
-
-fn optional_dir(parent: Option<&File>, name: &str) -> Result<Option<File>> {
-    if !present(parent, name)? {
-        return Ok(None);
+    let name = format!(".setup-{}", crate::baseline::hex(&random_token()?));
+    let path = data.join(&name);
+    mkdirat(base, name.as_str(), Mode::from_raw_mode(0o700))?;
+    let result = (|| {
+        let pending = subdirectory(base, &name)?;
+        put_file(&pending, "binding", &binding, false)?;
+        mkdirat(&pending, "state", Mode::from_raw_mode(0o700))?;
+        let state = subdirectory(&pending, "state")?;
+        crate::index::create_index(&path.join("state"), &state, &binding)?;
+        pending.sync_all()?;
+        renameat_with(base, name.as_str(), base, key, RenameFlags::NOREPLACE)?;
+        base.sync_all()?;
+        Ok(archive_token)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&path);
     }
-    let dir = subdirectory(parent.unwrap(), name)
-        .with_context(|| format!("unsafe private directory {name:?}"))?;
-    crate::index::private(&dir)?;
-    Ok(Some(dir))
-}
-
-fn opened_or_add(opened: Option<File>, parent: &File, name: &str) -> Result<File> {
-    let child = if let Some(opened) = opened {
-        opened
-    } else {
-        mkdirat(parent, name, Mode::from_raw_mode(0o700))?;
-        subdirectory(parent, name)?
-    };
-    parent.sync_all()?;
-    Ok(child)
+    result
 }
 
 /// Preview or explicitly set up an existing, quiescent archive and its parent workspace.
 pub fn setup_storage(path: &Path, apply: bool) -> Result<StorageSetup> {
     let path = std::path::absolute(path)?;
-    let workspace = path
-        .parent()
-        .context("choose an archive folder inside a dedicated workspace, not a drive root")?;
+    let workspace = path.parent().with_context(|| FOLDER_HINT)?;
     let root = path
         .file_name()
         .and_then(OsStr::to_str)
@@ -268,93 +256,58 @@ pub fn setup_storage(path: &Path, apply: bool) -> Result<StorageSetup> {
     )?;
     let archive = subdirectory(&dir, root)
         .context("cannot open the archive; connect it and use its physical path without links")?;
-    let meta = dir.metadata()?;
-    let home_is_workspace = home()
-        .and_then(|p| directory(&p, None))
-        .and_then(|p| p.metadata().ok())
-        .is_some_and(|p| (p.dev(), p.ino()) == (meta.dev(), meta.ino()));
-    let protected = workspace
-        .to_str()
-        .context("the workspace path must be UTF-8")?
-        .to_ascii_lowercase();
+    let (parent, child) = (id(&dir)?, id(&archive)?);
     ensure!(
-        !home_is_workspace
-            && !matches!(
-                protected.as_str(),
-                "/" | "/home"
-                    | "/users"
-                    | "/library"
-                    | "/volumes"
-                    | "/mnt"
-                    | "/media"
-                    | "/tmp"
-                    | "/private/tmp"
-                    | "/var"
-                    | "/private/var"
-            )
-            && ![
-                "/system",
-                "/usr",
-                "/etc",
-                "/private/etc",
-                "/bin",
-                "/sbin",
-                "/dev",
-                "/proc",
-                "/sys"
-            ]
-            .iter()
-            .any(|base| Path::new(&protected).starts_with(base)),
-        "choose an archive inside a dedicated workspace, not directly in a home, system or mount folder"
-    );
-    let archive_meta = archive.metadata()?;
-    ensure!(
-        meta.dev() == archive_meta.dev(),
-        "the archive is a mount root; use an archive folder inside a workspace on that drive"
+        parent.0 == child.0,
+        "the archive is a mount root. {FOLDER_HINT}"
     );
     ensure!(
-        meta.ino() != 0 && archive_meta.ino() != 0 && meta.ino() != archive_meta.ino(),
+        parent.1 != 0 && child.1 != 0 && parent.1 != child.1,
         "this filesystem does not supply distinct, usable directory inodes"
     );
-    let lock = if apply {
-        Some(
-            wait_for_lock(
-                LOCK_WAIT,
-                || {
-                    DirectoryLock::acquire(
-                        dir.try_clone().map_err(std::fs::TryLockError::Error)?,
-                        true,
-                    )
-                },
-                |e| matches!(e, std::fs::TryLockError::WouldBlock),
+    ensure!(
+        workspace.to_str().is_some(),
+        "the workspace path must be UTF-8"
+    );
+    // On Linux an external XDG_DATA_HOME need not be beneath HOME.
+    ensure!(
+        home()
+            .and_then(|p| directory(&p, None))
+            .and_then(|p| id(&p).ok())
+            != Some(parent),
+        "the home folder cannot be the workspace. {FOLDER_HINT}"
+    );
+    writable(&dir).with_context(|| format!("the workspace is not writable. {FOLDER_HINT}"))?;
+    writable(&archive).context("the archive is not writable; use a writable archive folder")?;
+    let _lock = wait_for_lock(
+        LOCK_WAIT,
+        || {
+            DirectoryLock::acquire(
+                dir.try_clone().map_err(std::fs::TryLockError::Error)?,
+                apply,
             )
-            .context("cannot lock the workspace; wait for other Milton commands")?,
-        )
-    } else {
-        None
-    };
-    let workspace_marked = present(Some(&dir), MARKER)?;
-    let archive_marked = present(Some(&archive), MARKER)?;
+        },
+        |e| matches!(e, std::fs::TryLockError::WouldBlock),
+    )
+    .context("cannot lock the workspace; wait for other Milton commands")?;
+
+    let workspace_marked = present(&dir, MARKER)?;
+    let archive_marked = present(&archive, MARKER)?;
     for (folder, label) in [(&dir, "workspace"), (&archive, "archive")] {
         ensure!(
-            !entry(folder, ".milton-id.md")?,
+            !exists(folder, ".milton-id.md")?,
             "found a conflicting .milton-id.md in the {label}"
         );
     }
-    let config_present = present(Some(&dir), CONFIG)?;
+    let config_present = present(&dir, CONFIG)?;
     let config_text = if config_present {
         let text = config(&dir).context("found an unreadable or unsafe milton.toml")?;
         let configured = crate::inventory::archive_root(&text).ok().context(
             "found an invalid milton.toml; correct its format and archive.root before setup",
         )?;
-        let selected = match descend(&dir, &configured) {
-            Some(d) => d.metadata()?,
-            None => bail!("milton.toml does not name this archive"),
-        };
-        let actual = archive.metadata()?;
         ensure!(
             !configured.contains('/')
-                && (selected.dev(), selected.ino()) == (actual.dev(), actual.ino()),
+                && subdirectory(&dir, &configured).and_then(|d| id(&d)) == Ok(child),
             "milton.toml does not name this archive"
         );
         text
@@ -363,28 +316,17 @@ pub fn setup_storage(path: &Path, apply: bool) -> Result<StorageSetup> {
             !workspace_marked && !archive_marked,
             "found marker evidence without milton.toml; do not re-link an existing archive"
         );
-        let escaped = toml::Value::String(root.to_string());
-        format!("format_version = 1\n[archive]\nroot = {escaped}\n")
+        format!(
+            "format_version = 1\n[archive]\nroot = {}\n",
+            toml::Value::String(root.to_string())
+        )
     };
-    let workspace_token = if workspace_marked {
-        let token = root_token(&dir).context("found an invalid workspace marker")?;
-        ensure!(
-            token.starts_with(SIGNATURE),
-            "found a workspace marker not made by storage setup; preserve it and its trusted binding"
-        );
-        Some(token)
+    let token = if workspace_marked {
+        Some(root_token(&dir).context("found an invalid workspace marker")?)
+    } else if apply {
+        Some(random_token()?)
     } else {
-        ensure!(
-            !archive_marked,
-            "found an archive marker without its workspace; copies and restored backups cannot be linked"
-        );
-        if apply {
-            let mut token: [u8; 16] = random()?;
-            token[..SIGNATURE.len()].copy_from_slice(SIGNATURE);
-            Some(token)
-        } else {
-            None
-        }
+        None
     };
     let data =
         data_root().context("set HOME or an absolute platform data path for private state")?;
@@ -392,162 +334,88 @@ pub fn setup_storage(path: &Path, apply: bool) -> Result<StorageSetup> {
         data.to_str().is_some(),
         "the private data path must be UTF-8"
     );
-    let base = private_tree(&data, &dir, false)?;
-    if let Some(base) = &base {
-        crate::index::private(base)
-            .context("the Milton data folder must belong to you and be private (mode 0700)")?;
-    }
-    let name = workspace_token
+    let base = private_tree(&data, parent, false)?;
+    let key = token
         .map(|t| crate::baseline::hex(&t))
         .unwrap_or_else(|| "<workspace-token>".into());
-    let private = if workspace_token.is_some() {
-        optional_dir(base.as_ref(), &name)?
+    let private = data.join(&key);
+    let binding = private.join("binding");
+    let state = private.join("state");
+    let existing = if let Some(base) = &base
+        && token.is_some()
+        && present(base, &key)?
+    {
+        ensure!(
+            workspace_marked,
+            "a newly selected private folder is already in use"
+        );
+        let folder = subdirectory(base, &key).context("unsafe private workspace folder")?;
+        crate::index::private(&folder)?;
+        binding_file(&folder)
+            .context("the original private binding is missing or unsafe; do not replace it")?;
+        let verified = verified_with(workspace, &binding, !archive_marked)?;
+        ensure!(
+            id(&verified.workspace)? == parent && id(&verified.archive)? == child,
+            "storage changed during setup; reconnect the original archive and try again"
+        );
+        crate::index::check_setup_index(&state, &verified)?;
+        Some(verified)
     } else {
+        ensure!(
+            !archive_marked,
+            "found an archive marker without its original private binding; copies and restored backups cannot be linked"
+        );
+        if let Some(base) = &base {
+            writable(base).context("the private data folder is not writable")?;
+        }
         None
     };
-    let private_path = data.join(&name);
+
     let mut report = StorageSetup {
         applied: apply,
         already_set_up: archive_marked,
+        restores_archive_marker: existing.is_some() && !archive_marked,
         workspace: workspace.into(),
-        binding: private_path.join("binding"),
-        state: private_path.join("state"),
+        binding,
+        state,
         additions: Vec::new(),
         document_types: BTreeMap::new(),
         other_files: 0,
         skipped: Vec::new(),
         refresh_blockers: Vec::new(),
     };
-    if archive_marked {
-        ensure!(
-            present(private.as_ref(), "binding")?,
-            "found an archive marker but its original private binding is missing; copies and restored backups cannot be linked"
-        );
-        drop(lock);
-        let (binding, state) = storage_defaults(workspace, None, None, true)?;
-        crate::index_status(workspace, &binding, &state.unwrap())?;
-        survey(&archive, &mut report);
-        return Ok(report);
-    }
-
-    writable(&dir).context(
-        "the workspace is not writable; choose a dedicated parent folder you can write to",
-    )?;
-    writable(&archive).context("the archive is not writable; use a writable archive folder")?;
-    if !workspace_marked {
-        ensure!(
-            private.is_none(),
-            "a newly selected private folder is already in use"
-        );
-    }
-    if let Some(folder) = private.as_ref().or(base.as_ref()) {
-        writable(folder).context("the private data folder is not writable")?;
-    }
-    setup_children(private.as_ref(), &["binding", "state"])?;
-    let bound = present(private.as_ref(), "binding")?;
-    let state = optional_dir(private.as_ref(), "state")?;
-    ensure!(
-        bound || state.is_none(),
-        "found private state without its binding; do not recreate the binding"
-    );
-    let bytes = if bound {
-        let bytes = read_private::<72>(private.as_ref().unwrap(), "binding")?;
-        let token = bytes[56..].try_into().unwrap();
-        ensure!(
-            &bytes[..8] == b"MILTON\0\x01"
-                && workspace_token != Some(token)
-                && bytes[16..40] == evidence(&dir, &workspace_token.unwrap())?[8..]
-                && bytes[48..56] == archive_meta.ino().to_le_bytes(),
-            "private binding does not match these folders; copies and restored backups cannot be linked"
-        );
-        Some(bytes)
-    } else if let Some(workspace_token) = workspace_token.filter(|_| apply) {
-        let archive_token = random()?;
-        ensure!(
-            workspace_token != archive_token,
-            "duplicate random storage tokens; try setup again"
-        );
-        let mut bytes = [0; 72];
-        bytes[..8].copy_from_slice(b"MILTON\0\x01");
-        bytes[8..40].copy_from_slice(&evidence(&dir, &workspace_token)?);
-        bytes[40..].copy_from_slice(&evidence(&archive, &archive_token)?);
-        Some(bytes)
-    } else {
-        None
-    };
-    setup_children(state.as_ref(), &["witness", "index"])?;
-    let witnessed = present(state.as_ref(), "witness")?;
-    let index = optional_dir(state.as_ref(), "index")?;
-    ensure!(
-        witnessed || index.is_none(),
-        "found an index without its witness; preserve it for review"
-    );
-    setup_children(index.as_ref(), &["store.sqlite3"])?;
-    let stored = present(index.as_ref(), "store.sqlite3")?;
-    let witness = if witnessed {
-        Some(read_private::<32>(state.as_ref().unwrap(), "witness")?)
-    } else if apply {
-        Some(random()?)
-    } else {
-        None
-    };
-    let image = match (&bytes, &witness) {
-        (Some(bytes), Some(witness)) if stored || apply => {
-            Some(crate::index::empty_index_bytes(bytes, witness)?)
-        }
-        _ => None,
-    };
-    if stored {
-        let file = regular(index.as_ref().unwrap(), Path::new("store.sqlite3"))
-            .context("unsafe private store.sqlite3")?;
-        crate::index::private(&file)?;
-        let expected = image.as_ref().unwrap();
-        let mut found = Vec::new();
-        file.take(expected.len() as u64 + 1)
-            .read_to_end(&mut found)?;
-        ensure!(
-            &found == expected,
-            "found a private index other than the exact initial index; preserve it for review"
-        );
-    }
     for (missing, path) in [
         (!config_present, workspace.join(CONFIG)),
         (!workspace_marked, workspace.join(MARKER)),
-        (!bound, report.binding.clone()),
-        (!witnessed, report.state.join("witness")),
-        (!stored, report.state.join("index/store.sqlite3")),
-        (true, path.join(MARKER)),
+        (existing.is_none(), report.binding.clone()),
+        (existing.is_none(), report.state.join("witness")),
+        (existing.is_none(), report.state.join("index/store.sqlite3")),
+        (!archive_marked, path.join(MARKER)),
     ] {
         if missing {
             report.additions.push(path);
         }
     }
+
     survey(&archive, &mut report);
-    if apply {
+    if apply && !archive_marked {
         let named = directory(workspace, None).context("workspace disappeared during setup")?;
-        let named_archive = subdirectory(&named, root)
-            .context("archive disappeared during setup")?
-            .metadata()?;
-        let named = named.metadata()?;
         ensure!(
-            (named.dev(), named.ino()) == (meta.dev(), meta.ino())
-                && (named_archive.dev(), named_archive.ino())
-                    == (archive_meta.dev(), archive_meta.ino()),
+            id(&named)? == parent && subdirectory(&named, root).and_then(|d| id(&d)) == Ok(child),
             "storage changed during setup; reconnect the original archive and try again"
         );
-        put_file(&dir, CONFIG, config_text.as_bytes(), config_present)?;
-        put_file(&dir, MARKER, &workspace_token.unwrap(), workspace_marked)?;
-        let base = private_tree(&data, &dir, true)?.unwrap();
-        crate::index::private(&base)?;
-        let private = opened_or_add(private, &base, &name)?;
-        let bytes = bytes.unwrap();
-        put_file(&private, "binding", &bytes, bound)?;
-        let state = opened_or_add(state, &private, "state")?;
-        put_file(&state, "witness", &witness.unwrap(), witnessed)?;
-        let index = opened_or_add(index, &state, "index")?;
-        put_file(&index, "store.sqlite3", &image.unwrap(), stored)?;
+        let archive_token = if let Some(verified) = existing {
+            base.as_ref().unwrap().sync_all()?;
+            verified.bytes[56..].try_into().unwrap()
+        } else {
+            let token = token.unwrap();
+            put_file(&dir, CONFIG, config_text.as_bytes(), config_present)?;
+            put_file(&dir, MARKER, &token, workspace_marked)?;
+            let base = private_tree(&data, parent, true)?.unwrap();
+            publish_private(&data, &base, &key, parent, child, token)?
+        };
         // The archive marker publishes enrollment only after private state is durable.
-        put_file(&archive, MARKER, &bytes[56..], false)?;
+        put_file(&archive, MARKER, &archive_token, false)?;
     }
     Ok(report)
 }

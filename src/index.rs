@@ -375,6 +375,11 @@ pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inde
             _ => error,
         });
     }
+    create_index(state, &parent.dir, &verified.bytes)
+}
+
+// Setup builds a store in its own new directory before publishing the archive marker.
+pub(crate) fn create_index(state: &Path, parent: &File, binding: &[u8; 72]) -> Result<IndexStatus> {
     let mut witness = [0; 32];
     getrandom::fill(&mut witness).map_err(|_| IndexError::State)?;
     let mut file = OpenOptions::new()
@@ -384,7 +389,7 @@ pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inde
         .open(state.join("witness"))?;
     file.write_all(&witness)?;
     file.sync_all()?;
-    parent.dir.sync_all()?;
+    parent.sync_all()?;
     #[cfg(test)]
     tests::checkpoint("witness");
     DirBuilder::new().mode(0o700).create(state.join("index"))?;
@@ -396,7 +401,13 @@ pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inde
         .open(&path)?;
     let mut db = open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    create_schema(&tx, &verified.bytes, &witness)?;
+    tx.execute_batch(SCHEMA)?;
+    tx.execute(
+        "INSERT INTO ownership VALUES (1, ?)",
+        [owner(binding, &witness)],
+    )?;
+    tx.execute("INSERT INTO publication(id, published) VALUES (1, 0)", [])?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     #[cfg(test)]
     {
         tx.cache_flush()?;
@@ -404,30 +415,10 @@ pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inde
     }
     tx.commit()?;
     File::open(state.join("index"))?.sync_all()?;
-    parent.dir.sync_all()?;
+    parent.sync_all()?;
     Ok(IndexStatus {
         schema_version: SCHEMA_VERSION,
     })
-}
-
-fn create_schema(db: &Connection, binding: &[u8; 72], witness: &[u8; 32]) -> Result<()> {
-    db.execute_batch(SCHEMA)?;
-    db.execute(
-        "INSERT INTO ownership VALUES (1, ?)",
-        [owner(binding, witness)],
-    )?;
-    db.execute("INSERT INTO publication(id, published, generation) VALUES (1, 0, '00000000000000000000000000000000')", [])?;
-    db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    Ok(())
-}
-
-// Setup writes the complete image exclusively; a retry need not write to an existing database.
-pub(crate) fn empty_index_bytes(binding: &[u8; 72], witness: &[u8; 32]) -> Result<Vec<u8>> {
-    let mut db = Connection::open_in_memory()?;
-    let tx = db.transaction()?;
-    create_schema(&tx, binding, witness)?;
-    tx.commit()?;
-    Ok(db.serialize(rusqlite::MAIN_DB)?.to_vec())
 }
 
 // Require exact directory entries, even on a case-insensitive filesystem.
@@ -459,7 +450,20 @@ struct StoreFiles {
     journal: bool,
 }
 
+impl StoreFiles {
+    fn version(&mut self, recover: bool) -> Result<Option<u32>> {
+        let version = store_version(&mut self.store, self.journal)?;
+        if self.journal && !recover {
+            return Err(IndexError::InterruptedCommit);
+        }
+        Ok(version)
+    }
+}
+
 fn store_files(state: &Path, parent: &File) -> Result<StoreFiles> {
+    if fs::read_dir(state)?.next().is_none() {
+        return Err(IndexError::Empty);
+    }
     contents(state, &["index", "witness"])?;
     let mut witness = [0; 32];
     let mut file = existing(parent, "witness")?;
@@ -497,12 +501,30 @@ fn store_files(state: &Path, parent: &File) -> Result<StoreFiles> {
 
 /// Verify an existing index without creating, upgrading or recovering it.
 pub fn index_status(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
-    with_checked_store(workspace, binding, state, StoreMode::Status, |_, _, _| {
-        Ok(IndexStatus {
-            schema_version: SCHEMA_VERSION,
-        })
+    let (_root, parent, verified) = storage::wait_for_lock(
+        storage::LOCK_WAIT,
+        || guard(workspace, binding, state, false),
+        |error| matches!(error, IndexError::Busy),
+    )?;
+    check_index(state, &parent.dir, &verified.bytes)
+}
+
+// Setup already holds the workspace guard, including when restoring a missing archive marker.
+pub(crate) fn check_setup_index(state: &Path, verified: &storage::Verified) -> Result<IndexStatus> {
+    let dir = storage::directory(state, Some(&verified.workspace)).ok_or(IndexError::State)?;
+    private(&dir)?;
+    let lock = DirectoryLock::acquire(dir, false)?;
+    check_index(state, &lock.dir, &verified.bytes)
+}
+
+fn check_index(state: &Path, parent: &File, binding: &[u8; 72]) -> Result<IndexStatus> {
+    let mut files = store_files(state, parent)?;
+    let version = files.version(false)?.ok_or(IndexError::Database)?;
+    let db = open(&state.join(STORE), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    validate_store(&db, version, owner(binding, &files.witness))?;
+    Ok(IndexStatus {
+        schema_version: SCHEMA_VERSION,
     })
-    .map(|(value, _)| value)
 }
 
 /// Explicitly resolve a leftover rollback journal through SQLite, then verify the store.
@@ -537,7 +559,6 @@ fn with_store<T>(
 
 #[derive(PartialEq, Eq)]
 enum StoreMode {
-    Status,
     Read,
     Write,
     Refresh,
@@ -572,7 +593,7 @@ fn use_checked_store<T>(
     mut session: Option<&mut Option<StoreSession>>,
     operation: impl FnOnce(&mut Connection, &storage::Verified, &dyn Fn() -> Result<()>) -> Result<T>,
 ) -> Result<(T, bool)> {
-    let read_only = matches!(mode, StoreMode::Read | StoreMode::Status);
+    let read_only = mode == StoreMode::Read;
     let wait = if mode == StoreMode::DocumentSave {
         Duration::from_secs(60)
     } else {
@@ -583,19 +604,14 @@ fn use_checked_store<T>(
         || guard(workspace, binding, state, !read_only),
         |error| matches!(error, IndexError::Busy),
     )?;
-    if fs::read_dir(state)?.next().is_none() {
-        return Err(IndexError::Empty);
-    }
+    let mut files = store_files(state, &parent.dir)?;
+    let version = files.version(mode == StoreMode::Recover)?;
     let StoreFiles {
         dir,
-        mut store,
+        store,
         witness,
         journal,
-    } = store_files(state, &parent.dir)?;
-    let version = store_version(&mut store, journal)?;
-    if journal && mode != StoreMode::Recover {
-        return Err(IndexError::InterruptedCommit);
-    }
+    } = files;
     // Recovery always opens for writing: SQLite checks no CHECK constraints when read-only.
     let flags = if read_only {
         OpenFlags::SQLITE_OPEN_READ_ONLY

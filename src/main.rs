@@ -846,6 +846,12 @@ fn print_setup(cli: &Cli, archive: &Path, apply: bool) -> Result<()> {
     write_report(cli, |out| {
         let status = if report.already_set_up {
             "Storage is already set up."
+        } else if report.restores_archive_marker {
+            if apply {
+                "Restored the missing archive marker without changing the existing private index."
+            } else {
+                "Would restore the missing archive marker from verified private state. No changes made."
+            }
         } else if apply {
             "Storage set up. Existing documents were not changed."
         } else {

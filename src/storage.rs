@@ -160,11 +160,21 @@ pub(crate) fn subdirectory(dir: &File, name: &str) -> rustix::io::Result<File> {
     openat(dir, name, DIRECTORY, Mode::empty()).map(File::from)
 }
 
-fn matches_root(dir: &File, evidence: &[u8]) -> Option<()> {
+fn matches_root(dir: &File, evidence: &[u8], allow_absent_marker: bool) -> Option<()> {
     let stat = dir.metadata().ok()?;
     // The device number in the binding is historical, not a remount check.
     if stat.ino() == 0 || evidence[8..16] != stat.ino().to_le_bytes() {
         return None;
+    }
+    if allow_absent_marker
+        && [".milton-id", ".milton-id.md"].iter().all(|name| {
+            matches!(
+                statat(dir, *name, AtFlags::SYMLINK_NOFOLLOW),
+                Err(rustix::io::Errno::NOENT)
+            )
+        })
+    {
+        return Some(());
     }
     let token = root_token(dir)?;
     (evidence[16..] == token).then_some(())
@@ -301,6 +311,15 @@ pub(crate) fn explicit_file_if_present(
 }
 
 pub(crate) fn verified(workspace: &Path, binding: &Path) -> Result<Verified, VerificationError> {
+    verified_with(workspace, binding, false)
+}
+
+// Only explicit setup can restore an absent archive marker from trusted private state.
+fn verified_with(
+    workspace: &Path,
+    binding: &Path,
+    allow_absent_marker: bool,
+) -> Result<Verified, VerificationError> {
     use VerificationError::*;
     let dir = directory(workspace, None).ok_or(Workspace)?;
     let bytes = fixed::<72>(external(&dir, binding).ok_or(Binding)?).ok_or(Binding)?;
@@ -309,11 +328,11 @@ pub(crate) fn verified(workspace: &Path, binding: &Path) -> Result<Verified, Ver
     if header != b"MILTON\0\x01" || workspace_id[16..] == archive_id[16..] {
         return Err(Binding);
     }
-    matches_root(&dir, workspace_id).ok_or(Workspace)?;
+    matches_root(&dir, workspace_id, false).ok_or(Workspace)?;
     let text = config(&dir).ok_or(Configuration)?;
     let root = crate::inventory::archive_root(&text).map_err(|_| Configuration)?;
     let archive = descend(&dir, &root).ok_or(Archive)?;
-    matches_root(&archive, archive_id).ok_or(Archive)?;
+    matches_root(&archive, archive_id, allow_absent_marker).ok_or(Archive)?;
     let (parent, child) = (
         dir.metadata().map_err(|_| Workspace)?,
         archive.metadata().map_err(|_| Archive)?,

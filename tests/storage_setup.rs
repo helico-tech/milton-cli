@@ -216,53 +216,74 @@ fn easy_commands_find_private_state_after_a_workspace_move() {
 }
 
 #[test]
-fn setup_retries_exact_prefixes_but_not_conflicts_or_missing_private_evidence() {
-    for missing_from in (0..=8).rev() {
+fn setup_retries_each_published_boundary_without_adopting_temporary_state() {
+    for step in 0..=3 {
         let f = Archive::new();
-        let applied = report(&mut f.setup(true));
-        let private = f.private(&applied);
-        let files = [
-            f.workspace.join("milton.toml"),
-            f.workspace.join(".milton-id"),
-            private.clone(),
-            private.join("binding"),
-            private.join("state"),
-            private.join("state/witness"),
-            private.join("state/index"),
-            private.join("state/index/store.sqlite3"),
-            f.archive.join(".milton-id"),
-        ];
-        for path in files[missing_from..].iter().rev() {
-            if path.is_dir() {
-                fs::remove_dir(path).unwrap();
-            } else {
-                fs::remove_file(path).unwrap();
-            }
+        let config = f.workspace.join("milton.toml");
+        let marker = f.workspace.join(".milton-id");
+        let original_marker = b"random-fixture!!";
+        let mut abandoned = None;
+        if step >= 1 {
+            fs::write(&config, b"format_version=1\n[archive]\nroot='archive'\n").unwrap();
         }
-        assert!(
-            !f.command("storage", "verify", &f.workspace)
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        if missing_from == 8 {
-            let index = &files[7];
-            let complete = fs::read(index).unwrap();
-            fs::write(index, &complete[..64]).unwrap();
-            rejected(&mut f.setup(true), "storage_setup_failed");
-            assert_eq!(fs::read(index).unwrap(), &complete[..64]);
-            assert!(!files[8].exists());
-            fs::write(index, complete).unwrap();
+        if step >= 2 {
+            fs::write(&marker, original_marker).unwrap();
+        }
+        if step == 3 {
+            let result = report(&mut f.setup(true));
+            let private = f.private(&result);
+            let temp = private.with_file_name(".setup-abandoned");
+            fs::rename(private, &temp).unwrap();
+            fs::remove_file(f.archive.join(".milton-id")).unwrap();
+            abandoned = Some((temp.clone(), fs::read(temp.join("binding")).unwrap()));
         }
         let result = report(&mut f.setup(true));
-        let repeated = report(&mut f.setup(true));
-        assert_eq!(result["binding"], repeated["binding"]);
+        if step >= 2 {
+            assert_eq!(fs::read(&marker).unwrap(), original_marker);
+        }
+        if let Some((temp, bytes)) = abandoned {
+            assert_eq!(fs::read(temp.join("binding")).unwrap(), bytes);
+            assert_ne!(fs::read(f.private(&result).join("binding")).unwrap(), bytes);
+        }
+        assert!(
+            report(&mut f.setup(true))["already_set_up"]
+                .as_bool()
+                .unwrap()
+        );
         report(&mut f.command("index", "status", &f.workspace));
-        fs::remove_dir_all(f.private(&result)).unwrap();
-        rejected(&mut f.setup(true), "storage_setup_failed");
-        assert!(!f.private(&result).exists());
     }
+}
+
+#[test]
+fn missing_archive_marker_restores_only_that_marker_in_an_existing_store() {
+    let f = Archive::new();
+    let applied = report(&mut f.setup(true));
+    report(&mut f.command("index", "refresh", &f.workspace));
+    let marker = f.archive.join(".milton-id");
+    let token = fs::read(&marker).unwrap();
+    let private = f.private(&applied);
+    let store = private.join("state/index/store.sqlite3");
+    let bytes = fs::read(&store).unwrap();
+    fs::remove_file(&marker).unwrap();
+    let look = report(&mut f.setup(false));
+    assert_eq!(look["restores_archive_marker"], true);
+    assert_eq!(look["additions"], serde_json::json!([marker]));
+    assert!(!marker.exists());
+    fs::write(&store, &bytes[..64]).unwrap();
+    rejected(&mut f.setup(true), "storage_setup_failed");
+    assert!(!marker.exists());
+    assert_eq!(fs::read(&store).unwrap(), bytes[..64]);
+    fs::write(&store, &bytes).unwrap();
+    assert_eq!(report(&mut f.setup(true))["restores_archive_marker"], true);
+    assert_eq!(fs::read(&marker).unwrap(), token);
+    assert_eq!(fs::read(&store).unwrap(), bytes);
+    fs::remove_dir_all(&private).unwrap();
+    rejected(&mut f.setup(true), "storage_setup_failed");
+    assert!(!private.exists());
+}
+
+#[test]
+fn setup_rejects_conflicts_without_overwriting_existing_configuration() {
     let f = Archive::new();
     let config = f.workspace.join("milton.toml");
     fs::write(&config, b"format_version=1\n[archive]\nroot='other'\n").unwrap();

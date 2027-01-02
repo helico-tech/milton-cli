@@ -12,7 +12,7 @@ Regression tests use synthetic temporary trees. Invalid UTF-8 filenames are exer
 
 ## Storage verification
 
-Make an independent backup before setup. Milton is tested with synthetic data only. `storage setup` looks at metadata, not document bytes, and never follows symlinks. `--apply` creates and syncs new files exclusively, with the archive marker last. Keep the tree still and protect the private data path and its ancestors. Setup reports can expose paths; keep them private. Observing a possible refresh blocker does not change it or relax refresh checks.
+Make an independent backup before setup. Milton is tested with synthetic data only. `storage setup` looks at metadata, not document bytes, and never follows symlinks. `--apply` creates and syncs new files exclusively, publishes private state by no-replacement rename, and creates the archive marker last. It never adopts a temporary directory. Setup can restore a missing archive marker only when the original private index, both inodes and the workspace marker still verify. Keep the tree still and protect the private data path and its ancestors. Setup reports can expose paths; keep them private. Observing a possible refresh blocker does not change it or relax refresh checks.
 
 Independently trust and protect the external binding and its path. Verification checks the opened directories' tokens and inodes against it and requires exact marker spelling, even on a case-insensitive filesystem. A case alias does not make a binding inside the workspace external. Omitted paths are found using the workspace token; a missing private binding or state is not recreated. Normal failed verification reports which check failed without printing binding contents, tokens or paths.
 
