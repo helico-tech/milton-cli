@@ -128,7 +128,7 @@ The Rust library’s `search_index` returns `SearchHit` for path and sidecar mat
 
 ### Read PDFs, scans and photos
 
-For Dutch and English, install the tools on your PATH: macOS `brew install poppler tesseract tesseract-lang`; Debian/Ubuntu `sudo apt install poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-nld`. Ensure Tesseract's orientation data (`osd`, packaged as `tesseract-ocr-osd` on Debian/Ubuntu) is installed too. In `milton.toml`, set `languages = ["nld", "eng"]` under `[text]` if needed. The default is `["eng"]`; changing it rereads results that needed recognition, not text taken directly from a PDF.
+For Dutch and English, install the tools on your PATH: macOS `brew install poppler tesseract tesseract-lang`; Debian/Ubuntu `sudo apt install poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-nld tesseract-ocr-osd`. In `milton.toml`, set `languages = ["nld", "eng"]` under `[text]` if needed. The default is `["eng"]`; changing it rereads results that needed recognition, not text taken directly from a PDF.
 
 With a synthetic scan at `archive/scan.pdf` containing the word “Jacaranda” but no text layer:
 

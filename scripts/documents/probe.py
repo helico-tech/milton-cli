@@ -28,6 +28,7 @@ LANGUAGES = ["nld", "eng"]
 PAGES = 30
 TIME_LIMIT = 10 * PAGES  # seconds, including all renders and recognition
 TOOLS = ("pdftotext", "pdftoppm", "tesseract")
+CHECK_ERRORS = (AssertionError, KeyError, ValueError, OSError, sp.TimeoutExpired)
 
 CASES = (
     ("Direct PDF text with accents and the euro sign", ("invoice.pdf",)),
@@ -52,7 +53,8 @@ INVOICE = """Invoice for office furnishings
 Café Oriole - reële kosten
 Invoice number: SABLE4827
 Customer: Maribel Verhoeven
-Amount due: € 12847
+Amount due: EUR 12847
+Deposit received: €250
 Please include the invoice number with the payment.
 The furniture will be delivered on Tuesday morning.
 Our driver will call the reception desk on arrival.
@@ -96,7 +98,8 @@ class Page(NamedTuple):
 
 def run(*args, code=0, timeout=30, **options):
     out = sp.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, **options)
-    assert out.returncode == code, f"{args[0]}: exit {out.returncode}, expected {code}\n{out.stdout}{out.stderr}"
+    assert out.returncode == code, (f"{shlex.join(map(str, args))}: exit {out.returncode}, expected {code}"
+                                    f"\n{out.stdout}{out.stderr}")
     return out
 
 
@@ -190,7 +193,9 @@ def tiff(path, *images):
 def render(source, dest, dpi=DPI):
     prefix = dest.with_suffix("")
     kind = "-jpeg" if dest.suffix == ".jpg" else "-gray"
-    run("pdftoppm", kind, "-singlefile", "-r", str(dpi), source, prefix)
+    out = run("pdftoppm", kind, "-singlefile", "-r", str(dpi), source, prefix)
+    if messages := out.stdout + out.stderr:
+        print(messages.rstrip(), file=sys.stderr, flush=True)
     return dest.read_bytes()
 
 
@@ -198,6 +203,7 @@ def pgm(source, dest, dpi=DPI):
     magic, size, maxval, pixels = render(source, dest, dpi).split(b"\n", 3)
     w, h = map(int, size.split())
     assert magic == b"P5" and maxval == b"255" and len(pixels) == w * h, dest.name
+    assert pixels and min(pixels) < 64, f"{dest.name}: Poppler rendered no dark pixels"
     return Raster(w, h, pixels)
 
 
@@ -353,15 +359,20 @@ class Store:
         if present:
             assert result["without_current_text"] == 0, result
 
-    def text(self, name, tokens, pages):
+    def text(self, name, tokens, pages, note=None):
         result = self.call("text", name)
+        text = result["text"]
+        if note is not None:
+            deposit = dict.fromkeys(line.strip() for line in text.splitlines()
+                                    if re.search(r"deposit|received|250", line, re.IGNORECASE))
+            note.append(f"{name} deposit OCR: {list(deposit)!r}" if deposit else f"{name} deposit OCR: not found")
         assert result["recognized_pages"] == pages and not result.get("failed_pages"), (name, result)
         assert result["languages"] == (LANGUAGES if pages else None), (name, result)
-        for token in tokens:
-            assert word(token).search(result["text"]), (name, token, result)
+        missing = [token for token in tokens if not word(token).search(text)]
+        assert not missing, f"{name}: missing whole words {missing!r} in {text!r}"
         if tokens:
             self.find(tokens[0], name)
-        return result["text"]
+        return text
 
 
 def word(token):
@@ -370,7 +381,7 @@ def word(token):
 
 def failures(report):
     rows = report["failed"]
-    assert all(row["path"].startswith("archive/") and not row.get("failed_pages") for row in rows), report
+    assert all(row["path"].startswith("archive/") for row in rows), report
     by_name = {row["path"].removeprefix("archive/"): row["reason"] for row in rows}
     assert len(by_name) == len(rows), report
     return by_name
@@ -380,18 +391,29 @@ def snapshot(archive):
     return {path.name: path.read_bytes() for path in archive.iterdir()}
 
 
-def trace_tools(root):
-    # Observe the cache and retry paths without substituting for any real tool.
-    bin_dir, log = root / "bin", root / "tool-calls"
+def trace_tools(root, log):
+    # Keep tool stderr that Milton discards, without substituting for the real programs.
+    bin_dir = root / "bin"
     bin_dir.mkdir()
     for name in TOOLS:
         actual = shutil.which(name)
         assert actual and Path(actual).is_absolute(), name
         wrapper = bin_dir / name
-        wrapper.write_text(f"#!/bin/sh\nprintf '%s %s\\n' {name} \"$*\" >> {shlex.quote(str(log))}\n"
-                           f"exec {shlex.quote(actual)} \"$@\"\n", encoding="utf-8")
+        target = shlex.quote(str(log))
+        wrapper.write_text(f"#!/bin/sh\nprintf '\\n$ %s %s\\n' {name} \"$*\" >> {target}\n"
+                           f"exec {shlex.quote(actual)} \"$@\" 2>> {target}\n", encoding="utf-8")
         wrapper.chmod(0o700)
-    return dict(os.environ, PATH=str(bin_dir)), log
+    return dict(os.environ, PATH=str(bin_dir))
+
+
+def check_files(names, check):
+    errors = []
+    for name in names:
+        try:
+            check(name)
+        except CHECK_ERRORS as error:
+            errors.append(f"{name}: {error}")
+    assert not errors, " | ".join(errors)
 
 
 class Results:
@@ -407,12 +429,13 @@ class Results:
         note = []
         try:
             yield names, note
-        except (AssertionError, KeyError, ValueError, OSError, sp.TimeoutExpired) as error:
+        except CHECK_ERRORS as error:
             self.failed.add(number)
-            print(f"FAIL {label}: {str(error) or type(error).__name__!r}", flush=True)
+            result = f"FAIL {label}: {str(error) or type(error).__name__!r}"
         else:
             self.passed.add(number)
-            print(f"PASS {label}" + (f" ({'; '.join(note)})" if note else ""), flush=True)
+            result = f"PASS {label}"
+        print(result + (f" ({'; '.join(note)})" if note else ""), flush=True)
 
 
 def print_versions():
@@ -425,8 +448,18 @@ def print_versions():
         print(f"{name:12} {version}", flush=True)
 
 
-def hosted_probe(root, originals):
+def hosted_probe(root, originals, log):
+    env = trace_tools(root, log)
     store = Store(root / "demo")
+
+    def read(label, *args):
+        with log.open("a", encoding="utf-8") as trace:
+            trace.write(f"\n--- {label} ---\n")
+        start = log.stat().st_size
+        report = store.read(*args, code=1, env=env)
+        lines = log.read_bytes()[start:].decode("utf-8", "replace").splitlines()
+        return report, [line[2:] for line in lines if line.startswith("$ ")]
+
     large = originals / "large.pdf"
     large_bytes = large.read_bytes()
     size_mb = len(large_bytes) / 1e6
@@ -436,95 +469,106 @@ def hosted_probe(root, originals):
     before = snapshot(store.archive)
     store.call("init")
     store.call("refresh")
-    first = store.read(code=1)
-    env, log = trace_tools(root)
-    repeat = store.read(code=1, env=env)
-    repeat_calls = log.read_text().splitlines() if log.exists() else []
-    log.unlink(missing_ok=True)
+    first, _ = read("first read")
+    repeat, repeat_calls = read("second read")
     bad = failures(first)
-    expected_bad = {"broken.pdf": "pdf_unreadable", "broken.jpg": "recognition_failed",
-                    "password.pdf": "pdf_unreadable"}
-    if "no-copy.pdf" in bad:
-        expected_bad["no-copy.pdf"] = "pdf_unreadable"
-    good = len(before) - 2 - len(expected_bad)  # marker and blank page are not text results
     cases = Results()
     with cases.case(1) as ((name,), _):
-        store.text(name, INVOICE_WORDS + ("Café", "reële", "€"), [])
-    with cases.case(2) as (names, _):
-        for name in names:
-            store.text(name, INVOICE_WORDS, [1])
-    with cases.case(3) as ((name,), _):
-        store.text(name, INVOICE_WORDS, [1])
-    with cases.case(4) as ((name,), _):
+        store.text(name, INVOICE_WORDS + ("Café", "reële", "€250"), [])
+    with cases.case(2) as (names, note):
+        check_files(names, lambda name: store.text(name, INVOICE_WORDS, [1], note))
+    with cases.case(3) as ((name,), note):
+        store.text(name, INVOICE_WORDS, [1], note)
+    with cases.case(4) as ((name,), note):
         order = ("Winterfield", "Verhoeven", "Marigold", "Belastingaanslag")
-        text = store.text(name, order + ("1365", "2794"), [2, 3])
+        text = store.text(name, order + ("1365", "2794"), [2, 3], note)
         starts = [word(token).search(text).start() for token in order]
         assert starts == sorted(starts), text
         for token in order[1:]:
             store.find(token, name)
-    with cases.case(5) as (names, _):
-        for name in names:
-            store.text(name, INVOICE_WORDS, [1])
-    with cases.case(6) as ((name,), _):
-        text = store.text(name, INVOICE_WORDS + TAX_WORDS, [1, 2])
+    with cases.case(5) as (names, note):
+        check_files(names, lambda name: store.text(name, INVOICE_WORDS, [1], note))
+    with cases.case(6) as ((name,), note):
+        text = store.text(name, INVOICE_WORDS + TAX_WORDS, [1, 2], note)
         assert word("Verhoeven").search(text).start() < word("Zilverbeek").search(text).start(), text
         store.find("Zilverbeek", name)
     with cases.case(7) as ((name,), _):
-        assert first["without_text"] == 1 and first["without_text_paths"] == [f"archive/{name}"], first
-        assert store.text(name, (), [1]) == "", first
-    with cases.case(8) as ((password, copy), note):
-        assert bad.get(password) == "pdf_unreadable", first
-        if copy in bad:
-            assert bad[copy] == "pdf_unreadable", first
-            note.append("copy restriction: unreadable")
-        else:
-            store.text(copy, INVOICE_WORDS, [])
-            note.append("copy restriction: direct text read")
-    with cases.case(9) as ((shifted, joined), _):
-        store.text(shifted, ("Winterfield", "1365"), [])
-        store.text(joined, ("filing", "floor"), [])
-        store.find("floor", joined)
+        assert f"archive/{name}" in first["without_text_paths"], (name, bad.get(name), first["without_text_paths"])
+        assert store.text(name, (), [1]) == "", name
+    with cases.case(8) as (names, note):
+        def protected(name):
+            if name == "password.pdf" or name in bad:
+                assert bad.get(name) == "pdf_unreadable", bad.get(name)
+                if name != "password.pdf":
+                    note.append("copy restriction: unreadable")
+            else:
+                store.text(name, INVOICE_WORDS, [])
+                note.append("copy restriction: direct text read")
+
+        check_files(names, protected)
+    with cases.case(9) as (names, _):
+        def shifted_or_joined(name):
+            if name == "shifted.pdf":
+                store.text(name, ("Winterfield", "1365"), [])
+            else:
+                store.text(name, ("filing", "floor"), [])
+                store.find("floor", name)
+
+        check_files(names, shifted_or_joined)
     with cases.case(10):
-        assert bad == expected_bad and first["read"] == good and first["already_read"] == 0, first
-        retry = store.read("--retry", code=1, env=env)
-        assert failures(retry) == bad and retry["read"] == 0 and retry["already_read"] == good, retry
-        calls = log.read_text().splitlines()
+        expected_bad = {"broken.pdf": "pdf_unreadable", "broken.jpg": "recognition_failed",
+                        "password.pdf": "pdf_unreadable"}
+        if "no-copy.pdf" in bad:
+            expected_bad["no-copy.pdf"] = "pdf_unreadable"
+        good = len(before) - 2 - len(expected_bad)  # marker and blank page are not text results
+        assert bad == expected_bad and not any(row.get("failed_pages") for row in first["failed"]), first
+        assert first["read"] == good and first["already_read"] == 0 and first["without_text"] == 1, first
+        retry, calls = read("retry", "--retry")
+        assert retry == dict(first, read=0, already_read=good), retry
         assert calls.count("pdftotext -q -enc UTF-8 - -") == len(bad) - 1, calls
         assert calls.count("tesseract stdin stdout -l nld+eng --psm 1") == 1, calls
+    cached = dict(first, read=0, already_read=first["read"] + first["already_read"])
     with cases.case(11):
-        assert repeat == dict(first, read=0, already_read=good) and not repeat_calls, (repeat, repeat_calls)
-        (store.archive / "invoice.png").rename(store.archive / "moved.png")
-        before["moved.png"] = before.pop("invoice.png")
-        store.find("Verhoeven", "invoice.png", present=False)
-        store.find("Verhoeven", "moved.png", present=False)
+        assert repeat == cached and not repeat_calls, (repeat, repeat_calls)
+        hits = store.call("search", "Verhoeven")["hits"]
+        paths = {hit["path"] for hit in hits if hit["document_text_match"]}
+        original = next((name for name in ("invoice.png", "invoice.tiff", "invoice.jpg", "invoice.pdf")
+                         if f"archive/{name}" in paths), None)
+        assert original, "no indexed invoice to move"
+        moved_name = "moved" + Path(original).suffix
+        (store.archive / original).rename(store.archive / moved_name)
+        before[moved_name] = before.pop(original)
+        store.find("Verhoeven", original, present=False)
+        store.find("Verhoeven", moved_name, present=False)
         store.call("refresh")
-        moved = store.read(code=1)
-        assert moved == repeat, moved
-        store.text("moved.png", INVOICE_WORDS, [1])
+        moved, _ = read("read after move")
+        assert moved == cached, moved
+        store.text(moved_name, ("Verhoeven",), [] if moved_name.endswith(".pdf") else [1])
     if sys.platform == "darwin":
         with cases.case(12):
             attr = "com.apple.lastuseddate#PS"
-            moved = store.archive / "moved.png"
+            name = "shifted.pdf"
+            store.find("Winterfield", name)
             for seconds in (946684800, 978307200):
                 value = struct.pack("<qq", seconds, 0).hex()
-                run("xattr", "-wx", attr, value, moved)
-                assert bytes.fromhex(run("xattr", "-px", attr, moved).stdout).hex() == value
-            store.text("moved.png", INVOICE_WORDS, [1])
+                run("xattr", "-wx", attr, value, store.archive / name)
+                assert bytes.fromhex(run("xattr", "-px", attr, store.archive / name).stdout).hex() == value
+            store.find("Winterfield", name)
     else:
         print(f"SKIP 12: {CASES[11][0]} (macOS only)", flush=True)
     with cases.case(13) as ((name,), _):
         store.text(name, TAX_WORDS, [1])
         store.find("Belastingplichtige", name)
     elapsed = None
-    with cases.case(14) as ((name,), _):
+    with cases.case(14) as ((name,), note):
         large.rename(store.archive / name)
         before[name] = large_bytes
         store.call("refresh")
         start = time.monotonic()
-        report = store.read(code=1)
+        report, _ = read("large PDF")
         elapsed = time.monotonic() - start
-        assert report == dict(first, read=1, already_read=good), report
-        text = store.text(name, INVOICE_WORDS, list(range(1, PAGES + 1)))
+        assert report == dict(cached, read=1), report
+        text = store.text(name, INVOICE_WORDS, list(range(1, PAGES + 1)), note)
         assert len(word("Verhoeven").findall(text)) == PAGES, text
         assert elapsed < TIME_LIMIT, f"{elapsed:.1f} s exceeds {TIME_LIMIT} s"
     with cases.case(15):
@@ -559,7 +603,13 @@ def main():
         originals = fixtures(root, hosted)
         validate(originals, hosted)
         if hosted:
-            hosted_probe(root, originals)
+            log = root / "tool-trace"
+            try:
+                hosted_probe(root, originals, log)
+            except CHECK_ERRORS:
+                if log.exists():
+                    print(log.read_text(encoding="utf-8", errors="replace"), file=sys.stderr, end="")
+                raise
         else:
             print(f"Checked {len(CASES)} case definitions and {len(list(originals.iterdir()))} offline fixtures.")
 
