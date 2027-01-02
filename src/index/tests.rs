@@ -102,7 +102,7 @@ pub(crate) fn checkpoint(stage: &str) {
         || (stage == "publish"
             && matches!(
                 target.as_str(),
-                "refresh" | "migration" | "rebuild" | "rebound" | "assert" | "assert_rebound"
+                "refresh" | "rebuild" | "rebound" | "assert" | "assert_rebound"
             ))
         || (stage == "verified" && matches!(target.as_str(), "replaced" | "rotated"))
     {
@@ -227,6 +227,17 @@ fn initialization_boundaries() {
             assert!(recover_index(workspace, binding, state).unwrap().recovered);
             return;
         }
+        if stage == "earlier_schema_commit" {
+            let _guards = guard(workspace, binding, state, true).unwrap();
+            // Go directly to SQLite to model an interrupted writer of another schema.
+            let mut db = open(&state.join(STORE), OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
+            let tx = db
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .unwrap();
+            tx.execute_batch("DELETE FROM snapshot").unwrap();
+            commit_checkpoint(tx, &stage).unwrap();
+            return;
+        }
         if stage.starts_with("document_text_") {
             let report =
                 crate::read_documents(workspace, binding, state, false, |_, _, _| {}).unwrap();
@@ -274,7 +285,7 @@ fn initialization_boundaries() {
             rebuild_index(workspace, binding, state).unwrap();
             return;
         }
-        if matches!(stage.as_str(), "refresh" | "migration") {
+        if stage == "refresh" {
             refresh_index(workspace, binding, state).unwrap();
             return;
         }
@@ -482,37 +493,16 @@ fn interrupted_assertion_recovers_without_publishing() {
     interrupted_publication("assert");
 }
 
-// Generate the shipped schema directly, never downgrade or relax store verification.
-fn seed_schema_four(f: &Fixture) {
-    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
-    with_store(w, b, s, true, |db, version, v| {
-        assert_eq!(version, 1);
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(MIGRATION)?;
-        tx.execute_batch(associations::MIGRATION)?;
-        tx.execute_batch(intent::MIGRATION)?;
-        publish_snapshot(
-            tx,
-            w,
-            b,
-            v,
-            crate::inventory::verified_files(v, None).unwrap(),
-        )
-    })
-    .unwrap();
-}
-
 #[test]
-fn refresh_and_rebuild_keep_schema_four_intent() {
+fn refresh_and_rebuild_keep_pending_intent() {
     let f = fixture();
     let (w, b, s) = (&f.workspace, &f.binding, &f.state);
     init_index(w, b, s).unwrap();
-    seed_schema_four(&f);
+    refresh_index(w, b, s).unwrap();
     let baseline = crate::capture_baseline(w, b).unwrap();
     let pending = crate::prepare_sidecar_append(w, b, s, &append(&baseline)).unwrap();
-    assert_eq!(rebuild_index(w, b, s).unwrap().schema_version, 4);
     for op in [refresh_index, rebuild_index, refresh_index] {
-        assert_eq!(op(w, b, s).unwrap().schema_version, 14);
+        assert_eq!(op(w, b, s).unwrap().schema_version, 15);
         assert_eq!(
             crate::inspect_pending_append(w, b, s).unwrap().as_ref(),
             Some(&pending)
@@ -521,9 +511,8 @@ fn refresh_and_rebuild_keep_schema_four_intent() {
 }
 
 #[test]
-fn interrupted_refresh_and_migration_retain_committed_history() {
+fn interrupted_refresh_retains_committed_history() {
     interrupted_publication("refresh");
-    interrupted_publication("migration");
 }
 
 #[test]
@@ -634,8 +623,34 @@ fn interrupted_recovery_can_be_repeated_after_sqlite_rolls_back() {
     });
     assert_eq!(output.status.signal(), Some(9));
     let report = recover_index(w, b, s).unwrap();
-    assert_eq!(report.schema_version, 14);
+    assert_eq!(report.schema_version, 15);
     assert!(!report.recovered);
+    assert_eq!(f.snapshot(), before);
+}
+
+#[test]
+fn recovery_leaves_an_earlier_schema_and_its_hot_journal_unchanged() {
+    let f = fixture();
+    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
+    init_index(w, b, s).unwrap();
+    refresh_index(w, b, s).unwrap();
+    Connection::open(s.join(STORE))
+        .unwrap()
+        .pragma_update(None, "user_version", 14)
+        .unwrap();
+    kill_at_journal(&f, "earlier_schema_commit");
+    let before = f.snapshot();
+    for operation in [index_status, refresh_index, rebuild_index, init_index] {
+        assert!(matches!(
+            operation(w, b, s),
+            Err(IndexError::UnsupportedSchema(14))
+        ));
+        assert_eq!(f.snapshot(), before);
+    }
+    let error = recover_index(w, b, s).unwrap_err();
+    assert!(matches!(error, IndexError::UnsupportedSchema(14)));
+    assert!(error.to_string().contains("an earlier development version"));
+    assert!(error.to_string().contains("Create a new index"));
     assert_eq!(f.snapshot(), before);
 }
 
@@ -686,27 +701,23 @@ fn interrupted_publication(stage: &str) {
     if stage == "rebuild" {
         fs::write(workspace.join("archive/nota.pdf.md"), "candidate").unwrap();
     }
-    if stage == "migration" {
-        seed_schema_four(&f);
-    } else {
-        fs::write(
-            workspace.join("archive/scan.png"),
-            b"\x89PNG\r\n\x1a\nsynthetic",
-        )
-        .unwrap();
-        refresh_index(workspace, binding, state).unwrap();
-        let saved = watched(
-            initializer(&f, "document_text_read").env("PATH", stand_in_text_tool(&f)),
-            |_| {},
-        );
-        assert!(saved.status.success());
-        assert_eq!(
-            crate::read_document_text(workspace, binding, state, "scan.png")
-                .unwrap()
-                .text,
-            "private readback"
-        );
-    }
+    fs::write(
+        workspace.join("archive/scan.png"),
+        b"\x89PNG\r\n\x1a\nsynthetic",
+    )
+    .unwrap();
+    refresh_index(workspace, binding, state).unwrap();
+    let saved = watched(
+        initializer(&f, "document_text_read").env("PATH", stand_in_text_tool(&f)),
+        |_| {},
+    );
+    assert!(saved.status.success());
+    assert_eq!(
+        crate::read_document_text(workspace, binding, state, "scan.png")
+            .unwrap()
+            .text,
+        "private readback"
+    );
     if stage == "rebuild" {
         // Make the last committed FTS result distinguishable from the replacement.
         Connection::open(f.state.join(STORE))
@@ -755,10 +766,7 @@ fn interrupted_publication(stage: &str) {
 
     let report = recover_index(workspace, binding, state).unwrap();
     assert!(report.recovered);
-    assert_eq!(
-        report.schema_version,
-        if stage == "migration" { 4 } else { 14 }
-    );
+    assert_eq!(report.schema_version, 15);
     assert_eq!(fs::read(&db).unwrap(), original);
     assert_eq!(
         crate::inspect_index(workspace, binding, state).unwrap(),
@@ -866,78 +874,6 @@ fn kill_after_durable_intent_preserves_sources_and_retries_once_only() {
         .unwrap();
     assert_eq!(bytes.0, prior);
     assert_eq!(bytes.1, b"\ncaller note\n");
-}
-
-#[test]
-fn legacy_snapshots_remain_searchable_but_only_refresh_can_publish_a_generation() {
-    let f = fixture();
-    let (workspace, binding, state) = (&f.workspace, &f.binding, &f.state);
-    init_index(workspace, binding, state).unwrap();
-    // Reproduce the previous refresh schema and a known location identity.
-    let db = open(&state.join(STORE), OpenFlags::SQLITE_OPEN_READ_WRITE).unwrap();
-    db.execute_batch(MIGRATION).unwrap();
-    let id = "1234567890abcdef1234567890abcdef";
-    db.execute(
-        "INSERT INTO occurrences(occurrence_id,path) VALUES (?, 'archive/nota.pdf')",
-        [id],
-    )
-    .unwrap();
-    db.execute_batch(
-        "INSERT INTO snapshot VALUES (1,'archive/nota.pdf.md','notes');
-        INSERT INTO terms(rowid,path,body) VALUES(1,'archive/nota.pdf','notes')",
-    )
-    .unwrap();
-    drop(db);
-    let generation = crate::Generation("0".repeat(32));
-    let groups = [vec![crate::OccurrenceId(id.into())]];
-    for rebuild in [false, true] {
-        if rebuild {
-            assert_eq!(
-                rebuild_index(workspace, binding, state)
-                    .unwrap()
-                    .schema_version,
-                2
-            );
-        }
-        let before = f.snapshot();
-        assert_eq!(
-            index_status(workspace, binding, state)
-                .unwrap()
-                .schema_version,
-            2
-        );
-        assert_eq!(
-            search_index(workspace, binding, state, "notes").unwrap()[0].occurrence_id,
-            id
-        );
-        assert!(matches!(
-            crate::inspect_index(workspace, binding, state),
-            Err(IndexError::NotRefreshed)
-        ));
-        assert!(matches!(
-            crate::assert_document(workspace, binding, state, &generation, &groups),
-            Err(IndexError::NotRefreshed)
-        ));
-        assert_eq!(f.snapshot(), before);
-    }
-    let sidecar = workspace.join("archive/nota.pdf.md");
-    fs::write(&sidecar, [0xff]).unwrap();
-    let before = f.snapshot();
-    assert!(matches!(
-        refresh_index(workspace, binding, state),
-        Err(IndexError::Source)
-    ));
-    assert_eq!(f.snapshot(), before);
-    fs::write(sidecar, "notes").unwrap();
-    assert_eq!(
-        refresh_index(workspace, binding, state)
-            .unwrap()
-            .schema_version,
-        14
-    );
-    let view = crate::inspect_index(workspace, binding, state).unwrap();
-    assert_eq!(view.occurrences[0].occurrence_id.0, id);
-    assert!(view.assertions.is_empty());
 }
 
 #[test]

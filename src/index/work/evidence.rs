@@ -1,4 +1,4 @@
-use super::{IndexError, Result, WorkVersion, check_number, history, ready};
+use super::{IndexError, Result, WorkVersion, check_number, history};
 use crate::{
     baseline,
     index::{StoreMode, commit_checkpoint, mail_intake, reply, with_checked_store, with_store},
@@ -8,22 +8,6 @@ use rusqlite::{OptionalExtension, TransactionBehavior};
 use rustix::fs::{Stat, fstat};
 use serde::Serialize;
 use std::{collections::BTreeMap, path::Path};
-
-pub(in crate::index) const MIGRATION: &str = "
-    ALTER TABLE work_versions ADD COLUMN case_name TEXT;
-    CREATE TABLE work_evidence (
-        sequence INTEGER PRIMARY KEY,
-        number INTEGER NOT NULL,
-        version INTEGER NOT NULL,
-        linked INTEGER NOT NULL CHECK(linked IN (0,1)),
-        path TEXT NOT NULL,
-        size INTEGER NOT NULL CHECK(size>=0),
-        sha256 TEXT NOT NULL CHECK(length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'),
-        recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-        FOREIGN KEY (number, version) REFERENCES work_versions(number, version)
-    ) STRICT;
-    CREATE INDEX work_evidence_item ON work_evidence(number, sha256, size, sequence);
-    PRAGMA user_version=12;";
 
 #[derive(Clone, Debug, Serialize)]
 pub struct WorkEvidence {
@@ -95,8 +79,7 @@ pub fn show_work(
     number: u32,
 ) -> Result<WorkReport> {
     check_number(number)?;
-    with_store(workspace, binding, state, false, |db, schema, _| {
-        ready(schema)?;
+    with_store(workspace, binding, state, false, |db, _| {
         let mut events: Vec<_> = history(db, number)?
             .into_iter()
             .map(|item| (item.version, WorkEvent::Version(item)))
@@ -168,11 +151,7 @@ pub fn show_work(
         Ok(WorkReport {
             history: events.into_iter().map(|(_, event)| event).collect(),
             evidence: evidence.into_iter().map(|(_, file)| file).collect(),
-            replies: if schema >= 13 {
-                reply::summaries(db, Some(number), None)?
-            } else {
-                Vec::new()
-            },
+            replies: reply::summaries(db, Some(number), None)?,
         })
     })
 }
@@ -186,8 +165,7 @@ pub fn change_work_evidence(
     change: WorkEvidenceChange<'_>,
 ) -> Result<WorkEvidenceUpdate> {
     check_number(number)?;
-    with_checked_store(workspace, binding, state, StoreMode::Write, |db, schema, verified, recheck| {
-        ready(schema)?;
+    with_checked_store(workspace, binding, state, StoreMode::Write, |db, verified, recheck| {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 = tx.query_one(
             "SELECT version FROM work_versions WHERE number=? ORDER BY version DESC LIMIT 1",

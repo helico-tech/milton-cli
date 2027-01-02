@@ -5,25 +5,6 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
-pub(super) const MIGRATION: &str = "
-    CREATE TABLE pending_append (
-        slot INTEGER PRIMARY KEY CHECK(slot=1),
-        changeset_id TEXT NOT NULL DEFAULT (lower(hex(randomblob(16))))
-            CHECK(length(changeset_id)=32 AND changeset_id NOT GLOB '*[^0-9a-f]*'),
-        origin TEXT NOT NULL CHECK(origin='caller_request'),
-        binding_sha256 TEXT NOT NULL,
-        archive_root TEXT NOT NULL,
-        original TEXT NOT NULL,
-        original_sha256 TEXT NOT NULL,
-        sidecar TEXT NOT NULL CHECK(sidecar=original || '.md'),
-        expected_sha256 TEXT NOT NULL,
-        proposed_sha256 TEXT NOT NULL,
-        prior BLOB NOT NULL,
-        suffix BLOB NOT NULL CHECK(length(suffix) BETWEEN 1 AND 4096),
-        CHECK(length(prior)+length(suffix)<=1048576)
-    ) STRICT;
-    PRAGMA user_version=4;";
-
 /// Pending recovery evidence, not an approval or a completed change.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct PendingAppend {
@@ -89,10 +70,7 @@ pub fn prepare_sidecar_append(
     if !(1..=4096).contains(&request.suffix.len()) || request.suffix.contains('\0') {
         return Err(IndexError::InvalidAppend);
     }
-    with_store(workspace, binding, state, true, |db, version, verified| {
-        if version < 4 {
-            return Err(IndexError::NotRefreshed);
-        }
+    with_store(workspace, binding, state, true, |db, verified| {
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if verified.root != request.archive_root
             || hex(&Sha256::digest(verified.bytes)) != request.binding_sha256
@@ -163,10 +141,7 @@ pub fn inspect_pending_append(
     binding: &Path,
     state: &Path,
 ) -> Result<Option<PendingAppend>> {
-    with_store(workspace, binding, state, false, |db, version, verified| {
-        if version < 4 {
-            return Err(IndexError::NotRefreshed);
-        }
+    with_store(workspace, binding, state, false, |db, verified| {
         pending(db, verified)
     })
 }

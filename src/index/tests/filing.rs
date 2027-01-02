@@ -27,23 +27,18 @@ pub(super) fn plan(w: &Path, b: &Path, s: &Path) -> Result<FilingPlan> {
 pub(super) fn prepare_rule_child(f: &Fixture, category: &str) {
     let (w, b, s) = (&f.workspace, &f.binding, &f.state);
     let view = crate::inspect_index(w, b, s).unwrap();
-    let version = if index_status(w, b, s).unwrap().schema_version >= 14 {
-        // The default fixture is a .pdf with no PDF header, so no tools run.
-        assert!(
-            crate::read_documents(w, b, s, false, |_, _, _| {})
-                .unwrap()
-                .stopped
-                .is_none()
-        );
-        3
-    } else {
-        2
-    };
+    // The default fixture is a .pdf with no PDF header, so no tools run.
+    assert!(
+        crate::read_documents(w, b, s, false, |_, _, _| {})
+            .unwrap()
+            .stopped
+            .is_none()
+    );
     let original = fs::read(w.join(&view.occurrences[0].path)).unwrap();
     let exe = b.with_file_name("rule-child");
     fs::write(b.with_file_name("rule.lua"), "return 'invoice'").unwrap();
     // Synthetic transport fixture for the commit-only test. CLI tests run actual Lua.
-    let candidate = serde_json::json!({"version":version,"category":category,"generation":view.generation,
+    let candidate = serde_json::json!({"version":3,"category":category,"generation":view.generation,
         "occurrence_id":view.occurrences[0].occurrence_id,
         "sha256":crate::baseline::hex(&Sha256::digest(&original))});
     fs::write(
@@ -482,7 +477,7 @@ fn unfinished_filing_blocks_other_writers_and_can_switch_to_undo() {
         let message = error.to_string();
         assert!(message.contains("milton filing apply") && message.contains("milton filing undo"));
     }
-    assert_eq!(index_status(w, b, s).unwrap().schema_version, 14);
+    assert_eq!(index_status(w, b, s).unwrap().schema_version, 15);
     assert_eq!(
         search_index(w, b, s, "notes").unwrap()[0].path,
         "archive/nota.pdf"
@@ -548,32 +543,21 @@ fn unfinished_filing_blocks_other_writers_and_can_switch_to_undo() {
 }
 
 #[test]
-fn schema_eight_refresh_keeps_exact_plans_and_approvals() {
+fn refresh_keeps_exact_plans_and_approvals() {
     let f = fixture();
     let (w, b, s) = (&f.workspace, &f.binding, &f.state);
     init_index(w, b, s).unwrap();
     refresh_index(w, b, s).unwrap();
-    Connection::open(s.join(STORE))
-        .unwrap()
-        .execute_batch(
-            "DROP TABLE document_terms; DROP TABLE document_paths; DROP TABLE document_content; DROP TABLE reply_sent; DROP TABLE reply_approvals; DROP TABLE reply_drafts; DROP TABLE work_evidence; DROP TABLE work_versions; DROP TABLE mail_imports; DROP TABLE filing_operations; PRAGMA user_version=8",
-        )
-        .unwrap();
     prepare_rule_child(&f, "invoice");
     let approved = propose(&f);
     approve(&f, &approved);
     prepare_rule_child(&f, "statement");
     let proposed = propose(&f);
-    assert_eq!(index_status(w, b, s).unwrap().schema_version, 8);
     assert_eq!(
         list_filing(w, b, s).unwrap()[0].state,
         FilingState::Approved
     );
-    assert_eq!(
-        apply_filing(w, b, s, &approved.plan_id).unwrap_err().code(),
-        "index_not_refreshed"
-    );
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 14);
+    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 15);
     let listed = list_filing(w, b, s).unwrap();
     for (entry, expected) in listed.iter().zip([&approved, &proposed]) {
         assert_eq!(entry.state, FilingState::Stale);
@@ -587,61 +571,4 @@ fn schema_eight_refresh_keeps_exact_plans_and_approvals() {
         apply_filing(w, b, s, &proposed.plan_id).unwrap_err().code(),
         "plan_not_approved"
     );
-}
-
-#[test]
-fn schema_seven_refresh_adds_filing_without_losing_history() {
-    let f = fixture();
-    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
-    let sources = fixture::snapshot(w);
-    init_index(w, b, s).unwrap();
-    seed_schema_four(&f);
-    with_store(w, b, s, true, |db, version, _| {
-        assert_eq!(version, 4);
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        filing::create_legacy_text(&tx)?;
-        tx.execute_batch(EXTRACTION_SEARCH)?;
-        Ok(tx.commit()?)
-    })
-    .unwrap();
-    let view = crate::inspect_index(w, b, s).unwrap();
-    let assertion = crate::assert_document(
-        w,
-        b,
-        s,
-        &view.generation,
-        &[vec![crate::OccurrenceId(
-            view.occurrences[0].occurrence_id.0.clone(),
-        )]],
-    )
-    .unwrap();
-    let pending =
-        crate::prepare_sidecar_append(w, b, s, &append(&crate::capture_baseline(w, b).unwrap()))
-            .unwrap();
-    let before = f.snapshot();
-    assert!(matches!(plan(w, b, s), Err(IndexError::NotRefreshed)));
-    assert!(matches!(
-        list_filing(w, b, s),
-        Err(IndexError::NotRefreshed)
-    ));
-    assert!(matches!(
-        approve_filing(w, b, s, &"0".repeat(64)),
-        Err(IndexError::NotRefreshed)
-    ));
-    assert_eq!(f.snapshot(), before);
-    assert_eq!(rebuild_index(w, b, s).unwrap().schema_version, 7);
-    assert_eq!(refresh_index(w, b, s).unwrap().schema_version, 14);
-    let after = crate::inspect_index(w, b, s).unwrap();
-    assert_ne!(after.generation, view.generation);
-    assert_eq!(
-        after.occurrences[0].occurrence_id,
-        view.occurrences[0].occurrence_id
-    );
-    assert_eq!(after.assertions, [assertion]);
-    assert_eq!(
-        crate::inspect_pending_append(w, b, s).unwrap(),
-        Some(pending)
-    );
-    assert!(list_filing(w, b, s).unwrap().is_empty());
-    assert_eq!(fixture::snapshot(w), sources);
 }

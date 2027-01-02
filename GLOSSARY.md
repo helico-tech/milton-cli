@@ -17,6 +17,9 @@ The organised collection of retained **Files** and their **Sidecars**.
 One stored copy at a particular location. Two copies can contain identical bytes.
 _Avoid_: Document
 
+**Index Store**:
+The private SQLite store for operational records and derived search terms. Initialising it creates the full schema; a refresh publishes observations from the **Archive**.
+
 **Occurrence**:
 A location in one store. Its identity survives absence and replacement, not a move to a new path.
 

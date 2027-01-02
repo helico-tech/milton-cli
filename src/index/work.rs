@@ -5,23 +5,7 @@ use std::{path::Path, str::FromStr};
 use unicode_normalization::UnicodeNormalization;
 
 mod evidence;
-pub(super) use evidence::MIGRATION as CASE_EVIDENCE_MIGRATION;
 pub use evidence::*;
-
-pub(super) const MIGRATION: &str = "
-    CREATE TABLE work_versions (
-        number INTEGER NOT NULL CHECK(number BETWEEN 1 AND 4294967295),
-        version INTEGER NOT NULL CHECK(version BETWEEN 1 AND 4294967295),
-        kind TEXT NOT NULL CHECK(kind IN ('task','expectation','obligation')),
-        state TEXT NOT NULL CHECK(state IN ('open','done','dropped')),
-        title TEXT NOT NULL,
-        party TEXT CHECK(party IS NOT NULL OR kind='task'),
-        due TEXT,
-        note TEXT,
-        recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-        PRIMARY KEY (number, version)
-    ) STRICT, WITHOUT ROWID;
-    PRAGMA user_version=11;";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -215,13 +199,6 @@ fn require_party(kind: WorkKind, party: &Option<String>) -> Result<()> {
     Ok(())
 }
 
-fn ready(version: u32) -> Result<()> {
-    if version < 12 {
-        return Err(IndexError::NotRefreshed);
-    }
-    Ok(())
-}
-
 fn check_number(number: u32) -> Result<()> {
     if number == 0 {
         return Err(IndexError::InvalidWorkNumber);
@@ -241,8 +218,7 @@ fn write(
         binding,
         state,
         StoreMode::Write,
-        |db, version, _, recheck| {
-            ready(version)?;
+        |db, _, recheck| {
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let update = change(&tx)?;
             if update.changed {
@@ -329,8 +305,7 @@ pub fn list_work(
     case: Option<&str>,
 ) -> Result<Vec<WorkVersion>> {
     let case = case.map(text).transpose()?;
-    with_store(workspace, binding, state, false, |db, version, _| {
-        ready(version)?;
+    with_store(workspace, binding, state, false, |db, _| {
         let mut stmt = db.prepare(&format!(
             "SELECT {ROW} FROM work_versions w WHERE (?1 OR w.state='open')
              AND (?2 IS NULL OR w.case_name=?2)

@@ -72,13 +72,13 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Index {
-    /// Create a new store in an empty private state directory.
+    /// Create a complete index store in an empty private state directory.
     Init(IndexPaths),
     /// Check an existing store without changing it.
     Status(IndexPaths),
     /// Resolve an interrupted database commit and verify the store.
     Recover(IndexPaths),
-    /// Refresh paths and paired Markdown, upgrading the store if necessary.
+    /// Publish archive paths, paired Markdown and current file observations.
     Refresh(IndexPaths),
     /// Read PDF, JPEG, PNG and TIFF text from the last refresh.
     Read {
@@ -674,16 +674,21 @@ fn print_document_read(cli: &Cli, p: &IndexPaths, retry: bool) -> Result<()> {
 
 fn print_filing_text(
     out: &mut impl Write,
-    evidence: Option<&milton::FilingTextEvidence>,
+    evidence: &milton::FilingTextEvidence,
+    paired: Option<bool>,
 ) -> io::Result<()> {
     use milton::FilingTextEvidence::*;
     let shortened = match evidence {
-        None => return Ok(()),
-        Some(Note { shortened }) => {
-            writeln!(out, "Rule text: Paired note (empty if absent).")?;
+        Note { shortened } => {
+            let source = match paired {
+                Some(true) => "Paired note.",
+                Some(false) => "No paired note.",
+                None => "Paired note (empty if absent).",
+            };
+            writeln!(out, "Rule text: {source}")?;
             *shortened
         }
-        Some(Document {
+        Document {
             recorded_at,
             recognized_pages,
             failed_pages,
@@ -691,7 +696,14 @@ fn print_filing_text(
             empty,
             shortened,
             notes_shortened,
-        }) => {
+        } => {
+            if let Some(paired) = paired {
+                writeln!(
+                    out,
+                    "Paired note: {}.",
+                    if paired { "present" } else { "absent" }
+                )?;
+            }
             writeln!(
                 out,
                 "Rule text: Document text recorded at {}.",
@@ -971,7 +983,7 @@ fn run(cli: &Cli) -> Result<()> {
                 };
                 let e = &plan.evidence;
                 writeln!(out, "Plan: {}\nCategory: {}", plan.plan_id, e.category)?;
-                print_filing_text(out, e.text_evidence.as_ref())?;
+                print_filing_text(out, &e.text_evidence, Some(e.sidecar.is_some()))?;
                 if e.create_category {
                     writeln!(out, "The category folder would be created.")?;
                 }
@@ -1000,7 +1012,7 @@ fn run(cli: &Cli) -> Result<()> {
             }
             write_report(cli, |out| {
                 writeln!(out, "Approved plan: {}", report.plan_id)?;
-                print_filing_text(out, report.text_evidence.as_ref())
+                print_filing_text(out, &report.text_evidence, None)
             });
             return Ok(());
         }

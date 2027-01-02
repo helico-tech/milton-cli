@@ -21,20 +21,6 @@ mod names;
 use archive::{Locations, checkpoint};
 pub use fetch::*;
 
-pub(super) const MIGRATION: &str = "
-    CREATE TABLE mail_imports (
-        sequence INTEGER PRIMARY KEY,
-        sha256 TEXT NOT NULL,
-        folder TEXT NOT NULL,
-        token TEXT NOT NULL,
-        outcome TEXT NOT NULL CHECK(outcome IN ('pending','completed','cancelled')),
-        evidence TEXT NOT NULL
-    ) STRICT;
-    CREATE UNIQUE INDEX mail_one_pending ON mail_imports(outcome) WHERE outcome='pending';
-    CREATE UNIQUE INDEX mail_active_message ON mail_imports(sha256) WHERE outcome<>'cancelled';
-    CREATE UNIQUE INDEX mail_active_folder ON mail_imports(folder) WHERE outcome<>'cancelled';
-    PRAGMA user_version=10;";
-
 #[derive(Debug, Serialize)]
 pub struct MailImport {
     pub status: MailImportStatus,
@@ -161,20 +147,12 @@ fn pending(db: &Connection) -> Result<Option<Record>> {
         .optional()?)
 }
 
-pub(super) fn require_no_pending(db: &Connection, version: u32) -> Result<()> {
-    if version >= 10
-        && db
-            .prepare("SELECT 1 FROM mail_imports WHERE outcome='pending'")?
-            .exists([])?
+pub(super) fn require_no_pending(db: &Connection) -> Result<()> {
+    if db
+        .prepare("SELECT 1 FROM mail_imports WHERE outcome='pending'")?
+        .exists([])?
     {
         return Err(MailInProgress);
-    }
-    Ok(())
-}
-
-fn require_mail(version: u32) -> Result<()> {
-    if version < 10 {
-        return Err(NotRefreshed);
     }
     Ok(())
 }
@@ -190,9 +168,8 @@ fn writer<T>(
         binding,
         state,
         StoreMode::Write,
-        |db, version, v, recheck| {
-            require_mail(version)?;
-            filing::require_no_unfinished(db, version)?;
+        |db, v, recheck| {
+            filing::require_no_unfinished(db)?;
             op(db, v, recheck)
         },
     )
@@ -345,8 +322,7 @@ fn cancel_pending(
 
 /// Report import history; distinguish an interrupted write from a verified pending publication.
 pub fn list_mail(workspace: &Path, binding: &Path, state: &Path) -> Result<MailListing> {
-    with_store(workspace, binding, state, false, |db, version, v| {
-        require_mail(version)?;
+    with_store(workspace, binding, state, false, |db, v| {
         let mut stmt = db.prepare(&format!("SELECT {ROW} FROM mail_imports ORDER BY sequence"))?;
         let mut messages = Vec::new();
         let mut sources = BTreeMap::<_, Vec<String>>::new();

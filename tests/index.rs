@@ -50,7 +50,10 @@ impl Fixture {
             ("assert-document", status_code),
             (
                 "init",
-                if status_code == "interrupted_commit" {
+                if matches!(
+                    status_code,
+                    "interrupted_commit" | "unsupported_index_schema"
+                ) {
                     status_code
                 } else {
                     "invalid_index_state"
@@ -80,7 +83,7 @@ impl Fixture {
         let out = self.cli(action).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         assert!(out.stderr.is_empty());
-        assert_eq!(out.stdout, b"{\"schema_version\":1}\n");
+        assert_eq!(out.stdout, b"{\"schema_version\":15}\n");
     }
     fn success(&self, action: &str, args: &[&str]) -> serde_json::Value {
         let out = self.cli(action).args(args).output().unwrap();
@@ -306,7 +309,7 @@ fn invalid_search_never_echoes_input_or_changes_state() {
 }
 
 #[test]
-fn only_explicit_refresh_upgrades_the_verified_store() {
+fn init_creates_the_complete_schema_before_refresh() {
     let f = fixture();
     let empty = f.snapshot();
     for action in ["refresh", "rebuild"] {
@@ -314,6 +317,17 @@ fn only_explicit_refresh_upgrades_the_verified_store() {
         assert_eq!(f.snapshot(), empty);
     }
     f.valid("init");
+    let schema = || {
+        let db = rusqlite::Connection::open(f.db()).unwrap();
+        let mut stmt = db
+            .prepare("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let initial_schema = schema();
     let before = f.snapshot();
     error(
         f.cli("search").arg("nota").output().unwrap(),
@@ -325,8 +339,9 @@ fn only_explicit_refresh_upgrades_the_verified_store() {
     for action in ["refresh", "status", "refresh"] {
         assert_eq!(
             f.success(action, &[]),
-            serde_json::json!({"schema_version":14})
+            serde_json::json!({"schema_version":15})
         );
+        assert_eq!(schema(), initial_schema);
     }
 }
 
@@ -396,7 +411,7 @@ fn recovery_resolves_stale_journals_without_changing_database() {
     f.valid("init");
     f.success("refresh", &[]);
     let healthy = f.snapshot();
-    let report = |recovered| serde_json::json!({"schema_version":14, "recovered":recovered});
+    let report = |recovered| serde_json::json!({"schema_version":15, "recovered":recovered});
     let mut damaged = [0; 4096];
     damaged[0] = 1; // Nonzero, but not valid rollback-journal magic.
     for contents in [&[][..], &[0; 4096], &damaged] {
@@ -502,7 +517,12 @@ fn rejects_substitution_unknown_schema_and_unsupported_versions() {
     f.rejected_at(&f.state, "invalid_index_database");
     for sql in [
         "CREATE TABLE foreign_state (value)",
+        "DROP TABLE document_terms",
+        "DROP INDEX mail_one_pending",
+        "ALTER TABLE document_content ADD COLUMN unexpected TEXT",
+        "DELETE FROM publication",
         "PRAGMA user_version=0",
+        "PRAGMA user_version=1",
         "PRAGMA user_version=2",
         "PRAGMA user_version=3",
         "PRAGMA user_version=4",
@@ -516,6 +536,7 @@ fn rejects_substitution_unknown_schema_and_unsupported_versions() {
         "PRAGMA user_version=12",
         "PRAGMA user_version=13",
         "PRAGMA user_version=14",
+        "PRAGMA user_version=16",
         "PRAGMA journal_mode=WAL",
     ] {
         fs::write(f.db(), &good).unwrap();
@@ -523,7 +544,12 @@ fn rejects_substitution_unknown_schema_and_unsupported_versions() {
             .unwrap()
             .execute_batch(sql)
             .unwrap();
-        f.rejected_at(&f.state, "invalid_index_database");
+        let code = if sql.starts_with("PRAGMA user_version") {
+            "unsupported_index_schema"
+        } else {
+            "invalid_index_database"
+        };
+        f.rejected_at(&f.state, code);
     }
 }
 
@@ -647,13 +673,13 @@ fn only_explicit_init_creates_a_persistent_store() {
     let f = fixture();
     assert!(f.status().is_err());
     assert_eq!(fs::read_dir(&f.state).unwrap().count(), 0);
-    assert_eq!(f.init().unwrap().schema_version, 1);
+    assert_eq!(f.init().unwrap().schema_version, 15);
     let db = fs::read(f.db()).unwrap();
     assert!(db.starts_with(b"SQLite format 3\0"));
     for token in [b"workspace-secret", b"archive-secret!!"] {
         assert!(!db.windows(16).any(|s| s == token));
     }
-    assert_eq!(f.status().unwrap().schema_version, 1);
+    assert_eq!(f.status().unwrap().schema_version, 15);
     assert!(f.init().is_err());
     let relocated = f.state.with_file_name("relocated");
     fs::rename(&f.state, &relocated).unwrap();
@@ -661,7 +687,7 @@ fn only_explicit_init_creates_a_persistent_store() {
         milton::index_status(&f.workspace, &f.binding, &relocated)
             .unwrap()
             .schema_version,
-        1
+        15
     );
     fs::rename(relocated, &f.state).unwrap();
     assert_eq!(fs::read(f.db()).unwrap(), db);

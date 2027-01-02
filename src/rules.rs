@@ -114,7 +114,7 @@ impl std::fmt::Display for RuleError {
 impl std::error::Error for RuleError {}
 
 // Update this by hand when the bundled Lua, offered functions or limits change.
-const RUNTIME_REVISION: &str = "lua-5.5.1-rules-3";
+const RUNTIME_REVISION: &str = "lua-5.5.1-rules-4";
 const RULE_LIMIT: usize = 32 * 1024;
 const MEMORY_LIMIT: usize = 4 * 1024 * 1024;
 const INSTRUCTION_LIMIT: u32 = 5_000_000;
@@ -228,12 +228,7 @@ fn evaluate_rule(
     let preview = context.preview(&output).map_err(|_| InvalidResult)?;
     Ok(RulePreview {
         rule_revision: hex(&Sha256::digest(rule)),
-        runtime_revision: if context.version == 2 {
-            RUNTIME_REVISION
-        } else {
-            "lua-5.5.1-rules-4"
-        }
-        .into(),
+        runtime_revision: RUNTIME_REVISION.into(),
         preview,
     })
 }
@@ -395,9 +390,7 @@ fn environment(lua: &Lua, context: &Context) -> mlua::Result<Table> {
     )?;
     input.raw_set("name", context.name.as_str())?;
     input.raw_set("text", context.text())?;
-    if context.version == 3 {
-        input.raw_set("notes", context.notes())?;
-    }
+    input.raw_set("notes", context.notes())?;
     env.raw_set("input", input)?;
     Ok(env)
 }

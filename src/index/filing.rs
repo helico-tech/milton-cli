@@ -12,19 +12,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs::File, path::Path};
 
-pub(super) const MIGRATION: &str = "
-    CREATE TABLE filing_plans (
-        sequence INTEGER PRIMARY KEY,
-        plan_id TEXT NOT NULL UNIQUE,
-        evidence TEXT NOT NULL
-    ) STRICT;
-    CREATE TABLE filing_approvals (
-        plan_id TEXT PRIMARY KEY NOT NULL REFERENCES filing_plans(plan_id)
-    ) STRICT;
-    PRAGMA user_version=8;";
-
 mod execution;
-pub(super) use execution::{EXECUTION_MIGRATION, require_no_unfinished};
+pub(super) use execution::require_no_unfinished;
 pub use execution::{FilingResult, apply_filing, undo_filing};
 
 pub struct FilingRequest<'a> {
@@ -57,8 +46,7 @@ pub struct FilingEvidence {
     pub rule_revision: String,
     pub runtime_revision: String,
     pub input_revision: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub text_evidence: Option<FilingTextEvidence>,
+    pub text_evidence: FilingTextEvidence,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -89,8 +77,7 @@ pub struct FilingMove {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct FilingApproval {
     pub plan_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text_evidence: Option<FilingTextEvidence>,
+    pub text_evidence: FilingTextEvidence,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -108,10 +95,6 @@ pub enum FilingState {
 pub struct ListedFilingPlan {
     pub state: FilingState,
     pub plan: FilingPlan,
-}
-
-fn require_filing(version: u32) -> Result<()> {
-    (version >= 8).then_some(()).ok_or(IndexError::NotRefreshed)
 }
 
 fn encode(evidence: &FilingEvidence) -> Result<(String, String)> {
@@ -141,69 +124,56 @@ pub fn plan_filing(
     state: &Path,
     request: &FilingRequest<'_>,
 ) -> Result<Option<FilingPlan>> {
-    write_filing(
-        workspace,
-        binding,
-        state,
-        |db, version, verified, recheck| {
-            let version_before_rule = super::data_version(db)?;
-            let mut categories = request.categories.to_vec();
-            categories.sort_unstable();
-            if !preview::valid_categories(&categories) {
-                return Err(IndexError::InvalidCategories);
-            }
-            let source = Source::read(
-                db,
-                verified,
-                request.generation,
-                request.occurrence_id,
-                categories,
-                version >= 14,
-            )?;
-            execution::require_fresh_after_undo(
-                db,
-                version,
-                request.generation,
-                request.occurrence_id,
-            )?;
-            let preview =
-                rules::preview_rule_file(request.executable, &source.context, request.rule)
-                    .map_err(IndexError::Rule)?;
-            let Some(proposal) = preview.preview.proposal else {
-                recheck()?;
-                source.recheck(verified, None)?;
-                return Ok(None);
-            };
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if generation(&tx)? != proposal.generation {
-                return Err(IndexError::StaleGeneration);
-            }
-            if super::data_version(&tx)? != version_before_rule {
-                return Err(IndexError::State);
-            }
-            let (create_category, original, sidecar) =
-                source.moves(verified, &proposal.category)?;
-            let evidence = FilingEvidence {
-                generation: proposal.generation,
-                occurrence_id: proposal.occurrence_id,
-                category: proposal.category,
-                categories: source.context.categories.clone(),
-                create_category,
-                original,
-                sidecar,
-                rule_revision: preview.rule_revision,
-                runtime_revision: preview.runtime_revision,
-                input_revision: preview.preview.input_revision,
-                text_evidence: source.text_evidence.clone(),
-            };
-            let (plan_id, body) = encode(&evidence)?;
-            tx.execute("INSERT INTO filing_plans(plan_id,evidence) VALUES (?,?) ON CONFLICT(plan_id) DO NOTHING", (&plan_id, &body))?;
+    write_filing(workspace, binding, state, |db, verified, recheck| {
+        let version_before_rule = super::data_version(db)?;
+        let mut categories = request.categories.to_vec();
+        categories.sort_unstable();
+        if !preview::valid_categories(&categories) {
+            return Err(IndexError::InvalidCategories);
+        }
+        let source = Source::read(
+            db,
+            verified,
+            request.generation,
+            request.occurrence_id,
+            categories,
+        )?;
+        execution::require_fresh_after_undo(db, request.generation, request.occurrence_id)?;
+        let preview = rules::preview_rule_file(request.executable, &source.context, request.rule)
+            .map_err(IndexError::Rule)?;
+        let Some(proposal) = preview.preview.proposal else {
             recheck()?;
-            source.recheck(verified, Some(&evidence.category))?;
-            commit_checkpoint(tx, "filing_plan")?;
-            Ok(Some(FilingPlan { plan_id, evidence }))
-        },
-    )
+            source.recheck(verified, None)?;
+            return Ok(None);
+        };
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if generation(&tx)? != proposal.generation {
+            return Err(IndexError::StaleGeneration);
+        }
+        if super::data_version(&tx)? != version_before_rule {
+            return Err(IndexError::State);
+        }
+        let (create_category, original, sidecar) = source.moves(verified, &proposal.category)?;
+        let evidence = FilingEvidence {
+            generation: proposal.generation,
+            occurrence_id: proposal.occurrence_id,
+            category: proposal.category,
+            categories: source.context.categories.clone(),
+            create_category,
+            original,
+            sidecar,
+            rule_revision: preview.rule_revision,
+            runtime_revision: preview.runtime_revision,
+            input_revision: preview.preview.input_revision,
+            text_evidence: source.text_evidence.clone(),
+        };
+        let (plan_id, body) = encode(&evidence)?;
+        tx.execute("INSERT INTO filing_plans(plan_id,evidence) VALUES (?,?) ON CONFLICT(plan_id) DO NOTHING", (&plan_id, &body))?;
+        recheck()?;
+        source.recheck(verified, Some(&evidence.category))?;
+        commit_checkpoint(tx, "filing_plan")?;
+        Ok(Some(FilingPlan { plan_id, evidence }))
+    })
 }
 
 /// Explicitly approve one recorded revision, after checking the same live inputs
@@ -217,31 +187,26 @@ pub fn approve_filing(
     if !preview::lower_hex(plan_id, 64) {
         return Err(IndexError::PlanNotFound);
     }
-    write_filing(
-        workspace,
-        binding,
-        state,
-        |db, version, verified, recheck| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let plan = load_plan(&tx, plan_id)?;
-            let e = &plan.evidence;
-            let source = approved_inputs(&tx, verified, e)?;
-            execution::require_fresh_after_undo(&tx, version, &e.generation, &e.occurrence_id)?;
-            tx.execute(
-                "INSERT INTO filing_approvals(plan_id) VALUES (?) ON CONFLICT(plan_id) DO NOTHING",
-                [plan_id],
-            )?;
-            recheck()?;
-            source
-                .recheck(verified, Some(&plan.evidence.category))
-                .map_err(stale)?;
-            commit_checkpoint(tx, "filing_approval")?;
-            Ok(FilingApproval {
-                plan_id: plan.plan_id,
-                text_evidence: plan.evidence.text_evidence,
-            })
-        },
-    )
+    write_filing(workspace, binding, state, |db, verified, recheck| {
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let plan = load_plan(&tx, plan_id)?;
+        let e = &plan.evidence;
+        let source = approved_inputs(&tx, verified, e)?;
+        execution::require_fresh_after_undo(&tx, &e.generation, &e.occurrence_id)?;
+        tx.execute(
+            "INSERT INTO filing_approvals(plan_id) VALUES (?) ON CONFLICT(plan_id) DO NOTHING",
+            [plan_id],
+        )?;
+        recheck()?;
+        source
+            .recheck(verified, Some(&plan.evidence.category))
+            .map_err(stale)?;
+        commit_checkpoint(tx, "filing_approval")?;
+        Ok(FilingApproval {
+            plan_id: plan.plan_id,
+            text_evidence: plan.evidence.text_evidence,
+        })
+    })
 }
 
 fn load_plan(db: &Connection, plan_id: &str) -> Result<FilingPlan> {
@@ -267,7 +232,6 @@ fn approved_inputs(
         &e.generation,
         &e.occurrence_id,
         e.categories.clone(),
-        e.text_evidence.is_some(),
     )
     .map_err(stale)?;
     if !source.context.categories.contains(&e.category) {
@@ -292,17 +256,16 @@ fn write_filing<T>(
     workspace: &Path,
     binding: &Path,
     state: &Path,
-    op: impl FnOnce(&mut Connection, u32, &storage::Verified, &dyn Fn() -> Result<()>) -> Result<T>,
+    op: impl FnOnce(&mut Connection, &storage::Verified, &dyn Fn() -> Result<()>) -> Result<T>,
 ) -> Result<T> {
     with_checked_store(
         workspace,
         binding,
         state,
         StoreMode::Write,
-        |db, version, verified, recheck| {
-            require_filing(version)?;
-            super::require_no_unfinished(db, version)?;
-            op(db, version, verified, recheck)
+        |db, verified, recheck| {
+            super::require_no_unfinished(db)?;
+            op(db, verified, recheck)
         },
     )
     .map(|(result, _)| result)
@@ -327,22 +290,15 @@ pub fn list_filing(
     binding: &Path,
     state: &Path,
 ) -> Result<Vec<ListedFilingPlan>> {
-    with_store(workspace, binding, state, false, |db, version, _| {
-        require_filing(version)?;
+    with_store(workspace, binding, state, false, |db, _| {
         let current = generation(db)?;
-        let (operation, join) = if version >= 9 {
-            (
-                "o.undo, o.outcome",
-                "LEFT JOIN filing_operations o ON o.sequence=(
-                SELECT max(sequence) FROM filing_operations WHERE plan_id=p.plan_id)",
-            )
-        } else {
-            ("NULL, NULL", "")
-        };
-        let mut stmt = db.prepare(&format!(
-            "SELECT p.plan_id, evidence, a.plan_id IS NOT NULL, {operation} FROM filing_plans p
-             LEFT JOIN filing_approvals a USING(plan_id) {join} ORDER BY p.sequence"
-        ))?;
+        let mut stmt = db.prepare(
+            "SELECT p.plan_id, evidence, a.plan_id IS NOT NULL, o.undo, o.outcome FROM filing_plans p
+             LEFT JOIN filing_approvals a USING(plan_id)
+             LEFT JOIN filing_operations o ON o.sequence=(
+                SELECT max(sequence) FROM filing_operations WHERE plan_id=p.plan_id)
+             ORDER BY p.sequence"
+        )?;
         let mut rows = stmt.query([])?;
         let mut plans = Vec::new();
         while let Some(row) = rows.next()? {
@@ -376,7 +332,7 @@ struct Source {
     original: Stat,
     sidecar: Option<(Stat, String)>,
     context: preview::Context,
-    text_evidence: Option<FilingTextEvidence>,
+    text_evidence: FilingTextEvidence,
 }
 
 fn shorten(text: &mut String, limit: usize) -> bool {
@@ -477,7 +433,6 @@ impl Source {
         expected: &Generation,
         id: &OccurrenceId,
         categories: Vec<String>,
-        modern: bool,
     ) -> Result<Self> {
         use IndexError::DocumentChanged as InvalidSource;
         if generation(db)? != *expected {
@@ -512,15 +467,17 @@ impl Source {
         } else {
             return Err(InvalidSource);
         };
-        let (text, notes, text_evidence) = if modern {
-            let mut notes = body;
-            if let Some(read) = document_text::for_filing(db, name, &file, original.st_size, &hash)?
-            {
-                let mut text = read.body.unwrap_or_default();
-                let empty = text.is_empty();
-                let shortened = shorten(&mut text, preview::TEXT_LIMIT);
-                let notes_shortened = shorten(&mut notes, preview::TEXT_LIMIT - text.len());
-                let evidence = FilingTextEvidence::Document {
+        let mut notes = body;
+        let (text, text_evidence) = if let Some(read) =
+            document_text::for_filing(db, name, &file, original.st_size, &hash)?
+        {
+            let mut text = read.body.unwrap_or_default();
+            let empty = text.is_empty();
+            let shortened = shorten(&mut text, preview::TEXT_LIMIT);
+            let notes_shortened = shorten(&mut notes, preview::TEXT_LIMIT - text.len());
+            (
+                Some(text),
+                FilingTextEvidence::Document {
                     recorded_at: read.recorded_at,
                     recognized_pages: read.recognized_pages,
                     failed_pages: read.failed_pages,
@@ -528,41 +485,21 @@ impl Source {
                     empty,
                     shortened,
                     notes_shortened,
-                };
-                (Some(text), Some(notes), Some(evidence))
-            } else {
-                let shortened = shorten(&mut notes, preview::TEXT_LIMIT);
-                (
-                    None,
-                    Some(notes),
-                    Some(FilingTextEvidence::Note { shortened }),
-                )
-            }
+                },
+            )
         } else {
-            // Old plans retain their exact observation, including the old extraction check.
-            let extracted: Option<([u8; 32], String)> = db.query_one(
-                "SELECT input_sha256, retained_text FROM extraction_attempts WHERE generation=? AND occurrence_id=? AND status='succeeded'",
-                (&expected.0, &id.0), |r| Ok((r.get(0)?, r.get(1)?)),
-            ).optional()?;
-            let text = match extracted {
-                Some((stored_hash, text)) if stored_hash == hash => text,
-                Some(_) => return Err(InvalidSource),
-                None => body,
-            };
-            if text.len() > preview::TEXT_LIMIT {
-                return Err(IndexError::Rule(RuleError::LimitExceeded));
-            }
-            (Some(text), None, None)
+            let shortened = shorten(&mut notes, preview::TEXT_LIMIT);
+            (None, FilingTextEvidence::Note { shortened })
         };
         let context = preview::Context {
-            version: if modern { 3 } else { 2 },
+            version: 3,
             generation: expected.0.clone(),
             occurrence_id: id.0.clone(),
             sha256: baseline::hex(&hash),
             categories,
             name: name.into(),
             text,
-            notes,
+            notes: Some(notes),
         };
         context
             .validate()
@@ -652,89 +589,4 @@ impl Source {
         };
         Ok((create, original, sidecar))
     }
-}
-
-// Bundled SQLite skips parsing CHECK constraints on read-only opens. Apply exactly
-// the same predicate when verifying history, independently of integrity_check.
-const LEGACY_TEXT_VALID: &str = "
-    length(attempt_id)=32 AND length(CAST(attempt_id AS BLOB))=32 AND attempt_id NOT GLOB '*[^0-9a-f]*'
-    AND length(generation)=32 AND length(CAST(generation AS BLOB))=32 AND generation NOT GLOB '*[^0-9a-f]*'
-    AND length(occurrence_id)=32 AND length(CAST(occurrence_id AS BLOB))=32 AND occurrence_id NOT GLOB '*[^0-9a-f]*'
-    AND length(input_sha256)=32 AND profile='p5-stdin-utf8-v1'
-    AND length(expected_adapter)=32 AND length(expected_engine)=32 AND length(expected_model)=32
-    AND (observed_adapter IS NULL OR length(observed_adapter)=32)
-    AND (observed_engine IS NULL OR length(observed_engine)=32)
-    AND (observed_model IS NULL OR length(observed_model)=32)
-    AND status IN ('started','failed','succeeded')
-    AND (status='failed')=(failure IS NOT NULL)
-    AND (failure IS NULL OR failure IN ('unavailable','revision_mismatch','adapter_failed','source_changed','invalid_output'))
-    AND (status='succeeded')=(retained_text IS NOT NULL)
-    AND (retained_text IS NULL OR (length(CAST(retained_text AS BLOB)) BETWEEN 1 AND 1048576 AND instr(retained_text,char(0))=0))
-    AND (status!='succeeded' OR delivered_sha256 IS NOT NULL)
-    AND (delivered_sha256 IS NULL OR (delivered_sha256=input_sha256 AND status!='started'
-        AND failure IS NOT 'unavailable' AND failure IS NOT 'revision_mismatch'
-        AND observed_adapter IS expected_adapter AND observed_engine IS expected_engine AND observed_model IS expected_model))";
-
-pub(super) fn create_legacy_text(db: &rusqlite::Connection) -> Result<()> {
-    db.execute_batch(&format!("
-    CREATE TABLE extraction_attempts (
-        sequence INTEGER PRIMARY KEY,
-        attempt_id TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
-        prior_id TEXT UNIQUE REFERENCES extraction_attempts(attempt_id),
-        generation TEXT NOT NULL,
-        occurrence_id TEXT NOT NULL REFERENCES occurrences(occurrence_id),
-        input_sha256 BLOB NOT NULL,
-        profile TEXT NOT NULL,
-        expected_adapter BLOB NOT NULL,
-        expected_engine BLOB NOT NULL,
-        expected_model BLOB NOT NULL,
-        observed_adapter BLOB,
-        observed_engine BLOB,
-        observed_model BLOB,
-        delivered_sha256 BLOB,
-        status TEXT NOT NULL,
-        failure TEXT,
-        retained_text TEXT,
-        CHECK({LEGACY_TEXT_VALID})
-    ) STRICT;
-    CREATE UNIQUE INDEX extraction_roots ON extraction_attempts(generation,occurrence_id) WHERE prior_id IS NULL;
-    PRAGMA user_version=6;"))?;
-    Ok(())
-}
-
-pub(super) fn validate_legacy_text(db: &rusqlite::Connection) -> Result<()> {
-    if db
-        .prepare(&format!(
-            "SELECT 1 FROM extraction_attempts WHERE ({LEGACY_TEXT_VALID}) IS NOT TRUE"
-        ))?
-        .exists([])?
-    {
-        return Err(IndexError::Database);
-    }
-    // Occurrences survive removal; only the current generation has a live snapshot.
-    if db
-        .prepare(
-            "SELECT 1 FROM extraction_attempts a JOIN publication USING(generation)
-         WHERE NOT EXISTS (SELECT 1 FROM occurrences JOIN snapshot USING(row_id)
-                           WHERE occurrence_id=a.occurrence_id)",
-        )?
-        .exists([])?
-    {
-        return Err(IndexError::Database);
-    }
-    // Foreign keys establish existence, not chronology or continuity across a retry.
-    if db.prepare("SELECT 1 FROM extraction_attempts a JOIN extraction_attempts p ON a.prior_id=p.attempt_id
-        WHERE p.sequence>=a.sequence OR p.status='succeeded'
-           OR (p.generation,p.occurrence_id,p.input_sha256,p.expected_adapter,p.expected_engine,p.expected_model)
-           != (a.generation,a.occurrence_id,a.input_sha256,a.expected_adapter,a.expected_engine,a.expected_model)")?.exists([])? {
-        return Err(IndexError::Database);
-    }
-    // SQLite permits invalid UTF-8 even in STRICT TEXT. Borrow one bounded value at a time.
-    let mut stmt = db
-        .prepare("SELECT retained_text FROM extraction_attempts WHERE retained_text IS NOT NULL")?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        row.get_ref(0)?.as_str().map_err(|_| IndexError::Database)?;
-    }
-    Ok(())
 }

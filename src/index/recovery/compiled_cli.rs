@@ -203,7 +203,10 @@ fn refuses_rehearsal_schema(cli: &Path, run: &Rehearsal) {
         assert_eq!(
             serde_json::from_slice::<Value>(&out.stderr).unwrap(),
             json!({
-                "error": {"code": "invalid_index_database", "message": "index operation failed: invalid_index_database"}
+                "error": {
+                    "code": "unsupported_index_schema",
+                    "message": "This index was made by a different development version of Milton. Create a new index with `milton index init` in a separate empty state directory."
+                }
             })
         );
         assert_eq!(fixture::snapshot(&state), before);

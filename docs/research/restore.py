@@ -17,7 +17,7 @@ BACKUP_LIMIT = 1024 * 1024
 EVIDENCE_LIMIT = 16384
 STORE = 'state/index/store.sqlite3'
 # Pinned from independent, CLI-verified fresh stores, never from a backup (see restore.md).
-SCHEMA_14_SHA256 = '6faba49bd9fb6183617dbcd13670ee994d20ba7bebea9965c5b640ff5bf9ed02'
+SCHEMA_15_SHA256 = 'fdfc929899a50b4fe2d92cd1ee973460cbacacc30188452e07e750f5392acc55'
 ARCHIVE = 'workspace/archive'
 SCAN_TEXT = 'Synthetic recognized words'
 SCAN = b'\x89PNG\r\n\x1a\n' + SCAN_TEXT.encode()
@@ -154,10 +154,10 @@ def check_store(root, files, view):
             require(db.execute(query, params).fetchall() == expected, f'{name} mismatch')
 
         check('journal', 'PRAGMA journal_mode', [('delete',)])
-        check('schema', 'PRAGMA user_version', [(14,)])
+        check('schema', 'PRAGMA user_version', [(15,)])
         objects = db.execute('SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name').fetchall()
         require(sha256(json.dumps(objects, separators=(',', ':')).encode()).hexdigest()
-                == SCHEMA_14_SHA256, 'schema objects mismatch')
+                == SCHEMA_15_SHA256, 'schema objects mismatch')
         check('filing plans', 'SELECT * FROM filing_plans', [])
         check('filing approvals', 'SELECT * FROM filing_approvals', [])
         check('filing operations', 'SELECT * FROM filing_operations', [])
@@ -182,7 +182,8 @@ def check_store(root, files, view):
         check('integrity', 'PRAGMA integrity_check', [('ok',)])
         check('foreign keys', 'PRAGMA foreign_key_check', [])
         check('ownership', 'SELECT id,digest FROM ownership', [(1, owner)])
-        check('publication', 'SELECT id,generation FROM publication', [(1, view['generation'])])
+        check('publication', 'SELECT id,generation,published FROM publication',
+              [(1, view['generation'], 1)])
         check('occurrences', 'SELECT occurrence_id,path FROM occurrences ORDER BY path', occurrences)
         check('documents', 'SELECT document_id,generation,origin FROM documents ORDER BY rowid', documents)
         check('representations', '''SELECT representation_id,document_id,generation
@@ -287,7 +288,7 @@ def rehearsal():
                 require(edit.rowcount == 2, 'missing historical control')
         reject(encode({**files, STORE: copy.read_bytes()}), evidence, 'backup mismatch')
 
-    # These valid SQLite stores still claim version 14. Match each test digest so
+    # These valid SQLite stores still claim version 15. Match each test digest so
     # the structural check, not the byte comparison, must reject the change.
     for change in ('DROP TABLE filing_approvals',
                    'DROP INDEX filing_one_pending', 'DROP INDEX mail_one_pending', 'DROP TABLE work_versions',
@@ -301,7 +302,7 @@ def rehearsal():
             copy.write_bytes(files[STORE])
             with closing(sqlite3.connect(copy)) as db:
                 db.execute(change)
-                require(db.execute('PRAGMA user_version').fetchone() == (14,), 'wrong control version')
+                require(db.execute('PRAGMA user_version').fetchone() == (15,), 'wrong control version')
                 require(db.execute('PRAGMA integrity_check').fetchall() == [('ok',)], 'invalid control')
             changed = copy.read_bytes()
             test_evidence = json.loads(evidence)

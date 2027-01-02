@@ -97,7 +97,7 @@ impl Docs {
     fn refresh(&self) {
         assert_eq!(
             parse(&success(self.cli("refresh").arg("--json").output().unwrap()).stdout)["schema_version"],
-            14
+            15
         );
     }
 
@@ -452,42 +452,6 @@ fn shares_content_and_refuses_changed_paths_until_refresh() {
     assert_eq!(d.read(&[], 0)["already_read"], 2);
     assert_eq!(d.calls(), "tesseract --list-langs\n");
     assert_eq!(d.text("back.png")["text"], "changed");
-}
-
-#[test]
-fn only_refresh_migrates_schema_13_and_preserves_its_snapshot() {
-    let d = Docs::new();
-    d.doc("x.png", PNG, b"sample");
-    fs::write(d.archive().join("x.png.md"), "previous sidecar").unwrap();
-    d.refresh();
-    let search = || {
-        success(
-            d.cli("search")
-                .args(["previous", "--json"])
-                .output()
-                .unwrap(),
-        )
-        .stdout
-    };
-    let before = search();
-    assert_eq!(parse(&before)["without_current_text"], 1);
-    rusqlite::Connection::open(d.0.state.join("index/store.sqlite3"))
-        .unwrap()
-        .execute_batch("DROP TABLE document_terms; DROP TABLE document_paths; DROP TABLE document_content; PRAGMA user_version=13")
-        .unwrap();
-    let legacy = parse(&search());
-    assert_eq!(legacy["hits"], parse(&before)["hits"]);
-    assert_eq!(legacy["without_current_text"], 0);
-    let out = d.cli("read").arg("--json").output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    assert_eq!(parse(&out.stderr)["error"]["code"], "index_not_refreshed");
-    assert!(d.calls().is_empty());
-    let out = success(d.cli("rebuild").arg("--json").output().unwrap());
-    assert_eq!(parse(&out.stdout)["schema_version"], 13);
-    d.refresh();
-    assert_eq!(search(), before);
-    assert_eq!(d.read(&[], 0)["read"], 1);
-    assert_eq!(d.text("x.png")["text"], "sample");
 }
 
 #[test]

@@ -102,10 +102,10 @@ Manage a local index for verified synthetic storage
 Usage: milton index [OPTIONS] <COMMAND>
 
 Commands:
-  init             Create a new store in an empty private state directory
+  init             Create a complete index store in an empty private state directory
   status           Check an existing store without changing it
   recover          Resolve an interrupted database commit and verify the store
-  refresh          Refresh paths and paired Markdown, upgrading the store if necessary
+  refresh          Publish archive paths, paired Markdown and current file observations
   read             Read PDF, JPEG, PNG and TIFF text from the last refresh
   text             Show retained text for a path from search or relative to the archive
   inspect          Inspect published locations and explicit document assertions
@@ -122,7 +122,7 @@ Options:
 ## `milton index init --help`
 
 ```text
-Create a new store in an empty private state directory
+Create a complete index store in an empty private state directory
 
 Usage: milton index init [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
 
@@ -173,7 +173,7 @@ Options:
 ## `milton index refresh --help`
 
 ```text
-Refresh paths and paired Markdown, upgrading the store if necessary
+Publish archive paths, paired Markdown and current file observations
 
 Usage: milton index refresh [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
 

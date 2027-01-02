@@ -17,40 +17,6 @@ use std::{
 mod tools;
 use tools::{Format, HEADER_LIMIT, INPUT_LIMIT, Tools};
 
-pub(super) const MIGRATION: &str = "
-    CREATE TABLE document_content (
-        id INTEGER PRIMARY KEY,
-        size INTEGER NOT NULL CHECK(size BETWEEN 0 AND 134217728),
-        sha256 BLOB NOT NULL CHECK(length(sha256)=32),
-        body TEXT CHECK(length(CAST(body AS BLOB))<=16777216 AND instr(body,char(0))=0),
-        failure TEXT CHECK(failure IN ('not_this_format','pdf_unreadable','recognition_failed',
-                                       'timed_out','too_many_pages','output_limit')),
-        pages TEXT NOT NULL CHECK(json_valid(pages)),
-        failed_pages TEXT NOT NULL CHECK(json_valid(failed_pages)),
-        languages TEXT,
-        recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-        UNIQUE(size, sha256),
-        CHECK(body IS NOT NULL OR failure IS NOT NULL)
-    ) STRICT;
-    CREATE TABLE document_paths (
-        row_id INTEGER PRIMARY KEY REFERENCES occurrences,
-        size INTEGER NOT NULL CHECK(size>=0),
-        stamp BLOB NOT NULL CHECK(length(stamp)=24),
-        sha256 BLOB,
-        too_large INTEGER NOT NULL DEFAULT 0 CHECK(too_large IN (0,1)),
-        FOREIGN KEY(size, sha256) REFERENCES document_content(size, sha256),
-        CHECK(too_large=0 OR (size>134217728 AND sha256 IS NULL))
-    ) STRICT;
-    CREATE INDEX document_paths_content ON document_paths(size, sha256);
-    CREATE VIRTUAL TABLE document_terms USING fts5(body, content='', contentless_delete=1);
-    PRAGMA user_version=14;";
-
-pub(super) fn ready(version: u32) -> Result<()> {
-    (version >= 14)
-        .then_some(())
-        .ok_or(IndexError::NotRefreshed)
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Stamp {
     pub size: i64,
@@ -171,8 +137,7 @@ pub fn read_document_text(
     state: &Path,
     archive_path: &str,
 ) -> Result<DocumentText> {
-    with_store(workspace, binding, state, false, |db, version, verified| {
-        ready(version)?;
+    with_store(workspace, binding, state, false, |db, verified| {
         let path = if archive_path
             .strip_prefix(&verified.root)
             .is_some_and(|rest| rest.starts_with('/'))
@@ -590,8 +555,7 @@ impl Reader<'_> {
             self.state,
             StoreMode::DocumentSave,
             Some(&mut self.session),
-            |db, version, verified, recheck| {
-                ready(version)?;
+            |db, verified, recheck| {
                 same_storage(&self.verified, verified)?;
                 let stamp = original.stamp;
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -673,8 +637,7 @@ pub fn read_documents(
 ) -> Result<DocumentRead> {
     let verified = storage::verified(workspace, binding).map_err(IndexError::Verification)?;
     let (languages, originals, mut outcomes) =
-        with_store(workspace, binding, state, false, |db, version, current| {
-            ready(version)?;
+        with_store(workspace, binding, state, false, |db, current| {
             same_storage(&verified, current)?;
             let languages = configuration(current)?;
             let outcomes = cached_outcomes(db, &languages, retry)?;

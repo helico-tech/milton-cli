@@ -146,6 +146,19 @@ fn apply_and_undo_preserve_files_with_or_without_notes() {
         let original = evidence(&archive);
         let mut filing = Filing::new(f, "return 'invoice'");
         filing.select("archive/nota.txt");
+        let out = filing.plan_command().output().unwrap();
+        assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+        let expected = if with_notes {
+            "Rule text: Paired note."
+        } else {
+            "Rule text: No paired note."
+        };
+        assert!(
+            String::from_utf8(out.stdout)
+                .unwrap()
+                .lines()
+                .any(|line| line == expected)
+        );
         let plan = report(&mut filing.plan());
         report(&mut filing.approve(&plan));
         let moved = report(&mut filing.for_plan("apply", &plan));
