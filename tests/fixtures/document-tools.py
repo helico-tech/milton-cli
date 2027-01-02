@@ -22,7 +22,8 @@ def main(root, program, *args):
         return 0
     if args == ('-v',):
         assert program in ('pdftotext', 'pdftoppm') and not data
-        return 0
+        print('synthetic version', file=sys.stderr)
+        return {'pdftotext': 1, 'pdftoppm': 99}[program]
     if b'pause' in data:
         (root / 'paused').touch()
         for _ in range(500):
@@ -34,7 +35,7 @@ def main(root, program, *args):
     if b'timeout' in data:
         time.sleep(40)
     if program == 'pdftotext':
-        assert args == ('-enc', 'UTF-8', '-', '-') and data.startswith(b'%PDF-')
+        assert args == ('-q', '-enc', 'UTF-8', '-', '-') and data.startswith(b'%PDF-')
         if data.endswith(b'password') and not (root / 'fixed').exists():
             print('SECRET pdf diagnostic', file=sys.stderr)
             print('SECRET partial stdout')
@@ -44,8 +45,8 @@ def main(root, program, *args):
             pages = b'\f' * 501
         sys.stdout.buffer.write(pages)
     elif program == 'pdftoppm':
-        page = args[3]
-        assert args == ('-png', '-gray', '-f', page, '-l', page, '-scale-to', '3508', '-')
+        page = args[4]
+        assert args == ('-q', '-png', '-gray', '-f', page, '-l', page, '-scale-to', '3508', '-')
         assert data.startswith(b'%PDF-')
         if b'bad-render' in data:
             sys.stdout.buffer.write(b'not an image')
@@ -59,7 +60,7 @@ def main(root, program, *args):
         elif data.startswith(b'\xff\xd8\xff'):
             text = data[3:]
         elif data.startswith((b'II*\0', b'MM\0*')):
-            text = data[14:]
+            text = data[20:]
         else:
             (root / 'unrecognised-input').touch()
             return 1

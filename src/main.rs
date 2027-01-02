@@ -623,11 +623,23 @@ fn write_report(cli: &Cli, emit: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Res
 fn print_document_read(cli: &Cli, p: &IndexPaths, retry: bool) -> Result<()> {
     let report = index_result(
         cli,
-        milton::read_documents(&p.workspace, &p.binding, &p.state, retry, |path, status| {
-            if !cli.json && !matches!(status, "read" | "without text") {
-                eprintln!("{status}: {}", path.escape_debug());
-            }
-        }),
+        milton::read_documents(
+            &p.workspace,
+            &p.binding,
+            &p.state,
+            retry,
+            |path, progress| {
+                if !cli.json {
+                    use milton::DocumentReadProgress::*;
+                    match progress {
+                        Reading { position, total } => {
+                            eprintln!("reading {position} of {total}: {}", path.escape_debug())
+                        }
+                        Failed(reason) => eprintln!("{reason}: {}", path.escape_debug()),
+                    }
+                }
+            },
+        ),
     )?;
     if cli.json {
         print_evidence(cli, &report)?;

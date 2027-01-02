@@ -128,20 +128,25 @@ impl Tools {
         };
         // Stay in Milton's process group so a terminal interrupt reaches both.
         match adapter::run_bounded_bytes(command, input, &limits, &mut false, false) {
-            Ok((output, status)) if status.success() => Ok(output),
+            // Poppler releases differ on the numeric exit code for -v.
+            Ok((output, status))
+                if status.success() || (args == ["-v"] && status.code().is_some()) =>
+            {
+                Ok(output)
+            }
             Err(adapter::AdapterError::Timeout) => Err("timed_out"),
             Err(adapter::AdapterError::StdoutLimit) => Err("output_limit"),
             _ => Err(tool.failure()),
         }
     }
 
-    fn ocr(&self, input: &[u8], languages: &str) -> Result<String, Reason> {
+    fn ocr(&self, input: &[u8], languages: &str, pages: u64) -> Result<String, Reason> {
         let bytes = self.run(
             Tool::Ocr,
             &["stdin", "stdout", "-l", languages, "--psm", "1"],
             input,
             TEXT_LIMIT,
-            120,
+            120 * pages,
         )?;
         clean(bytes, Tool::Ocr)
     }
@@ -150,8 +155,8 @@ impl Tools {
         let mut pages = Vec::new();
         let mut used_ocr = format == Format::Image;
         let text = match format {
-            Format::Image => tiff_limit(input)
-                .and_then(|()| self.ocr(input, languages))
+            Format::Image => image_pages(input)
+                .and_then(|pages| self.ocr(input, languages, pages))
                 .and_then(|text| {
                     let images = page_texts(&text);
                     if images.clone().count() > RECOGNITION_PAGES {
@@ -160,21 +165,26 @@ impl Tools {
                     let mut body = String::new();
                     for (i, page) in images.enumerate() {
                         pages.push(i + 1);
-                        append(&mut body, i, page)?;
+                        append(&mut body, i, page, "")?;
                     }
                     Ok(body)
                 }),
             Format::Pdf => (|| {
                 let bytes = self.run(
                     Tool::PdfText,
-                    &["-enc", "UTF-8", "-", "-"],
+                    &["-q", "-enc", "UTF-8", "-", "-"],
                     input,
                     TEXT_LIMIT,
                     30,
                 )?;
                 let text = clean(bytes, Tool::PdfText)?;
-                let scan =
-                    |page: &str| page.chars().filter(|c| c.is_alphanumeric()).take(4).count() < 4;
+                let scan = |page: &str| {
+                    page.chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .take(40)
+                        .count()
+                        < 40
+                };
                 let all = page_texts(&text);
                 let count = all
                     .clone()
@@ -192,6 +202,7 @@ impl Tools {
                         let image = self.run(
                             Tool::PdfPage,
                             &[
+                                "-q",
                                 "-png",
                                 "-gray",
                                 "-f",
@@ -210,11 +221,11 @@ impl Tools {
                         if !image.starts_with(PNG) {
                             return Err("recognition_failed");
                         }
-                        let recognized = self.ocr(&image, languages)?;
+                        let recognized = self.ocr(&image, languages, 1)?;
                         pages.push(i + 1);
-                        append(&mut body, i, recognized.trim_end_matches('\x0c'))?;
+                        append(&mut body, i, page, &recognized)?;
                     } else {
-                        append(&mut body, i, page)?;
+                        append(&mut body, i, page, "")?;
                     }
                 }
                 Ok(body)
@@ -230,11 +241,11 @@ impl Tools {
 
 // Tesseract walks all the TIFF directories in a single call. Cap that chain
 // before starting the tool, without decoding pixels or reading any tag values.
-fn tiff_limit(input: &[u8]) -> Result<(), Reason> {
+fn image_pages(input: &[u8]) -> Result<u64, Reason> {
     let (first, count_width, entry_width, pointer_width) = match input.get(..4) {
         Some(b"II*\0" | b"MM\0*") => (4, 2, 12, 4),
         Some(b"II+\0" | b"MM\0+") => (8, 8, 20, 8),
-        _ => return Ok(()),
+        _ => return Ok(1),
     };
     let bad = "recognition_failed";
     let little = input.starts_with(b"II");
@@ -255,7 +266,7 @@ fn tiff_limit(input: &[u8]) -> Result<(), Reason> {
     let mut directory = number(first, pointer_width)
         .filter(|&pointer| pointer >= first + pointer_width)
         .ok_or(bad)?;
-    for _ in 0..RECOGNITION_PAGES {
+    for page in 1..=RECOGNITION_PAGES as u64 {
         let count = number(directory, count_width).ok_or(bad)?;
         let next = count
             .checked_mul(entry_width)
@@ -264,7 +275,7 @@ fn tiff_limit(input: &[u8]) -> Result<(), Reason> {
             .ok_or(bad)?;
         directory = number(next, pointer_width).ok_or(bad)?;
         if directory == 0 {
-            return Ok(());
+            return Ok(page);
         }
         if directory < first + pointer_width {
             return Err(bad);
@@ -283,13 +294,20 @@ fn page_texts(text: &str) -> std::str::Split<'_, char> {
     text.strip_suffix('\x0c').unwrap_or(text).split('\x0c')
 }
 
-fn append(body: &mut String, i: usize, page: &str) -> Result<(), Reason> {
-    let page = page.trim();
-    let separator = if i == 0 { "" } else { "\n\n" };
-    if body.len() + separator.len() + page.len() > TEXT_LIMIT {
-        return Err("output_limit");
+fn append(body: &mut String, i: usize, direct: &str, recognized: &str) -> Result<(), Reason> {
+    let direct = direct.trim();
+    let recognized = recognized.trim();
+    let page_separator = if i == 0 { "" } else { "\n\n" };
+    let layer_separator = if direct.is_empty() || recognized.is_empty() {
+        ""
+    } else {
+        "\n"
+    };
+    for piece in [page_separator, direct, layer_separator, recognized] {
+        if body.len() + piece.len() > TEXT_LIMIT {
+            return Err("output_limit");
+        }
+        body.push_str(piece);
     }
-    body.push_str(separator);
-    body.push_str(page);
     Ok(())
 }

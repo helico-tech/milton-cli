@@ -14,7 +14,8 @@ pub use doctor::*;
 mod index;
 pub use index::associations::*;
 pub use index::document_text::{
-    DocumentRead, DocumentReadFailure, DocumentText, read_document_text, read_documents,
+    DocumentRead, DocumentReadFailure, DocumentReadProgress, DocumentText, read_document_text,
+    read_documents,
 };
 pub use index::extraction::*;
 pub use index::filing::*;

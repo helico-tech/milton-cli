@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
-    io::{Read, Seek},
+    io::Read,
     path::Path,
 };
 
@@ -252,17 +252,14 @@ impl Cached {
     }
 }
 
+type Outcomes = HashMap<Key, Option<String>>;
+
 enum Work {
     Refresh,
     Skip(String),
     Oversized { cached: bool },
-    Content(Key, ContentWork),
-}
-
-enum ContentWork {
-    Cached(Option<String>),
-    WrongFormat,
-    Read(Format),
+    Current(Option<String>),
+    Read(Option<Format>),
 }
 
 fn extension(path: &str) -> String {
@@ -274,113 +271,117 @@ fn extension(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn input(file: &mut File, stamp: Stamp) -> Option<Vec<u8>> {
-    file.rewind().ok()?;
-    let size = usize::try_from(stamp.size)
-        .ok()
-        .filter(|&n| n <= INPUT_LIMIT as usize)?;
-    let mut bytes = vec![0; size];
-    file.read_exact(&mut bytes).ok()?;
-    (file.read(&mut [0]).ok()? == 0 && stamp.matches_file(file)).then_some(bytes)
-}
-
-fn plan(
-    db: &Connection,
-    verified: &Verified,
-    languages: &str,
-    retry: bool,
-) -> Result<Vec<(Original, Work)>> {
+fn originals(db: &Connection) -> Result<Vec<Original>> {
     let mut paths = db.prepare(
         "SELECT row_id, path, size, stamp, sha256, too_large
         FROM snapshot JOIN occurrences USING(row_id) JOIN document_paths USING(row_id)
         ORDER BY path COLLATE BINARY",
     )?;
-    let mut content =
-        db.prepare("SELECT failure, languages FROM document_content WHERE size=? AND sha256=?")?;
-    let mut result = Vec::new();
-    let originals = paths.query_map([], |row| {
-        Ok(Original {
-            row_id: row.get(0)?,
-            path: row.get(1)?,
-            stamp: Stamp {
-                size: row.get(2)?,
-                times_inode: row.get(3)?,
+    Ok(paths
+        .query_map([], |row| {
+            Ok(Original {
+                row_id: row.get(0)?,
+                path: row.get(1)?,
+                stamp: Stamp {
+                    size: row.get(2)?,
+                    times_inode: row.get(3)?,
+                },
+                sha: row.get(4)?,
+                too_large: row.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn cached_outcomes(db: &Connection, languages: &str, retry: bool) -> Result<Outcomes> {
+    // Capture only outcome metadata for published sizes, never bodies. This also
+    // covers results at removed paths that might match a new or moved original.
+    let mut stmt = db.prepare(
+        "SELECT size, sha256, failure, languages FROM document_content
+         WHERE size IN (SELECT size FROM document_paths)",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            Key {
+                size: row.get(0)?,
+                sha: row.get(1)?,
             },
-            sha: row.get(4)?,
-            too_large: row.get(5)?,
-        })
+            Cached {
+                failure: row.get(2)?,
+                languages: row.get(3)?,
+            },
+        ))
     })?;
-    for original in originals {
-        let original = original?;
-        let work = (|| {
-            let ext = extension(&original.path);
-            let stamp = original.stamp;
-            let Some(mut file) = stamp.open(verified, &original.path) else {
-                return Ok(Work::Refresh);
-            };
-            if stamp.size > INPUT_LIMIT {
-                return Ok(if Format::expected(&ext) {
-                    Work::Oversized {
-                        cached: original.too_large && !retry,
-                    }
-                } else {
-                    Work::Skip(ext)
-                });
-            }
-            let mut finding = None;
-            let key = if let Some(sha) = original.sha {
-                Key {
-                    size: stamp.size,
-                    sha,
-                }
-            } else {
-                let mut header = [0; 8];
-                let head = &mut header[..(stamp.size as usize).min(8)];
-                if file.read_exact(head).is_err() {
-                    return Ok(Work::Refresh);
-                }
-                let format = Format::detect(head);
-                if format.is_none() && !Format::expected(&ext) {
-                    return Ok(Work::Skip(ext));
-                }
-                finding = Some(format);
-                let Some(bytes) = input(&mut file, stamp) else {
-                    return Ok(Work::Refresh);
-                };
-                Key {
-                    size: stamp.size,
-                    sha: Sha256::digest(&bytes).into(),
-                }
-            };
-            let cached = content
-                .query_row(params![key.size, key.sha], |row| {
-                    Ok(Cached {
-                        failure: row.get(0)?,
-                        languages: row.get(1)?,
-                    })
-                })
-                .optional()?;
-            let work = if let Some(cache) = cached.filter(|value| value.usable(languages, retry)) {
-                ContentWork::Cached(cache.failure)
-            } else {
-                let format = match finding {
-                    Some(format) => format,
-                    None => {
-                        let mut header = [0; 8];
-                        let head = &mut header[..(stamp.size as usize).min(8)];
-                        if file.read_exact(head).is_err() {
-                            return Ok(Work::Refresh);
-                        }
-                        Format::detect(head)
-                    }
-                };
-                format.map_or(ContentWork::WrongFormat, ContentWork::Read)
-            };
-            Ok::<_, IndexError>(Work::Content(key, work))
-        })()?;
-        result.push((original, work));
+    let mut outcomes = HashMap::new();
+    for row in rows {
+        let (key, cached) = row?;
+        if cached.usable(languages, retry) {
+            outcomes.insert(key, cached.failure);
+        }
     }
-    Ok(result)
+    Ok(outcomes)
+}
+
+impl Original {
+    fn plan(&self, verified: &Verified, outcomes: &Outcomes, retry: bool) -> Work {
+        let Some(mut file) = self.stamp.open(verified, &self.path) else {
+            return Work::Refresh;
+        };
+        let ext = extension(&self.path);
+        if self.stamp.size > INPUT_LIMIT {
+            return if Format::expected(&ext) {
+                Work::Oversized {
+                    cached: self.too_large && !retry,
+                }
+            } else {
+                Work::Skip(ext)
+            };
+        }
+        if let Some(sha) = self.sha
+            && let Some(failure) = outcomes.get(&Key {
+                size: self.stamp.size,
+                sha,
+            })
+        {
+            return Work::Current(failure.clone());
+        }
+        let mut header = [0; 8];
+        let head = &mut header[..(self.stamp.size as usize).min(8)];
+        if file.read_exact(head).is_err() {
+            return Work::Refresh;
+        }
+        let format = Format::detect(head);
+        if format.is_none() && !Format::expected(&ext) {
+            return Work::Skip(ext);
+        }
+        Work::Read(format)
+    }
+
+    fn input(&self, verified: &Verified, format: Option<Format>) -> Option<(Key, Vec<u8>)> {
+        let mut file = self.stamp.open(verified, &self.path)?;
+        let size = usize::try_from(self.stamp.size)
+            .ok()
+            .filter(|&n| n <= INPUT_LIMIT as usize)?;
+        let mut bytes = vec![0; size];
+        file.read_exact(&mut bytes).ok()?;
+        if file.read(&mut [0]).ok()? != 0
+            || !self.stamp.matches_file(&file)
+            || Format::detect(&bytes) != format
+        {
+            return None;
+        }
+        let sha = Sha256::digest(&bytes).into();
+        if self.sha.is_some_and(|previous| previous != sha) {
+            return None;
+        }
+        Some((
+            Key {
+                size: self.stamp.size,
+                sha,
+            },
+            bytes,
+        ))
+    }
 }
 
 fn same_storage(expected: &Verified, observed: &Verified) -> Result<()> {
@@ -452,44 +453,40 @@ impl Reader<'_> {
             Ok(true)
         }).map(|(saved, _)| saved)
     }
-
-    fn bytes(&self, original: &Original, key: Key, format: Format) -> Option<Vec<u8>> {
-        let mut file = original.stamp.open(&self.verified, &original.path)?;
-        let bytes = input(&mut file, original.stamp)?;
-        (Format::detect(&bytes) == Some(format)
-            && <[u8; 32]>::from(Sha256::digest(&bytes)) == key.sha)
-            .then_some(bytes)
-    }
 }
 
-/// Read the published originals. Tools run without either store guard; each completed
-/// result and its path match are committed together after checking storage again.
-/// Progress reports only a workspace-relative path and a fixed status, never tool output.
+/// Per-file progress. Cached paths and unsupported formats are counted in the
+/// final report, but do not produce progress events.
+pub enum DocumentReadProgress<'a> {
+    Reading { position: usize, total: usize },
+    Failed(&'a str),
+}
+
+/// Read the published originals. Full reads and tools run without either store
+/// guard; each completed result or reused path match is committed separately.
 pub fn read_documents(
     workspace: &Path,
     binding: &Path,
     state: &Path,
     retry: bool,
-    mut progress: impl FnMut(&str, &str),
+    mut progress: impl FnMut(&str, DocumentReadProgress<'_>),
 ) -> Result<DocumentRead> {
     let verified = storage::verified(workspace, binding).map_err(IndexError::Verification)?;
-    let (languages, plan) =
+    let (languages, originals, mut outcomes) =
         with_store(workspace, binding, state, false, |db, version, current| {
             ready(version)?;
             same_storage(&verified, current)?;
             let languages = configuration(current)?;
-            let plan = plan(db, current, &languages, retry)?;
-            Ok((languages, plan))
+            let outcomes = cached_outcomes(db, &languages, retry)?;
+            Ok((languages, originals(db)?, outcomes))
         })?;
-    let tools = plan
-        .iter()
-        .filter_map(|(_, work)| match work {
-            Work::Content(_, ContentWork::Read(format)) => Some(*format),
-            _ => None,
+    let plan: Vec<_> = originals
+        .into_iter()
+        .map(|original| {
+            let work = original.plan(&verified, &outcomes, retry);
+            (original, work)
         })
-        .max_by_key(|format| *format == Format::Pdf)
-        .map(|format| Tools::check(format == Format::Pdf, &languages))
-        .transpose()?;
+        .collect();
     let mut reader = Reader {
         workspace,
         binding,
@@ -498,23 +495,35 @@ pub fn read_documents(
         languages,
         session: None,
     };
-    let mut summary = DocumentRead::default();
-    let mut finished = HashMap::<Key, Option<String>>::new();
     reader.check_storage()?;
+    let tools = plan
+        .iter()
+        .filter_map(|(_, work)| match work {
+            Work::Read(format) => *format,
+            _ => None,
+        })
+        .max_by_key(|format| *format == Format::Pdf)
+        .map(|format| Tools::check(format == Format::Pdf, &reader.languages))
+        .transpose()?;
+    reader.check_storage()?;
+    let total = plan
+        .iter()
+        .filter(|(_, work)| matches!(work, Work::Read(_)))
+        .count();
+    let mut position = 0;
+    let mut summary = DocumentRead::default();
     for (original, work) in plan {
         let step = (|| -> Result<Option<String>> {
             if matches!(work, Work::Refresh)
-                || !original.stamp.matches(&reader.verified, &original.path)
+                || (!matches!(work, Work::Read(_))
+                    && !original.stamp.matches(&reader.verified, &original.path))
             {
                 reader.check_storage()?;
                 return Ok(Some("refresh_required".into()));
             }
             match work {
                 Work::Refresh => unreachable!(),
-                Work::Skip(ext) => {
-                    *summary.skipped.entry(ext).or_default() += 1;
-                    progress(&original.path, "skipped");
-                }
+                Work::Skip(ext) => *summary.skipped.entry(ext).or_default() += 1,
                 Work::Oversized { cached } => {
                     let saved = cached || reader.save(&original, None, None)?;
                     return Ok(Some(
@@ -526,39 +535,38 @@ pub fn read_documents(
                         .into(),
                     ));
                 }
-                Work::Content(key, work) => {
-                    let cached = finished.get(&key).or({
-                        if let ContentWork::Cached(old) = &work {
-                            Some(old)
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(failure) = cached {
+                Work::Current(failure) => {
+                    if failure.is_some() {
+                        return Ok(failure);
+                    }
+                    summary.already_read += 1;
+                }
+                Work::Read(format) => {
+                    position += 1;
+                    progress(
+                        &original.path,
+                        DocumentReadProgress::Reading { position, total },
+                    );
+                    let Some((key, bytes)) = original.input(&reader.verified, format) else {
+                        reader.check_storage()?;
+                        return Ok(Some("refresh_required".into()));
+                    };
+                    if let Some(failure) = outcomes.get(&key) {
                         if original.sha.is_none() && !reader.save(&original, Some(key), None)? {
                             return Ok(Some("refresh_required".into()));
                         }
-                        if let Some(reason) = failure {
-                            return Ok(Some(reason.clone()));
+                        if failure.is_some() {
+                            return Ok(failure.clone());
                         }
                         summary.already_read += 1;
-                        progress(&original.path, "already read");
                         return Ok(None);
                     }
-                    let mut outcome = match work {
-                        ContentWork::WrongFormat => Outcome::failure("not_this_format"),
-                        ContentWork::Read(format) => {
-                            let Some(bytes) = reader.bytes(&original, key, format) else {
-                                reader.check_storage()?;
-                                return Ok(Some("refresh_required".into()));
-                            };
-                            progress(&original.path, "reading");
-                            tools
-                                .as_ref()
-                                .expect("preflight for every pending format")
-                                .read(format, &bytes, &reader.languages)
-                        }
-                        ContentWork::Cached(_) => unreachable!(),
+                    let mut outcome = match format {
+                        None => Outcome::failure("not_this_format"),
+                        Some(format) => tools
+                            .as_ref()
+                            .expect("preflight for every pending format")
+                            .read(format, &bytes, &reader.languages),
                     };
                     if let Ok(body) = &mut outcome.text
                         && body.trim().is_empty()
@@ -568,17 +576,13 @@ pub fn read_documents(
                     if !reader.save(&original, Some(key), Some(&outcome))? {
                         return Ok(Some("refresh_required".into()));
                     }
-                    let failure = outcome.text.as_ref().err().map(|reason| (*reason).into());
-                    finished.insert(key, failure);
+                    outcomes.insert(
+                        key,
+                        outcome.text.as_ref().err().map(|reason| (*reason).into()),
+                    );
                     match outcome.text {
-                        Ok(text) if text.is_empty() => {
-                            summary.without_text += 1;
-                            progress(&original.path, "without text");
-                        }
-                        Ok(_) => {
-                            summary.read += 1;
-                            progress(&original.path, "read");
-                        }
+                        Ok(text) if text.is_empty() => summary.without_text += 1,
+                        Ok(_) => summary.read += 1,
                         Err(reason) => return Ok(Some(reason.into())),
                     }
                 }
@@ -587,7 +591,7 @@ pub fn read_documents(
         })();
         match step {
             Ok(Some(reason)) => {
-                progress(&original.path, &reason);
+                progress(&original.path, DocumentReadProgress::Failed(&reason));
                 summary.failed.push(DocumentReadFailure {
                     path: original.path,
                     reason,

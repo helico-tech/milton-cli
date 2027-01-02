@@ -16,7 +16,7 @@ use std::{
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
 const JPEG: &[u8] = b"\xff\xd8\xff";
-const TIFF: &[u8] = b"MM\0*\0\0\0\x08\0\0\0\0\0\0";
+const TIFF: &[u8] = b"MM\0*\0\0\0\x08\0\0\0\0\0\x0e\0\0\0\0\0\0";
 const PDF: &[u8] = b"%PDF-1.7\n";
 
 struct Docs(Fixture);
@@ -138,12 +138,16 @@ fn parse(bytes: &[u8]) -> Value {
 #[test]
 fn reads_mixed_pdf_and_photos_by_header_and_searches_after_rebuild() {
     let d = Docs::new();
-    d.doc("mixed.pdf", PDF, b"First typed\x0c\x0cThird typed\x0c");
+    d.doc("mixed.pdf", PDF, b"First typed page has many words and enough letters for direct reading\x0cPage 1 of 3\x0cThird typed page has many words and enough letters for direct reading\x0c");
     d.doc("photo.jpeg", JPEG, b"jacaranda\0");
-    d.doc("scan.tiff", TIFF, b"linden");
+    d.doc("scan.tiff", TIFF, b"linden\x0cpine\x0c");
     d.doc("wrong.pdf", PNG, b"elm");
     d.doc("photo.docx", PNG, b"larch");
-    d.doc("typed.pdf", PDF, b"direct page\x0c");
+    d.doc(
+        "typed.pdf",
+        PDF,
+        b"0123456789012345678901234567890123456789\x0c",
+    );
     d.doc("scan.pdf", PDF, b"\x0c");
     d.doc("no-text.png", PNG, b"");
     d.doc("unsupported.heic", b"not an image", b"");
@@ -157,11 +161,12 @@ fn reads_mixed_pdf_and_photos_by_header_and_searches_after_rebuild() {
     let mixed = d.text("mixed.pdf");
     assert_eq!(
         mixed["text"],
-        "First typed\n\nrendered page 2\n\nThird typed"
+        "First typed page has many words and enough letters for direct reading\n\nPage 1 of 3\nrendered page 2\n\nThird typed page has many words and enough letters for direct reading"
     );
     assert_eq!(mixed["recognized_pages"], json!([2]));
     assert_eq!(d.text("photo.jpeg")["text"], "jacaranda");
-    assert_eq!(d.text("scan.tiff")["text"], "linden");
+    assert_eq!(d.text("scan.tiff")["text"], "linden\n\npine");
+    assert_eq!(d.text("scan.tiff")["recognized_pages"], json!([1, 2]));
     assert_eq!(d.text("wrong.pdf")["text"], "elm");
     assert_eq!(d.text("photo.docx")["text"], "larch");
     assert_eq!(d.text("typed.pdf")["recognized_pages"], json!([]));
@@ -169,7 +174,7 @@ fn reads_mixed_pdf_and_photos_by_header_and_searches_after_rebuild() {
     assert_eq!(d.text("no-text.png")["text"], "");
     assert!(
         d.calls()
-            .contains("pdftoppm -png -gray -f 2 -l 2 -scale-to 3508 -")
+            .contains("pdftoppm -q -png -gray -f 2 -l 2 -scale-to 3508 -")
     );
     let search = || {
         milton::search_index_with_extractions(&d.0.workspace, &d.0.binding, &d.0.state, "jacaranda")
@@ -202,7 +207,11 @@ fn preflights_only_needed_tools_and_language_changes_only_revisit_recognition() 
     d.refresh();
     assert_eq!(d.read(&[], 0)["read"], 1);
     assert_eq!(d.text("photo.png")["text"], "eng");
-    d.doc("direct.pdf", PDF, b"typed content\x0c");
+    d.doc(
+        "direct.pdf",
+        PDF,
+        b"Direct text with enough letters to read without running OCR\x0c",
+    );
     d.refresh();
     let error = || {
         let out = d.cli("read").arg("--json").output().unwrap();
@@ -303,7 +312,8 @@ fn failures_do_not_leak_diagnostics_and_only_retry_on_request() {
     assert!(d.calls().is_empty());
     d.toggle("fixed");
     assert_eq!(d.read(&["--retry"], 1)["read"], 2);
-    assert_eq!(d.text("password.pdf")["text"], "password");
+    assert_eq!(d.text("password.pdf")["text"], "password\nrendered page 1");
+    assert!(stderr.contains(r"not_this_format: archive/list\u{1b}.jpg"));
 }
 
 #[test]
@@ -325,8 +335,31 @@ fn shares_content_and_refuses_changed_paths_until_refresh() {
     d.clear_calls();
     fs::rename(d.archive().join("a.png"), d.archive().join("move.png")).unwrap();
     d.refresh();
+    let tesseract = d.root().join("bin/tesseract");
+    let saved = d.root().join("tesseract");
+    fs::rename(&tesseract, &saved).unwrap();
+    let out = d.cli("read").arg("--json").output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(
+        parse(&out.stderr)["error"]["code"],
+        "document_tools_unavailable"
+    );
+    assert!(
+        !d.cli("text")
+            .arg("move.png")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    fs::rename(&saved, &tesseract).unwrap();
+    assert_eq!(d.read(&[], 0)["already_read"], 2);
+    assert_eq!(d.calls(), "tesseract --list-langs\n");
+    d.clear_calls();
+    fs::rename(&tesseract, &saved).unwrap();
     assert_eq!(d.read(&[], 0)["already_read"], 2);
     assert!(d.calls().is_empty());
+    fs::rename(&saved, &tesseract).unwrap();
     d.doc("b.png", PNG, b"changed");
     let hits = parse(&success(d.cli("search").args(["parcel", "--json"]).output().unwrap()).stdout);
     assert_eq!(hits["hits"].as_array().unwrap().len(), 1);
@@ -351,7 +384,7 @@ fn shares_content_and_refuses_changed_paths_until_refresh() {
     d.doc("back.png", PNG, b"changed");
     d.refresh();
     assert_eq!(d.read(&[], 0)["already_read"], 2);
-    assert!(d.calls().is_empty());
+    assert_eq!(d.calls(), "tesseract --list-langs\n");
     assert_eq!(d.text("back.png")["text"], "changed");
 }
 
@@ -429,6 +462,7 @@ fn archive_disconnection_and_kill_between_documents_leave_current_document_uncom
     for disconnect in [true, false] {
         let d = Docs::new();
         d.doc("a.png", PNG, b"first saved");
+        d.doc("aa-copy.png", PNG, b"first saved");
         d.doc("b.png", PNG, b"pause second");
         d.refresh();
         let moved = d.root().join("offline");
@@ -439,6 +473,7 @@ fn archive_disconnection_and_kill_between_documents_leave_current_document_uncom
             |child| {
                 d.wait_for_pause();
                 assert_eq!(d.text("a.png")["text"], "first saved");
+                assert_eq!(d.text("aa-copy.png")["text"], "first saved");
                 if disconnect {
                     fs::rename(d.archive(), &moved).unwrap();
                 } else {
@@ -461,9 +496,33 @@ fn archive_disconnection_and_kill_between_documents_leave_current_document_uncom
                 .success()
         );
         success(d.cli("recover").output().unwrap());
-        assert_eq!(d.read(&[], 0)["read"], 1);
+        assert_eq!(d.text("aa-copy.png")["text"], "first saved");
+        let resumed = d.read(&[], 0);
+        assert_eq!(resumed["read"], 1);
+        assert_eq!(resumed["already_read"], 2);
         assert_eq!(d.text("b.png")["text"], "pause second");
     }
+}
+
+#[test]
+fn progress_counts_only_pending_reads_and_is_quiet_on_a_second_run() {
+    let d = Docs::new();
+    d.doc("a.png", PNG, b"first");
+    d.refresh();
+    assert_eq!(d.read(&[], 0)["read"], 1);
+    d.doc("b.png", PNG, b"next");
+    d.doc("c.jpeg", JPEG, b"another");
+    d.doc("d.docx", b"unsupported", b"");
+    d.refresh();
+    let out = success(d.cli("read").output().unwrap());
+    assert_eq!(
+        out.stderr,
+        b"reading 1 of 2: archive/b.png\nreading 2 of 2: archive/c.jpeg\n"
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Skipped unsupported docx: 1"));
+    d.clear_calls();
+    assert!(success(d.cli("read").output().unwrap()).stderr.is_empty());
+    assert!(d.calls().is_empty());
 }
 
 #[test]
