@@ -37,7 +37,10 @@ pub(crate) struct Context {
     pub sha256: String,
     pub categories: Vec<String>,
     pub name: String,
-    pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -90,11 +93,16 @@ pub(crate) fn valid_categories(categories: &[String]) -> bool {
 impl Context {
     pub(crate) fn validate(&self) -> Result<(), PreviewError> {
         let input = self;
-        if input.version != 2
+        let invalid_version = match input.version {
+            2 => input.text.is_none() || input.notes.is_some(),
+            3 => false,
+            _ => true,
+        };
+        if invalid_version
             || !(1..=255).contains(&input.name.len())
             || matches!(input.name.as_str(), "." | "..")
             || input.name.contains(['/', '\0'])
-            || input.text.len() > TEXT_LIMIT
+            || input.text.as_ref().map_or(0, String::len) + input.notes().len() > TEXT_LIMIT
             || !lower_hex(&input.generation, 32)
             || !lower_hex(&input.occurrence_id, 32)
             || !lower_hex(&input.sha256, 64)
@@ -105,9 +113,21 @@ impl Context {
         Ok(())
     }
 
+    pub(crate) fn notes(&self) -> &str {
+        self.notes.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn text(&self) -> &str {
+        self.text.as_deref().unwrap_or_else(|| self.notes())
+    }
+
     pub(crate) fn revision(&self) -> Result<String, PreviewError> {
         Ok(hex(&Sha256::new()
-            .chain_update(b"milton:observation:v2\0")
+            .chain_update(if self.version == 2 {
+                b"milton:observation:v2\0"
+            } else {
+                b"milton:observation:v3\0"
+            })
             .chain_update(serde_json::to_vec(self).map_err(|_| PreviewError::InvalidContext)?)
             .finalize()))
     }
@@ -117,8 +137,10 @@ impl Context {
 /// Version 2 assigns a generation and occurrence_id (32 lowercase hex each),
 /// sha256 (64 lowercase hex), 1–8 strictly sorted categories (1–32 ASCII lowercase
 /// letters), a file name (1–255 UTF-8 bytes) and text (≤64 KiB of UTF-8).
-/// Accept `{"version":2,"none":true}` or repeat version, generation,
-/// occurrence_id and sha256 with one assigned `category`.
+/// Version 3 adds optional `notes` and uses them as `text` if `text` is omitted.
+/// Together, the two supplied strings may be up to 64 KiB of UTF-8.
+/// Accept `{"version":2,"none":true}` (or version 3 for version 3 input), or
+/// repeat version, generation, occurrence_id and sha256 with one assigned `category`.
 /// Revisions identify validated values, not JSON spelling, authenticity or approval.
 pub fn preview_category(context: &str, candidate: &str) -> Result<Preview, PreviewError> {
     parse_context(context)?.preview(candidate)
@@ -131,22 +153,27 @@ impl Context {
         let input_revision = self.revision()?;
         let proposal = match result {
             Candidate::Abstain {
-                version: 2,
+                version,
                 none: true,
-            } => None,
+            } if version == self.version => None,
             Candidate::Suggest {
-                version: 2,
+                version,
                 category,
                 generation,
                 occurrence_id,
                 sha256,
-            } if generation == self.generation
+            } if version == self.version
+                && generation == self.generation
                 && occurrence_id == self.occurrence_id
                 && sha256 == self.sha256
                 && self.categories.contains(&category) =>
             {
                 let revision = hex(&Sha256::new()
-                    .chain_update(b"milton:category:v2\0")
+                    .chain_update(if self.version == 2 {
+                        b"milton:category:v2\0"
+                    } else {
+                        b"milton:category:v3\0"
+                    })
                     .chain_update(&input_revision)
                     .chain_update(&category)
                     .finalize());

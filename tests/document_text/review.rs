@@ -236,7 +236,7 @@ fn reads_shifted_pdf_header_and_expands_ligatures_and_ignores_tool_warnings() {
 }
 
 #[test]
-fn changed_attributes_keep_text_but_edits_and_filing_moves_report_missing_text() {
+fn changed_attributes_and_filing_moves_keep_text_but_edits_invalidate_it() {
     let d = Docs::new();
     d.doc("scan.png", PNG, b"jacaranda");
     d.refresh();
@@ -291,10 +291,14 @@ fn changed_attributes_keep_text_but_edits_and_filing_moves_report_missing_text()
     assert_eq!(moved["without_current_text"], 1);
     let human = success(d.cli("search").arg("jacaranda").output().unwrap());
     assert!(String::from_utf8_lossy(&human.stdout).contains("milton index refresh"));
-    d.refresh();
-    assert_eq!(report(&d, "jacaranda")["without_current_text"], 1);
-    assert_eq!(d.read(&[], 0)["already_read"], 1);
+    d.clear_calls();
     assert_eq!(d.text("invoice/scan.png")["text"], "jacaranda");
+    d.refresh();
+    let found = report(&d, "jacaranda");
+    assert_eq!(found["without_current_text"], 0);
+    assert_eq!(found["hits"][0]["path"], "archive/invoice/scan.png");
+    assert_eq!(d.read(&[], 0)["already_read"], 1);
+    assert!(d.calls().is_empty());
     d.doc("invoice/scan.png", PNG, b"edited original");
     assert!(
         !d.cli("text")

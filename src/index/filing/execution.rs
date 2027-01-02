@@ -154,7 +154,7 @@ fn execute(
             let (mut dirs, ids, positions) = if let Some(op) = last {
                 let dirs = Directories::open(v, e)?;
                 recheck()?;
-                let positions = dirs.positions(e, &op.identities)?;
+                let (positions, ..) = dirs.positions(e, &op.identities)?;
                 // With nothing left to move, no pairing can change.
                 if !all_at(e, positions, !undo) {
                     dirs.check_pairing(v, e, undo)?;
@@ -218,10 +218,19 @@ fn execute(
             #[cfg(test)]
             super::super::tests::checkpoint("filing_synced");
             recheck()?;
-            if !all_at(e, Directories::open(v, e)?.positions(e, &ids)?, !undo) {
+            let (positions, stamp, sha) = Directories::open(v, e)?.positions(e, &ids)?;
+            if !all_at(e, positions, !undo) {
                 return Err(IndexError::FilingConflict);
             }
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if version >= 14 {
+                let path = if undo {
+                    &e.original.from
+                } else {
+                    &e.original.to
+                };
+                document_text::link_filed(&tx, &format!("{}/{path}", v.root), stamp, sha)?;
+            }
             let changed = tx.execute(
                 "UPDATE filing_operations SET outcome='completed'
                  WHERE plan_id=? AND undo=? AND outcome='pending'",
@@ -344,11 +353,16 @@ impl Directories {
         Ok(())
     }
 
-    fn positions(&self, e: &FilingEvidence, ids: &Identities) -> Result<[bool; 2]> {
+    fn positions(
+        &self,
+        e: &FilingEvidence,
+        ids: &Identities,
+    ) -> Result<([bool; 2], document_text::Stamp, [u8; 32])> {
         if e.sidecar.is_some() != ids.sidecar.is_some() {
             return Err(IndexError::Database);
         }
         let mut at_category = [false; 2];
+        let mut original = None;
         for (i, (m, id)) in e
             .moves()
             .zip(std::iter::once(ids.original).chain(ids.sidecar))
@@ -368,13 +382,18 @@ impl Directories {
             };
             let (file, stat) = named_file(dir, filename).ok_or(IndexError::FilingConflict)?;
             self.check_device(&stat)?;
-            if identity(&stat) != id
-                || baseline::hash_file(&file, &stat).as_deref() != Some(&m.sha256)
-            {
+            if identity(&stat) != id {
                 return Err(IndexError::FilingConflict);
             }
+            let sha = baseline::hash_file_bytes(&file, &stat)
+                .filter(|hash| baseline::hex(hash) == m.sha256)
+                .ok_or(IndexError::FilingConflict)?;
+            if i == 0 {
+                original = Some((document_text::Stamp::from(stat), sha));
+            }
         }
-        Ok(at_category)
+        let (stamp, sha) = original.expect("the original is always checked");
+        Ok((at_category, stamp, sha))
     }
 
     fn check_pairing(&self, v: &storage::Verified, e: &FilingEvidence, undo: bool) -> Result<()> {

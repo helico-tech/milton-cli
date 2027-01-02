@@ -356,7 +356,7 @@ Plan, approve, apply and undo filing in a synthetic archive
 Usage: milton filing [OPTIONS] <COMMAND>
 
 Commands:
-  plan     Record a plan for one current occurrence if the rule suggests a category
+  plan     Suggest a category from document text or a paired note, and record a plan
   approve  Explicitly approve one exact plan after checking it is still current
   apply    Apply or continue applying an approved plan without replacing files
   undo     Undo or continue undoing a plan without replacing files
@@ -371,22 +371,40 @@ Options:
 ## `milton filing plan --help`
 
 ```text
-Record a plan for one current occurrence if the rule suggests a category
+Suggest a category from document text or a paired note, and record a plan.
+
+Run `milton index read` first for PDFs and supported images.
 
 Usage: milton filing plan [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --generation <GENERATION> --occurrence <OCCURRENCE> --rule <RULE_LUA> --category <CATEGORIES> <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
+
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>
+
+
       --state <PRIVATE_EXTERNAL_DIRECTORY>
-      --generation <GENERATION>             Current generation from index inspect
-      --occurrence <OCCURRENCE>             Occurrence ID from index inspect
-      --rule <RULE_LUA>                     Owner-written Lua source
-      --category <CATEGORIES>               Allowed category. Repeat for each category
-      --json                                Print machine-readable results to stdout
-  -h, --help                                Print help
+
+
+      --generation <GENERATION>
+          Current generation from index inspect
+
+      --occurrence <OCCURRENCE>
+          Occurrence ID from index inspect
+
+      --rule <RULE_LUA>
+          Owner-written Lua source
+
+      --category <CATEGORIES>
+          Allowed category. Repeat for each category
+
+      --json
+          Print machine-readable results to stdout
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ## `milton filing approve --help`
@@ -953,7 +971,7 @@ Evaluate one rule against an explicit synthetic observation
 Usage: milton rule preview [OPTIONS] --input <INPUT_JSON> --rule <RULE_LUA>
 
 Options:
-      --input <INPUT_JSON>  Version 2 observation JSON
+      --input <INPUT_JSON>  Version 2 or 3 observation JSON
       --rule <RULE_LUA>     Owner-written Lua source
       --json                Print machine-readable results to stdout
   -h, --help                Print help
@@ -967,7 +985,7 @@ Compare two rules against the same explicit synthetic observation
 Usage: milton rule diff [OPTIONS] --input <INPUT_JSON> --from <OLD_LUA> --to <NEW_LUA>
 
 Options:
-      --input <INPUT_JSON>  Version 2 observation JSON
+      --input <INPUT_JSON>  Version 2 or 3 observation JSON
       --from <OLD_LUA>      Old owner-written Lua source
       --to <NEW_LUA>        New owner-written Lua source
       --json                Print machine-readable results to stdout

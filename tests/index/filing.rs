@@ -1,4 +1,4 @@
-use super::{Fixture, fixture, snapshot};
+use super::{Fixture, snapshot};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -6,6 +6,19 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+
+fn fixture() -> Fixture {
+    let f = super::fixture();
+    let archive = f.workspace.join("archive");
+    for suffix in ["", ".md"] {
+        fs::rename(
+            archive.join(format!("nota.pdf{suffix}")),
+            archive.join(format!("nota.txt{suffix}")),
+        )
+        .unwrap();
+    }
+    f
+}
 
 struct Filing {
     f: Fixture,
@@ -114,10 +127,10 @@ fn apply_and_undo_preserve_files_with_or_without_notes() {
         let archive = f.workspace.join("archive");
         let category = archive.join("invoice");
         let names = if with_notes {
-            vec!["nota.pdf", "nota.pdf.md"]
+            vec!["nota.txt", "nota.txt.md"]
         } else {
-            fs::remove_file(archive.join("nota.pdf.md")).unwrap();
-            vec!["nota.pdf"]
+            fs::remove_file(archive.join("nota.txt.md")).unwrap();
+            vec!["nota.txt"]
         };
         if existing_category {
             fs::create_dir(&category).unwrap();
@@ -132,7 +145,7 @@ fn apply_and_undo_preserve_files_with_or_without_notes() {
         };
         let original = evidence(&archive);
         let mut filing = Filing::new(f, "return 'invoice'");
-        filing.select("archive/nota.pdf");
+        filing.select("archive/nota.txt");
         let plan = report(&mut filing.plan());
         report(&mut filing.approve(&plan));
         let moved = report(&mut filing.for_plan("apply", &plan));
@@ -146,8 +159,8 @@ fn apply_and_undo_preserve_files_with_or_without_notes() {
         );
         let undone = report(&mut filing.for_plan("undo", &plan));
         let restored_original = undone["moves"].as_array().unwrap().last().unwrap();
-        assert_eq!(restored_original["from"], "invoice/nota.pdf");
-        assert_eq!(restored_original["to"], "nota.pdf");
+        assert_eq!(restored_original["from"], "invoice/nota.txt");
+        assert_eq!(restored_original["to"], "nota.txt");
         assert_eq!(evidence(&archive), original);
         assert_eq!(
             report(&mut filing.cli("list")),
@@ -164,7 +177,7 @@ fn apply_and_undo_preserve_files_with_or_without_notes() {
 #[test]
 fn apply_and_undo_refuse_unapproved_stale_conflicting_or_terminal_plans() {
     let mut filing = Filing::new(
-        archive_with(&["a/nota.pdf", "b/nota.pdf"]),
+        archive_with(&["a/nota.txt", "b/nota.txt"]),
         "return 'invoice'",
     );
     let first = report(&mut filing.plan());
@@ -185,11 +198,11 @@ fn apply_and_undo_refuse_unapproved_stale_conflicting_or_terminal_plans() {
     assert_eq!(filing.f.snapshot(), before);
     report(&mut filing.approve(&same_document));
     fs::write(&filing.rule, "return 'invoice'").unwrap();
-    filing.select("archive/b/nota.pdf");
+    filing.select("archive/b/nota.txt");
     let same_place = report(&mut filing.plan());
     report(&mut filing.approve(&same_place));
     let archive = filing.f.workspace.join("archive");
-    for (name, body) in [("a/nota.pdf", "edited"), ("invoice/nota.pdf", "occupied")] {
+    for (name, body) in [("a/nota.txt", "edited"), ("invoice/nota.txt", "occupied")] {
         let path = archive.join(name);
         if name.starts_with("invoice") {
             fs::create_dir(archive.join("invoice")).unwrap();
@@ -270,12 +283,12 @@ fn ten_approved_plans_share_a_generation_and_refresh_keeps_their_history() {
     fs::create_dir(archive.join("inbox")).unwrap();
     for n in 0..10 {
         fs::write(
-            archive.join(format!("inbox/document{n}.pdf")),
+            archive.join(format!("inbox/document{n}.txt")),
             b"synthetic original",
         )
         .unwrap();
         fs::write(
-            archive.join(format!("inbox/document{n}.pdf.md")),
+            archive.join(format!("inbox/document{n}.txt.md")),
             b"shared keyword",
         )
         .unwrap();
@@ -308,8 +321,8 @@ fn ten_approved_plans_share_a_generation_and_refresh_keeps_their_history() {
         let hits = hits["hits"].as_array().unwrap();
         assert_eq!(hits.len(), 10);
         for (n, hit) in hits.iter().enumerate() {
-            assert_eq!(hit["path"], format!("archive/{dir}/document{n}.pdf"));
-            assert_eq!(hit["sidecar"], format!("archive/{dir}/document{n}.pdf.md"));
+            assert_eq!(hit["path"], format!("archive/{dir}/document{n}.txt"));
+            assert_eq!(hit["sidecar"], format!("archive/{dir}/document{n}.txt.md"));
         }
     };
     search("inbox");
@@ -339,7 +352,7 @@ fn exact_plan_requires_an_explicit_id_to_approve() {
     let f = fixture();
     let w = &f.workspace;
     fs::write(
-        w.join("archive/nota.pdf.md"),
+        w.join("archive/nota.txt.md"),
         "Already approved: synthetic notes.",
     )
     .unwrap();
@@ -364,12 +377,13 @@ fn exact_plan_requires_an_explicit_id_to_approve() {
         json!({
             "plan_id":id,"generation":filing.generation,"occurrence_id":filing.occurrence,
             "category":"invoice","categories":["invoice","statement"],"create_category":true,
-            "original":{"from":"nota.pdf","to":"invoice/nota.pdf",
+            "original":{"from":"nota.txt","to":"invoice/nota.txt",
                 "sha256":"0682c5f2076f099c34cfdd15a9e063849ed437a49677e6fcc5b4198c76575be5"},
-            "sidecar":{"from":"nota.pdf.md","to":"invoice/nota.pdf.md",
+            "sidecar":{"from":"nota.txt.md","to":"invoice/nota.txt.md",
                 "sha256":"9b326bdc9c8aa95500dd6b157f45b2e2e93a6f1c1b80e00285186272b3c7fda5"},
             "rule_revision":"c0c45b46809e3ff0b719a0b7223ac9b9fb8916106ed1843087abff634e0d4f07",
-            "runtime_revision":"lua-5.5.1-rules-3","input_revision":input,
+            "runtime_revision":"lua-5.5.1-rules-4","input_revision":input,
+            "text_evidence":{"source":"note","shortened":false},
         })
     );
     let proposed = filing.f.snapshot();
@@ -389,7 +403,7 @@ fn exact_plan_requires_an_explicit_id_to_approve() {
     );
     assert_eq!(filing.f.snapshot(), before_invalid);
     fs::write(&filing.rule, good_rule).unwrap();
-    let approval = json!({"plan_id":id});
+    let approval = json!({"plan_id":id,"text_evidence":plan["text_evidence"]});
     assert_eq!(report(&mut filing.approve(&plan)), approval);
     let approved = filing.f.snapshot();
     assert_eq!(report(&mut filing.approve(&plan)), approval);
@@ -416,20 +430,20 @@ fn reject(cmd: &mut Command, code: &str, message: &str) {
 #[test]
 fn no_sidecar_and_empty_text_then_abstains_without_writing() {
     let f = fixture();
-    fs::remove_file(f.workspace.join("archive/nota.pdf.md")).unwrap();
+    fs::remove_file(f.workspace.join("archive/nota.txt.md")).unwrap();
     fs::create_dir(f.workspace.join("archive/invoice")).unwrap();
     let before = snapshot(&f.workspace);
     let filing = Filing::new(
         f,
-        r#"if input.name == "nota.pdf" and input.text == "" and input.sha256 == "0682c5f2076f099c34cfdd15a9e063849ed437a49677e6fcc5b4198c76575be5" then return "invoice" end"#,
+        r#"if input.name == "nota.txt" and input.text == "" and input.sha256 == "0682c5f2076f099c34cfdd15a9e063849ed437a49677e6fcc5b4198c76575be5" then return "invoice" end"#,
     );
     let plan = report(&mut filing.plan());
-    assert_eq!(plan["original"]["to"], "invoice/nota.pdf");
+    assert_eq!(plan["original"]["to"], "invoice/nota.txt");
     assert_eq!(plan["sidecar"], Value::Null);
     assert_eq!(plan["create_category"], false);
     assert_eq!(
-        report(&mut filing.approve(&plan)),
-        json!({"plan_id":plan["plan_id"]})
+        report(&mut filing.approve(&plan))["plan_id"],
+        plan["plan_id"]
     );
     fs::write(&filing.rule, "return nil").unwrap();
     let approved = filing.f.snapshot();
@@ -441,7 +455,7 @@ fn no_sidecar_and_empty_text_then_abstains_without_writing() {
 #[test]
 fn listing_is_ordered_and_checks_only_generation_for_staleness() {
     let mut filing = Filing::new(fixture(), "return 'invoice'");
-    let original = filing.f.workspace.join("archive/nota.pdf");
+    let original = filing.f.workspace.join("archive/nota.txt");
     let before = snapshot(&filing.f.workspace);
     let first = report(&mut filing.plan());
     fs::write(&filing.rule, "return 'statement'").unwrap();
@@ -450,7 +464,7 @@ fn listing_is_ordered_and_checks_only_generation_for_staleness() {
     report(&mut filing.approve(&first));
     for (name, body) in [
         (&original, b"original".as_slice()),
-        (&original.with_extension("pdf.md"), b"notes"),
+        (&original.with_extension("txt.md"), b"notes"),
     ] {
         fs::write(name, "edited by the test").unwrap();
         let changed = filing.f.snapshot();
@@ -513,8 +527,8 @@ fn plain_reports_quote_and_escape_move_paths() {
     let archive = f.workspace.join("archive");
     for suffix in ["", ".md"] {
         fs::rename(
-            archive.join(format!("nota.pdf{suffix}")),
-            archive.join(format!("nota -> copy\t.pdf{suffix}")),
+            archive.join(format!("nota.txt{suffix}")),
+            archive.join(format!("nota -> copy\t.txt{suffix}")),
         )
         .unwrap();
     }
@@ -529,7 +543,7 @@ fn plain_reports_quote_and_escape_move_paths() {
     let id = plan["plan_id"].as_str().unwrap();
     let human = filing.plan_command().output().unwrap();
     assert!(human.status.success() && human.stderr.is_empty());
-    let move_text = r#""nota -> copy\t.pdf" -> "invoice/nota -> copy\t.pdf""#;
+    let move_text = r#""nota -> copy\t.txt" -> "invoice/nota -> copy\t.txt""#;
     assert!(String::from_utf8(human.stdout).unwrap().contains(move_text));
     let line = |state| format!("{state} {id} {move_text}\n");
     assert_eq!(text(), line("proposed"));
@@ -546,8 +560,8 @@ const DOCUMENT_CHANGED: &str = "The document is missing, changed or not a plain 
 #[test]
 fn refuses_missing_or_unsafe_sources_and_unpublished_occurrences() {
     let mut filing = Filing::new(fixture(), "return 'invoice'");
-    let original = filing.f.workspace.join("archive/nota.pdf");
-    let notes = original.with_extension("pdf.md");
+    let original = filing.f.workspace.join("archive/nota.txt");
+    let notes = original.with_extension("txt.md");
     let outside = filing.f.binding.with_file_name("outside");
     fs::write(&outside, "original").unwrap();
     fs::remove_file(&original).unwrap();
@@ -605,13 +619,16 @@ fn filing_reports_next_steps_and_the_rule_text_limit() {
         "Filing needs a refreshed index. Run `milton index refresh`, then select the document with `milton index inspect`.",
     );
     fs::write(
-        filing.f.workspace.join("archive/nota.pdf.md"),
+        filing.f.workspace.join("archive/nota.txt.md"),
         "n".repeat(64 * 1024 + 1),
     )
     .unwrap();
     filing.f.success("refresh", &[]);
-    let filing = Filing::published(filing.f, "return 'invoice'");
-    let before = filing.f.snapshot();
+    let filing = Filing::published(
+        filing.f,
+        "assert(#input.text == 65536 and input.text == input.notes); return 'invoice'",
+    );
+    let before = snapshot(&filing.f.workspace);
     for invalid in ["invoice", "Invoice"] {
         reject(
             filing.plan().args(["--category", invalid]),
@@ -624,17 +641,17 @@ fn filing_reports_next_steps_and_the_rule_text_limit() {
         "plan_not_found",
         "No filing plan matches that ID. See `milton filing list`.",
     );
-    reject(
-        &mut filing.plan(),
-        "limit_exceeded",
-        "The rule used too much time, memory or steps, or the input, rule or result was too large.",
+    let plan = report(&mut filing.plan());
+    assert_eq!(
+        plan["text_evidence"],
+        json!({"source":"note","shortened":true})
     );
-    assert_eq!(filing.f.snapshot(), before);
+    assert_eq!(snapshot(&filing.f.workspace), before);
 }
 
 #[test]
 fn json_escapes_nonprinting_names_without_changing_decoded_paths() {
-    let name = "notes\n\x7f\u{9b}\u{2028}\u{2029}\u{200b}\u{202e}\u{e0001}.pdf";
+    let name = "notes\n\x7f\u{9b}\u{2028}\u{2029}\u{200b}\u{202e}\u{e0001}.txt";
     let filing = Filing::new(archive_with(&[name]), "return 'invoice'");
     for (mut cmd, field, expected) in [
         (filing.plan(), "/original/from", name.to_string()),
@@ -648,7 +665,7 @@ fn json_escapes_nonprinting_names_without_changing_decoded_paths() {
         assert!(output.status.success() && output.stderr.is_empty());
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(
-            text.contains(r"notes\n\u007f\u009b\u2028\u2029\u200b\u202e\udb40\udc01.pdf"),
+            text.contains(r"notes\n\u007f\u009b\u2028\u2029\u200b\u202e\udb40\udc01.txt"),
             "{text:?}"
         );
         assert_eq!(
@@ -698,21 +715,21 @@ fn refuses_destinations_occupied_by_either_file_and_unsafe_category_folders() {
     let plan_with_folder = report(&mut filing.plan());
     assert_eq!(plan["create_category"], true);
     assert_eq!(plan_with_folder["create_category"], false);
-    for name in ["nota.pdf", "nota.pdf.md"] {
+    for name in ["nota.txt", "nota.txt.md"] {
         symlink("missing", dir.join(name)).unwrap();
         reject_conflict();
         fs::remove_file(dir.join(name)).unwrap();
     }
     let empty = snapshot(&filing.f.workspace);
     assert_eq!(
-        report(&mut filing.approve(&plan)),
-        json!({"plan_id":plan["plan_id"]})
+        report(&mut filing.approve(&plan))["plan_id"],
+        plan["plan_id"]
     );
     assert_eq!(snapshot(&filing.f.workspace), empty);
     fs::remove_dir(&dir).unwrap();
     assert_eq!(
-        report(&mut filing.approve(&plan_with_folder)),
-        json!({"plan_id":plan_with_folder["plan_id"]})
+        report(&mut filing.approve(&plan_with_folder))["plan_id"],
+        plan_with_folder["plan_id"]
     );
     assert_eq!(snapshot(&filing.f.workspace), initial);
     assert_eq!(
@@ -724,7 +741,7 @@ fn refuses_destinations_occupied_by_either_file_and_unsafe_category_folders() {
 fn archive_with(files: &[&str]) -> Fixture {
     let f = fixture();
     let archive = f.workspace.join("archive");
-    for name in ["nota.pdf", "nota.pdf.md"] {
+    for name in ["nota.txt", "nota.txt.md"] {
         fs::remove_file(archive.join(name)).unwrap();
     }
     for name in files {
@@ -739,7 +756,7 @@ fn archive_with(files: &[&str]) -> Fixture {
 fn a_live_original_that_became_notes_cannot_be_planned_or_approved() {
     for (files, added) in [
         (&["inbox/scan.md"][..], "inbox/scan"),
-        (&["inbox/a.pdf.md", "inbox/a.pdf.md.md"][..], "inbox/a.pdf"),
+        (&["inbox/a.txt.md", "inbox/a.txt.md.md"][..], "inbox/a.txt"),
     ] {
         let filing = Filing::new(archive_with(files), "return 'invoice'");
         let plan = report(&mut filing.plan());
@@ -764,8 +781,8 @@ fn destination_must_preserve_roles_and_never_adopt_foreign_notes() {
     for (files, added) in [
         (&["inbox/scan.md"][..], &["invoice/scan"][..]),
         (
-            &["inbox/a.pdf.md", "inbox/a.pdf.md.md"][..],
-            &["invoice/a.pdf"][..],
+            &["inbox/a.txt.md", "inbox/a.txt.md.md"][..],
+            &["invoice/a.txt"][..],
         ),
         (&["inbox/scan"][..], &["invoice/scan.md"][..]),
         (
@@ -797,8 +814,8 @@ fn destination_must_preserve_roles_and_never_adopt_foreign_notes() {
 
 #[test]
 fn source_pairing_ignores_aliases_and_links_that_inventory_ignores() {
-    for neighbour in ["a.pdf.MD", "a.pdf.md"] {
-        let f = archive_with(&["a.pdf"]);
+    for neighbour in ["a.txt.MD", "a.txt.md"] {
+        let f = archive_with(&["a.txt"]);
         let path = f.workspace.join("archive").join(neighbour);
         if neighbour.ends_with(".MD") {
             fs::write(path, "separate original").unwrap();
@@ -808,7 +825,7 @@ fn source_pairing_ignores_aliases_and_links_that_inventory_ignores() {
         let before = snapshot(&f.workspace);
         let filing = Filing::new(f, "return 'invoice'");
         let plan = report(&mut filing.plan());
-        assert_eq!(plan["original"]["from"], "a.pdf");
+        assert_eq!(plan["original"]["from"], "a.txt");
         assert!(plan["sidecar"].is_null());
         report(&mut filing.approve(&plan));
         assert_eq!(snapshot(&filing.f.workspace), before);
@@ -818,15 +835,15 @@ fn source_pairing_ignores_aliases_and_links_that_inventory_ignores() {
 #[test]
 fn destination_aliases_follow_the_filesystem_lookup() {
     for (name, alias, suffix) in [
-        ("nota.pdf", "NOTA.PDF", ""),
-        ("réunion.pdf", "re\u{301}union.pdf", ".md"),
+        ("nota.txt", "NOTA.TXT", ""),
+        ("réunion.txt", "re\u{301}union.txt", ".md"),
     ] {
         let f = fixture();
         let archive = f.workspace.join("archive");
-        if name != "nota.pdf" {
+        if name != "nota.txt" {
             for ext in ["", ".md"] {
                 fs::rename(
-                    archive.join(format!("nota.pdf{ext}")),
+                    archive.join(format!("nota.txt{ext}")),
                     archive.join(format!("{name}{ext}")),
                 )
                 .unwrap();
@@ -866,7 +883,7 @@ fn refuses_an_original_already_in_its_category() {
     let f = fixture();
     let archive = f.workspace.join("archive");
     fs::create_dir(archive.join("invoice")).unwrap();
-    for name in ["nota.pdf", "nota.pdf.md"] {
+    for name in ["nota.txt", "nota.txt.md"] {
         fs::rename(archive.join(name), archive.join("invoice").join(name)).unwrap();
     }
     let filing = Filing::new(f, "return 'invoice'");
@@ -881,19 +898,24 @@ fn refuses_an_original_already_in_its_category() {
 }
 
 #[test]
-fn a_current_successful_extraction_supersedes_snapshot_markdown() {
+fn legacy_plan_checks_its_qualification_extraction_and_keeps_its_shape() {
     use milton::{ExtractionRequest, ExtractionStatus, Generation, OccurrenceId, extract_scan};
     use sha2::{Digest, Sha256};
     let f = fixture();
     let image = b"P5\n2 1\n255\n# ";
-    let original = f.workspace.join("archive/nota.pdf");
+    let original = f.workspace.join("archive/nota.txt");
     fs::write(&original, image).unwrap();
     let exe = f.binding.with_file_name("adapter");
     let pin = super::scan::adapter(&exe);
     let text = "synthetic extracted text";
     fs::write(exe.with_extension("model"), text).unwrap();
     let workspace = snapshot(&f.workspace);
-    let filing = Filing::new(
+    f.valid("init");
+    f.success("refresh", &[]);
+    rusqlite::Connection::open(f.state.join("index/store.sqlite3")).unwrap().execute_batch(
+        "DROP TABLE document_terms; DROP TABLE document_paths; DROP TABLE document_content; PRAGMA user_version=13"
+    ).unwrap();
+    let filing = Filing::published(
         f,
         r#"if input.text == "notes" then return "invoice" end
                                    if input.text == "synthetic extracted text" then return "statement" end"#,
@@ -925,6 +947,7 @@ fn a_current_successful_extraction_supersedes_snapshot_markdown() {
     );
     let plan = report(&mut filing.plan());
     assert_eq!(plan["category"], "statement");
+    assert!(plan.get("text_evidence").is_none());
     assert_ne!(plan["input_revision"], notes["input_revision"]);
     fs::remove_file(&filing.rule).unwrap();
     assert_eq!(
@@ -987,7 +1010,7 @@ fn library_rechecks_original_and_notes_after_running_the_rule_child() {
     let filing = Filing::new(fixture(), "return 'invoice'");
     let f = &filing.f;
     let replacement = f.binding.with_file_name("replacement");
-    for (name, body) in [("nota.pdf", "original"), ("nota.pdf.md", "notes")] {
+    for (name, body) in [("nota.txt", "original"), ("nota.txt.md", "notes")] {
         let original = f.workspace.join("archive").join(name);
         let workspace = snapshot(&f.workspace);
         let database = fs::read(f.db()).unwrap();

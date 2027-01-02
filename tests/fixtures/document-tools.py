@@ -1,6 +1,7 @@
 # Synthetic stdin/stdout contracts; these are not real PDF or image decoders.
 import os
 from pathlib import Path
+import re
 import sys
 import time
 
@@ -46,7 +47,14 @@ def main(root, program, *args):
             print('SECRET partial stdout')
             return 1
         pages = data[data.index(b'%PDF-'):].partition(b'\n')[2]
-        sys.stdout.buffer.write(pages)
+        if pages.startswith(b'%\xe2\xe3\xcf\xd3\n'):
+            # The runnable filing example uses the probe's real, hex-encoded PDF.
+            lines = re.findall(rb'<([0-9a-f]+)> Tj T\*', pages)
+            assert lines
+            text = '\n'.join(bytes.fromhex(line.decode('ascii')).decode('cp1252') for line in lines)
+            sys.stdout.buffer.write(text.encode('utf-8') + b'\f')
+        else:
+            sys.stdout.buffer.write(pages)
     elif program == 'pdftoppm':
         page = args[4]
         assert args == ('-q', '-png', '-gray', '-f', page, '-l', page, '-scale-to', '3508', '-')

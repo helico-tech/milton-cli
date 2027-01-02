@@ -27,12 +27,25 @@ pub(super) fn plan(w: &Path, b: &Path, s: &Path) -> Result<FilingPlan> {
 pub(super) fn prepare_rule_child(f: &Fixture, category: &str) {
     let (w, b, s) = (&f.workspace, &f.binding, &f.state);
     let view = crate::inspect_index(w, b, s).unwrap();
+    let version = if index_status(w, b, s).unwrap().schema_version >= 14 {
+        // The default fixture is a .pdf with no PDF header, so no tools run.
+        assert!(
+            crate::read_documents(w, b, s, false, |_, _, _| {})
+                .unwrap()
+                .stopped
+                .is_none()
+        );
+        3
+    } else {
+        2
+    };
+    let original = fs::read(w.join(&view.occurrences[0].path)).unwrap();
     let exe = b.with_file_name("rule-child");
     fs::write(b.with_file_name("rule.lua"), "return 'invoice'").unwrap();
     // Synthetic transport fixture for the commit-only test. CLI tests run actual Lua.
-    let candidate = serde_json::json!({"version":2,"category":category,"generation":view.generation,
+    let candidate = serde_json::json!({"version":version,"category":category,"generation":view.generation,
         "occurrence_id":view.occurrences[0].occurrence_id,
-        "sha256":crate::baseline::hex(&Sha256::digest(b"original"))});
+        "sha256":crate::baseline::hex(&Sha256::digest(&original))});
     fs::write(
         &exe,
         format!("#!/bin/sh\nset -e\n/bin/cat >/dev/null\nprintf '%s' '{candidate}'\n"),
@@ -230,6 +243,61 @@ fn killed_filing_can_continue_at_every_boundary() {
             assert_eq!(list_filing(w, b, s).unwrap()[0].state, terminal);
             assert_locations(2);
         }
+    }
+}
+
+#[test]
+fn document_text_path_link_commits_with_completed_filing_in_both_directions() {
+    let f = fixture();
+    let (w, b, s) = (&f.workspace, &f.binding, &f.state);
+    fs::write(w.join("archive/nota.pdf"), b"\x89PNG\r\n\x1a\nsynthetic").unwrap();
+    let ocr = b.with_file_name("tesseract");
+    fs::write(&ocr, "#!/bin/sh\nif [ \"$1\" = --list-langs ]; then printf 'eng\\nosd\\n'; else /bin/cat >/dev/null; printf 'Factuur'; fi\n").unwrap();
+    fs::set_permissions(ocr, PermissionsExt::from_mode(0o700)).unwrap();
+    init_index(w, b, s).unwrap();
+    refresh_index(w, b, s).unwrap();
+    assert!(
+        watched(
+            initializer(&f, "document_text_commit").env("PATH", b.parent().unwrap()),
+            |child| {
+                ready(child);
+                child.stdin.take().unwrap().write_all(b"x").unwrap();
+            },
+        )
+        .status
+        .success()
+    );
+    prepare_rule_child(&f, "invoice");
+    let plan = propose(&f);
+    approve(&f, &plan);
+    for (undo, target) in [(false, "invoice/nota.pdf"), (true, "nota.pdf")] {
+        kill_filing(&f, &plan, "filing_completion_commit", undo);
+        assert_eq!(
+            crate::read_document_text(w, b, s, target)
+                .unwrap_err()
+                .code(),
+            "interrupted_commit"
+        );
+        assert!(recover_index(w, b, s).unwrap().recovered);
+        assert_eq!(
+            crate::read_document_text(w, b, s, target)
+                .unwrap_err()
+                .code(),
+            "document_text_unavailable"
+        );
+        let resume = if undo { undo_filing } else { apply_filing };
+        assert!(resume(w, b, s, &plan.plan_id).unwrap().moves.is_empty());
+        assert_eq!(
+            crate::read_document_text(w, b, s, target).unwrap().text,
+            "Factuur"
+        );
+        refresh_index(w, b, s).unwrap();
+        assert_eq!(
+            search_index_with_extractions(w, b, s, "Factuur").unwrap()[0]
+                .hit
+                .path,
+            format!("archive/{target}")
+        );
     }
 }
 

@@ -4,15 +4,17 @@ set -eu
 umask 077
 exec python3 -I -B -c '
 import os
+import runpy
 import shlex
 import struct
 import sys
 from pathlib import Path
 
 print("Synthetic demo only; this does not enrol real archives.", file=sys.stderr)
-if len(sys.argv) != 2 or not sys.argv[1]:
-    sys.exit("Usage: scripts/demo.sh <new directory>")
-root = Path(sys.argv[1])
+probe, *args = sys.argv[1:]
+if not args or not args[0] or args[1:] not in ([], ["--filing"]):
+    sys.exit("Usage: scripts/demo.sh <new directory> [--filing]")
+root = Path(args[0])
 try:
     root.mkdir()
 except FileExistsError:
@@ -25,9 +27,15 @@ archive = workspace / "archive"
 archive.mkdir(parents=True)
 state.mkdir(mode=0o700)
 (workspace / "milton.toml").write_text("format_version = 1\n[archive]\nroot = \"archive\"\n", encoding="utf-8")
-(archive / "nota.txt").write_bytes(b"Synthetic document\n")
-(archive / "nota.txt.md").write_bytes(b"Synthetic invoice notes\n")
-rule.write_text("return \"invoice\"\n", encoding="utf-8")
+if args[1:]:
+    fixtures = runpy.run_path(probe)
+    fixtures["pdf"](archive / "nota.pdf", fixtures["Page"]("Factuur\n" + fixtures["INVOICE"]))
+    (archive / "nota.pdf.md").write_text("Synthetic example notes\n", encoding="utf-8")
+    rule.write_text("if input.text:find(\"Factuur\", 1, true) then return \"invoice\" end\n", encoding="utf-8")
+else:
+    (archive / "nota.txt").write_bytes(b"Synthetic document\n")
+    (archive / "nota.txt.md").write_bytes(b"Synthetic invoice notes\n")
+    rule.write_text("return \"invoice\"\n", encoding="utf-8")
 records = [b"MILTON\x00\x01"]
 for directory in (workspace, archive):
     token = os.urandom(16)
@@ -37,4 +45,4 @@ for directory in (workspace, archive):
 binding.write_bytes(b"".join(records))
 for name, path in zip(("workspace", "binding", "state", "rule"), (workspace, binding, state, rule)):
     print(f"{name}={shlex.quote(str(path))}")
-' "$@"
+' "$(dirname "$0")/documents/probe.py" "$@"

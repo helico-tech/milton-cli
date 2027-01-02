@@ -79,7 +79,7 @@ A recorded association between a work item and exact **File** bytes, identified 
 A suggested action with supporting evidence, not permission or proof of completion.
 
 **Filing Plan**:
-A **Proposal** to move an archived **File** and any paired **Sidecar** into a category folder.
+A **Proposal** to move an archived **File** and any paired **Sidecar** into a category folder. It records the evidence for the suggestion, such as **Document Text** read from the **File** or notes from its **Sidecar**.
 
 **Reply**:
 A proposed message for a work item, with fixed recipients, text and exact **Document** bytes. Its **Approval** and a matching **Mail Import** are distinct from the proposal and do not establish delivery.
