@@ -102,7 +102,7 @@ pub(crate) fn checkpoint(stage: &str) {
         || (stage == "publish"
             && matches!(
                 target.as_str(),
-                "refresh" | "rebuild" | "rebound" | "assert" | "assert_rebound"
+                "refresh" | "rebuild" | "rebound" | "assert" | "assert_rebound" | "refresh_recheck"
             ))
         || (stage == "verified" && matches!(target.as_str(), "replaced" | "rotated"))
     {
@@ -289,6 +289,13 @@ fn initialization_boundaries() {
             refresh_index(workspace, binding, state).unwrap();
             return;
         }
+        if matches!(stage.as_str(), "refresh_walk" | "refresh_recheck") {
+            assert!(matches!(
+                refresh_index(workspace, binding, state),
+                Err(IndexError::Source)
+            ));
+            return;
+        }
         let error = init_index(workspace, binding, state).unwrap_err();
         assert_eq!(
             error.code(),
@@ -461,6 +468,34 @@ fn a_new_valid_binding_cannot_publish_the_pending_refresh() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn a_real_change_during_refresh_does_not_replace_the_snapshot() {
+    for stage in ["refresh_walk", "refresh_recheck"] {
+        let f = fixture();
+        let (w, b, s) = (&f.workspace, &f.binding, &f.state);
+        init_index(w, b, s).unwrap();
+        let archive = w.join("archive");
+        fs::create_dir(archive.join("sub")).unwrap();
+        fs::write(archive.join("sub/paper.txt"), b"initial").unwrap();
+        refresh_index(w, b, s).unwrap();
+        let before = crate::inspect_index(w, b, s).unwrap().generation;
+        fs::write(archive.join("nota.pdf.md"), b"candidate").unwrap();
+        let output = watched(&mut initializer(&f, stage), |child| {
+            ready(child);
+            if stage == "refresh_walk" {
+                fs::write(archive.join("sub/added.txt"), b"added during the walk").unwrap();
+            } else {
+                fs::write(archive.join("sub/paper.txt"), b"changed after traversal").unwrap();
+            }
+            child.stdin.take().unwrap().write_all(b"x").unwrap();
+        });
+        assert!(output.status.success(), "{stage}: {output:?}");
+        assert_eq!(crate::inspect_index(w, b, s).unwrap().generation, before);
+        assert_eq!(search_index(w, b, s, "notes").unwrap().len(), 1);
+        assert!(search_index(w, b, s, "candidate").unwrap().is_empty());
+    }
 }
 
 #[test]

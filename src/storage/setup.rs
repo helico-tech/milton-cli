@@ -1,7 +1,8 @@
 use super::*;
+use crate::inventory::{ArchiveIssue, archive_walk, sort_issues};
 use anyhow::{Context, Result, ensure};
 use rustix::{
-    fs::{Access, Dir, RenameFlags, accessat, mkdirat, renameat_with},
+    fs::{Access, RenameFlags, accessat, mkdirat, renameat_with},
     io::Errno,
 };
 use serde::Serialize;
@@ -18,12 +19,6 @@ const CONFIG: &str = "milton.toml";
 const FOLDER_HINT: &str = "Use a dedicated workspace parent, for example ~/Paperwork/Archive with ~/Paperwork as the workspace.";
 
 #[derive(Debug, Serialize)]
-pub struct SetupIssue {
-    pub path: String,
-    pub reason: &'static str,
-}
-
-#[derive(Debug, Serialize)]
 pub struct StorageSetup {
     pub applied: bool,
     pub already_set_up: bool,
@@ -34,8 +29,7 @@ pub struct StorageSetup {
     pub additions: Vec<PathBuf>,
     pub document_types: BTreeMap<String, usize>,
     pub other_files: usize,
-    pub skipped: Vec<SetupIssue>,
-    pub refresh_blockers: Vec<SetupIssue>,
+    pub issues: Vec<ArchiveIssue>,
 }
 
 fn home() -> Option<PathBuf> {
@@ -300,7 +294,7 @@ pub fn setup_storage(path: &Path, apply: bool) -> Result<StorageSetup> {
         );
     }
     let config_present = present(&dir, CONFIG)?;
-    let config_text = if config_present {
+    let (config_text, configured) = if config_present {
         let text = config(&dir).context("found an unreadable or unsafe milton.toml")?;
         let configured = crate::inventory::archive_root(&text).ok().context(
             "found an invalid milton.toml; correct its format and archive.root before setup",
@@ -310,15 +304,18 @@ pub fn setup_storage(path: &Path, apply: bool) -> Result<StorageSetup> {
                 && subdirectory(&dir, &configured).and_then(|d| id(&d)) == Ok(child),
             "milton.toml does not name this archive"
         );
-        text
+        (text, configured)
     } else {
         ensure!(
             !workspace_marked && !archive_marked,
             "found marker evidence without milton.toml; do not re-link an existing archive"
         );
-        format!(
-            "format_version = 1\n[archive]\nroot = {}\n",
-            toml::Value::String(root.to_string())
+        (
+            format!(
+                "format_version = 1\n[archive]\nroot = {}\n",
+                toml::Value::String(root.to_string())
+            ),
+            root.to_owned(),
         )
     };
     let token = if workspace_marked {
@@ -381,8 +378,7 @@ pub fn setup_storage(path: &Path, apply: bool) -> Result<StorageSetup> {
         additions: Vec::new(),
         document_types: BTreeMap::new(),
         other_files: 0,
-        skipped: Vec::new(),
-        refresh_blockers: Vec::new(),
+        issues: Vec::new(),
     };
     for (missing, path) in [
         (!config_present, workspace.join(CONFIG)),
@@ -397,7 +393,23 @@ pub fn setup_storage(path: &Path, apply: bool) -> Result<StorageSetup> {
         }
     }
 
-    survey(&archive, &mut report);
+    let mut walk = archive_walk(&archive, &configured)?;
+    for document in &walk.inventory.documents {
+        if let Some(kind) = crate::index::document_text::expected_type(&document.path) {
+            *report.document_types.entry(kind).or_default() += 1;
+        } else {
+            report.other_files += 1;
+        }
+        if let Some(path) = &document.sidecar
+            && let Err(issue) = walk.note(&archive, path, false)?
+        {
+            walk.issues.push(issue);
+        }
+    }
+    walk.recheck(&archive)?;
+    report.other_files += walk.inventory.orphan_sidecars.len();
+    sort_issues(&mut walk.issues);
+    report.issues = walk.issues;
     if apply && !archive_marked {
         let named = directory(workspace, None).context("workspace disappeared during setup")?;
         ensure!(
@@ -418,118 +430,4 @@ pub fn setup_storage(path: &Path, apply: bool) -> Result<StorageSetup> {
         put_file(&archive, MARKER, &archive_token, false)?;
     }
     Ok(report)
-}
-
-fn survey(archive: &File, report: &mut StorageSetup) {
-    use crate::index::document_text::{companion, expected_type};
-    let issue = |path, reason| SetupIssue { path, reason };
-    let mut files = BTreeMap::new();
-    let mut dirs = vec![(Dir::read_from(archive), String::new())];
-    while let Some((dir, prefix)) = dirs.last_mut() {
-        let next = match dir {
-            Ok(dir) => dir.read().transpose(),
-            Err(e) => Err(*e),
-        };
-        let entry = match next {
-            Ok(Some(entry)) => entry,
-            other => {
-                if other.is_err() {
-                    report
-                        .refresh_blockers
-                        .push(issue(format!("{prefix}."), "directory cannot be read"));
-                }
-                dirs.pop();
-                continue;
-            }
-        };
-        let name = entry.file_name();
-        if matches!(name.to_bytes(), b"." | b"..")
-            || (prefix.is_empty() && name.to_bytes() == MARKER.as_bytes())
-        {
-            continue;
-        }
-        let stat = dir
-            .as_ref()
-            .unwrap()
-            .fd()
-            .and_then(|fd| statat(fd, name, AtFlags::SYMLINK_NOFOLLOW));
-        let display = || match name.to_str() {
-            Ok(name) => format!("{prefix}{name}"),
-            Err(_) => format!("{prefix}{:?}", OsStr::from_bytes(name.to_bytes())),
-        };
-        let Ok(stat) = stat else {
-            report
-                .refresh_blockers
-                .push(issue(display(), "entry cannot be inspected"));
-            continue;
-        };
-        let kind = FileType::from_raw_mode(stat.st_mode);
-        if !matches!(kind, FileType::RegularFile | FileType::Directory) {
-            report
-                .skipped
-                .push(issue(display(), "link or special file"));
-            continue;
-        }
-        let Ok(name) = name.to_str() else {
-            report
-                .refresh_blockers
-                .push(issue(display(), "name is not UTF-8"));
-            continue;
-        };
-        let path = format!("{prefix}{name}");
-        let fd = dir.as_ref().unwrap().fd();
-        match kind {
-            FileType::Directory => {
-                let child = fd
-                    .and_then(|fd| openat(fd, name, DIRECTORY, Mode::empty()))
-                    .and_then(Dir::new);
-                if child.is_err() {
-                    report
-                        .refresh_blockers
-                        .push(issue(path, "directory cannot be opened"));
-                } else {
-                    dirs.push((child, format!("{path}/")));
-                }
-            }
-            _ if companion(&path) => report.skipped.push(issue(path, "AppleDouble companion")),
-            _ => {
-                let problem = if stat.st_nlink != 1 {
-                    Some("paired note has multiple hard links")
-                } else if stat.st_size > 1024 * 1024 {
-                    Some("paired note exceeds 1 MiB")
-                } else if fd
-                    .and_then(|fd| {
-                        accessat(
-                            fd,
-                            name,
-                            Access::READ_OK,
-                            AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
-                        )
-                    })
-                    .is_err()
-                {
-                    Some("paired note is not readable")
-                } else {
-                    None
-                };
-                files.insert(path, problem);
-            }
-        }
-    }
-    let inventory = crate::inventory::pair_sidecars(files.keys().cloned().collect());
-    for item in inventory.documents {
-        if let Some(kind) = expected_type(&item.path) {
-            *report.document_types.entry(kind).or_default() += 1;
-        } else {
-            report.other_files += 1;
-        }
-        if let Some(path) = item.sidecar
-            && let Some(problem) = files[&path]
-        {
-            report.refresh_blockers.push(issue(path, problem));
-        }
-    }
-    report.other_files += inventory.orphan_sidecars.len();
-    report.skipped.sort_by(|a, b| a.path.cmp(&b.path));
-    report.refresh_blockers.sort_by(|a, b| a.path.cmp(&b.path));
 }

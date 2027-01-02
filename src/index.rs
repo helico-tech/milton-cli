@@ -1,4 +1,7 @@
-use crate::storage::{self, DirectoryLock, VerificationError};
+use crate::{
+    inventory::{ArchiveIssue, ArchiveIssueReason, ArchiveWalk, archive_walk},
+    storage::{self, DirectoryLock, VerificationError},
+};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -25,6 +28,24 @@ pub mod work;
 #[derive(Debug, Serialize)]
 pub struct IndexStatus {
     pub schema_version: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub issue_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<ArchiveIssue>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+impl IndexStatus {
+    fn ready() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            issue_count: 0,
+            issues: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -416,9 +437,7 @@ pub(crate) fn create_index(state: &Path, parent: &File, binding: &[u8; 72]) -> R
     tx.commit()?;
     File::open(state.join("index"))?.sync_all()?;
     parent.sync_all()?;
-    Ok(IndexStatus {
-        schema_version: SCHEMA_VERSION,
-    })
+    Ok(IndexStatus::ready())
 }
 
 // Require exact directory entries, even on a case-insensitive filesystem.
@@ -522,9 +541,7 @@ fn check_index(state: &Path, parent: &File, binding: &[u8; 72]) -> Result<IndexS
     let version = files.version(false)?.ok_or(IndexError::Database)?;
     let db = open(&state.join(STORE), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     validate_store(&db, version, owner(binding, &files.witness))?;
-    Ok(IndexStatus {
-        schema_version: SCHEMA_VERSION,
-    })
+    Ok(IndexStatus::ready())
 }
 
 /// Explicitly resolve a leftover rollback journal through SQLite, then verify the store.
@@ -804,10 +821,10 @@ pub fn refresh_index(workspace: &Path, binding: &Path, state: &Path) -> Result<I
         StoreMode::Refresh,
         |db, verified, _| {
             require_no_unfinished(db)?;
-            let files =
-                crate::inventory::verified_files(verified, None).map_err(|_| IndexError::Source)?;
+            let walk =
+                archive_walk(&verified.archive, &verified.root).map_err(|_| IndexError::Source)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            publish_snapshot(tx, workspace, binding, verified, files)
+            publish_snapshot(tx, workspace, binding, verified, walk)
         },
     )
     .map(|(value, _)| value)
@@ -818,13 +835,9 @@ fn publish_snapshot(
     workspace: &Path,
     binding: &Path,
     verified: &storage::Verified,
-    files: Vec<(String, rustix::fs::Stat)>,
+    mut walk: ArchiveWalk,
 ) -> Result<IndexStatus> {
-    let files: std::collections::BTreeMap<_, _> = files
-        .into_iter()
-        .filter(|(path, _)| !document_text::companion(path))
-        .collect();
-    let inventory = crate::inventory::pair_sidecars(files.keys().cloned().collect());
+    let mut issues = std::mem::take(&mut walk.issues);
     tx.execute_batch("INSERT OR REPLACE INTO publication(id) VALUES(1); DELETE FROM snapshot;")?;
     {
         let mut record =
@@ -834,51 +847,70 @@ fn publish_snapshot(
                 SELECT row_id, ?, ? FROM occurrences WHERE path=?",
         )?;
         let mut observe = tx.prepare(document_text::REFRESH_PATH)?;
-        for file in inventory.documents {
+        for file in &walk.inventory.documents {
             record.execute([&file.path])?;
-            let body = match &file.sidecar {
-                Some(path) => verified.read_sidecar(path).ok_or(IndexError::Source)?,
-                None => String::new(),
-            };
-            save.execute((file.sidecar, body, &file.path))?;
-            let stamp = document_text::Stamp::from(files[&file.path]);
+            let mut body = String::new();
+            if let Some(path) = &file.sidecar {
+                match walk
+                    .note(&verified.archive, path, true)
+                    .map_err(|_| IndexError::Source)?
+                {
+                    Ok(text) => body = text,
+                    Err(issue) => issues.push(issue),
+                }
+            }
+            // Retain the paired path even when its text cannot be indexed. Filing must check it.
+            save.execute((&file.sidecar, body, &file.path))?;
+            let stamp = document_text::Stamp::from(walk.files[&file.path]);
             observe.execute((stamp.size, stamp.time_inode, &file.path))?;
         }
     }
+    let unobserved: Vec<_> = issues
+        .iter()
+        .filter(|i| i.reason == ArchiveIssueReason::DirectoryUnreadable)
+        .map(|i| i.path.as_str())
+        .collect();
+    let unobserved = serde_json::to_string(&unobserved).map_err(|_| IndexError::Database)?;
+    // Retain text links under unobserved folders, but do not publish their paths in this snapshot.
     tx.execute(
-        "DELETE FROM document_paths WHERE row_id NOT IN (SELECT row_id FROM snapshot)",
-        [],
+        "DELETE FROM document_paths WHERE row_id NOT IN (SELECT row_id FROM snapshot)
+         AND NOT EXISTS (SELECT 1 FROM occurrences o JOIN json_each(?) folder
+                         WHERE o.row_id=document_paths.row_id AND instr(o.path, folder.value || '/')=1)",
+        [unobserved],
     )?;
-    publish_terms(tx, workspace, binding, verified, false)
+    build_terms(&tx, false)?;
+    commit_with_recheck(tx, workspace, binding, verified, || {
+        walk.recheck(&verified.archive)
+            .map_err(|_| IndexError::Source)
+    })?;
+    crate::inventory::sort_issues(&mut issues);
+    Ok(IndexStatus {
+        issue_count: issues.len(),
+        issues,
+        ..IndexStatus::ready()
+    })
 }
 
 /// Rebuild only search terms from the last successful refresh.
 pub fn rebuild_index(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
     with_store(workspace, binding, state, true, |db, verified| {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        publish_terms(tx, workspace, binding, verified, true)
+        build_terms(&tx, true)?;
+        commit_verified(tx, workspace, binding, verified)?;
+        Ok(IndexStatus::ready())
     })
 }
 
-fn publish_terms(
-    tx: rusqlite::Transaction<'_>,
-    workspace: &Path,
-    binding: &Path,
-    verified: &storage::Verified,
-    rebuild: bool,
-) -> Result<IndexStatus> {
-    tx.execute_batch(
+fn build_terms(db: &Connection, rebuild: bool) -> Result<()> {
+    db.execute_batch(
         "DELETE FROM terms;
          INSERT INTO terms(rowid, path, body)
          SELECT row_id, path, body FROM occurrences JOIN snapshot USING(row_id);",
     )?;
     if rebuild {
-        tx.execute_batch(document_text::REBUILD_TERMS)?;
+        db.execute_batch(document_text::REBUILD_TERMS)?;
     }
-    commit_verified(tx, workspace, binding, verified)?;
-    Ok(IndexStatus {
-        schema_version: SCHEMA_VERSION,
-    })
+    Ok(())
 }
 
 fn commit_verified(
@@ -887,11 +919,22 @@ fn commit_verified(
     binding: &Path,
     verified: &storage::Verified,
 ) -> Result<()> {
+    commit_with_recheck(tx, workspace, binding, verified, || Ok(()))
+}
+
+fn commit_with_recheck(
+    tx: rusqlite::Transaction<'_>,
+    workspace: &Path,
+    binding: &Path,
+    verified: &storage::Verified,
+    recheck: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     #[cfg(test)]
     {
         tx.cache_flush()?;
         tests::checkpoint("publish");
     }
+    recheck()?;
     let current = storage::verified(workspace, binding).map_err(IndexError::Verification)?;
     if !verified.same_session(&current) {
         return Err(IndexError::State);

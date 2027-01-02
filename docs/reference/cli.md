@@ -105,7 +105,7 @@ Commands:
   init             Create a complete index store in an empty private state directory
   status           Check an existing store without changing it
   recover          Resolve an interrupted database commit and verify the store
-  refresh          Publish archive paths, paired Markdown and current file observations
+  refresh          Publish available archive paths and text, and report entries that could not be used
   read             Read PDF, JPEG, PNG and TIFF text from the last refresh
   text             Show retained text for a path from search or relative to the archive
   inspect          Inspect published locations and explicit document assertions
@@ -173,7 +173,7 @@ Options:
 ## `milton index refresh --help`
 
 ```text
-Publish archive paths, paired Markdown and current file observations
+Publish available archive paths and text, and report entries that could not be used
 
 Usage: milton index refresh [OPTIONS] <WORKSPACE>
 

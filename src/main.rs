@@ -80,7 +80,7 @@ enum Index {
     Status(IndexPaths),
     /// Resolve an interrupted database commit and verify the store.
     Recover(IndexPaths),
-    /// Publish archive paths, paired Markdown and current file observations.
+    /// Publish available archive paths and text, and report entries that could not be used.
     Refresh(IndexPaths),
     /// Read PDF, JPEG, PNG and TIFF text from the last refresh.
     Read {
@@ -821,6 +821,20 @@ fn print_document_text(out: &mut impl Write, text: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn print_archive_issues(out: &mut impl Write, issues: &[milton::ArchiveIssue]) -> io::Result<()> {
+    let unit = if issues.len() == 1 { "issue" } else { "issues" };
+    writeln!(out, "Archive: {} {unit}.", issues.len())?;
+    for issue in issues {
+        writeln!(
+            out,
+            "  {} ({})",
+            terminal_json(&format!("{:?}", issue.path)),
+            issue.reason
+        )?;
+    }
+    Ok(())
+}
+
 fn print_setup(cli: &Cli, archive: &Path, apply: bool) -> Result<()> {
     let report = match milton::setup_storage(archive, apply) {
         Err(error) if cli.json => json_error("storage_setup_failed", format!("{error:#}"), 1),
@@ -875,29 +889,12 @@ fn print_setup(cli: &Cli, archive: &Path, apply: bool) -> Result<()> {
             "Other files (apart from paired notes): {}",
             report.other_files
         )?;
-        let blocked = !report.refresh_blockers.is_empty();
-        for (label, issues) in [
-            ("Skipped by refresh", report.skipped),
-            ("Would stop refresh", report.refresh_blockers),
-        ] {
-            writeln!(out, "{label}: {}", issues.len())?;
-            for issue in issues {
-                writeln!(
-                    out,
-                    "  {} ({})",
-                    terminal_json(&format!("{:?}", issue.path)),
-                    issue.reason
-                )?;
-            }
-        }
+        print_archive_issues(out, &report.issues)?;
         if !apply && !report.already_set_up {
             writeln!(
                 out,
                 "After making a backup, rerun with --apply to set up storage."
             )?;
-        }
-        if blocked && !next.is_empty() {
-            writeln!(out, "Review the listed blockers before refreshing.")?;
         }
         for cmd in next {
             let text = if cmd.chars().any(char::is_control) {
@@ -1090,9 +1087,14 @@ fn run(cli: &Cli) -> Result<()> {
             let report = index_result(cli, result)?;
             if cli.json {
                 return print_evidence(cli, report);
-            } else {
-                println!("Index ready (schema {}).", report.schema_version);
             }
+            write_report(cli, |out| {
+                writeln!(out, "Index ready (schema {}).", report.schema_version)?;
+                if !report.issues.is_empty() {
+                    print_archive_issues(out, &report.issues)?;
+                }
+                Ok(())
+            });
             return Ok(());
         }
         Command::Filing(Filing::Plan {

@@ -327,8 +327,10 @@ fn observations_never_follow_locations_into_a_later_generation() {
     assert_eq!(hits["hits"].as_array().unwrap().len(), 3);
     fs::write(&sidecar, "pending").unwrap();
     fs::remove_file(archive.join("b/nota.pdf")).unwrap();
-    fs::write(archive.join("d/nota.pdf.md"), [0xff]).unwrap();
-    f.reject("refresh", &[], "invalid_index_source");
+    let token = fs::read(archive.join(".milton-id")).unwrap();
+    fs::write(archive.join(".milton-id"), b"wrong-archive-id").unwrap();
+    f.reject("refresh", &[], "unverified_archive");
+    fs::write(archive.join(".milton-id"), token).unwrap();
     for rebuild in [false, true] {
         if rebuild {
             f.checked("rebuild", &[]);

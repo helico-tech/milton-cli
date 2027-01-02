@@ -36,10 +36,10 @@ pub use rules::{
 };
 mod storage;
 pub use storage::{
-    SetupIssue, StorageSetup, VerificationError, setup_storage, storage_defaults, verify_storage,
+    StorageSetup, VerificationError, setup_storage, storage_defaults, verify_storage,
 };
 mod inventory;
-pub use inventory::{Document, Inventory, inventory};
+pub use inventory::{ArchiveIssue, ArchiveIssueReason, Document, Inventory, inventory};
 
 const FORMAT_VERSION: u32 = 1;
 

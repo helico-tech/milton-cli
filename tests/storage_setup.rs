@@ -108,7 +108,7 @@ fn looking_and_applying_report_paths_without_touching_originals() {
     assert_eq!(f.workspace.read_dir().unwrap().count(), 1);
     assert_eq!(f.home.read_dir().unwrap().count(), 0);
     assert_eq!(look["document_types"]["pdf"], 1);
-    assert_eq!(look["other_files"], 3);
+    assert_eq!(look["other_files"], 2);
     let listed = look.to_string();
     for name in ["no-access", "linked.txt.md", "link"] {
         assert!(listed.contains(name), "missing {name}: {look}");
@@ -118,6 +118,16 @@ fn looking_and_applying_report_paths_without_touching_originals() {
     }
     let applied = report(&mut f.setup(true));
     assert!(applied["applied"].as_bool().unwrap());
+    let refresh = report(&mut f.command("index", "refresh", &f.workspace));
+    assert_eq!(look["issues"], applied["issues"]);
+    assert_eq!(applied["issues"], refresh["issues"]);
+    assert!(
+        refresh["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|issue| issue["path"] == "archive/link")
+    );
     assert!(
         applied["next"]
             .as_array()
@@ -161,7 +171,7 @@ fn looking_and_applying_report_paths_without_touching_originals() {
 fn easy_commands_find_private_state_after_a_workspace_move() {
     let f = Archive::new();
     let applied = report(&mut f.setup(true));
-    assert!(applied["refresh_blockers"].as_array().unwrap().is_empty());
+    assert!(applied["issues"].as_array().unwrap().is_empty());
     let workspace = f.workspace.with_file_name("moved");
     fs::rename(&f.workspace, &workspace).unwrap();
     report(&mut f.command("storage", "verify", &workspace));

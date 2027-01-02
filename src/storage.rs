@@ -1,5 +1,5 @@
 mod setup;
-pub use setup::{SetupIssue, StorageSetup, setup_storage, storage_defaults};
+pub use setup::{StorageSetup, setup_storage, storage_defaults};
 
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, open, openat, statat};
 use std::{
@@ -198,7 +198,7 @@ pub fn verify_storage(workspace: &Path, binding: &Path) -> Result<(), Verificati
     verified(workspace, binding).map(|_| ())
 }
 
-fn descend(parent: &File, relative: &str) -> Option<File> {
+pub(crate) fn descend(parent: &File, relative: &str) -> Option<File> {
     let mut dir = parent.try_clone().ok()?;
     for part in relative.split('/') {
         if matches!(part, "" | "." | "..") {
@@ -253,13 +253,14 @@ impl Verified {
     }
 
     pub fn read_sidecar(&self, path: &str) -> Option<String> {
-        const LIMIT: u64 = 1024 * 1024;
         let file = self.open_file(path)?;
         let mut body = String::new();
-        file.take(LIMIT + 1).read_to_string(&mut body).ok()?;
-        (body.len() as u64 <= LIMIT && !body.contains('\0')).then_some(body)
+        file.take(NOTE_LIMIT + 1).read_to_string(&mut body).ok()?;
+        (body.len() as u64 <= NOTE_LIMIT && !body.contains('\0')).then_some(body)
     }
 }
+
+pub(crate) const NOTE_LIMIT: u64 = 1024 * 1024;
 
 fn config(dir: &File) -> Option<String> {
     const LIMIT: usize = 1024 * 1024;

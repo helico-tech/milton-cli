@@ -362,22 +362,16 @@ pub(crate) fn expected_type(path: &str) -> Option<String> {
     Format::expected(&extension).then_some(extension)
 }
 
-pub(crate) fn companion(path: &str) -> bool {
-    path.rsplit('/')
-        .next()
-        .is_some_and(|name| name.starts_with("._"))
-}
-
 pub(super) fn pending(db: &Connection) -> Result<usize> {
     let mut statement = db.prepare(
-        "SELECT path FROM document_paths JOIN occurrences USING(row_id)
+        "SELECT path FROM document_paths JOIN snapshot USING(row_id) JOIN occurrences USING(row_id)
          WHERE sha256 IS NULL AND too_large=0",
     )?;
     let paths = statement.query_map([], |row| row.get::<_, String>(0))?;
     let mut count = 0;
     for path in paths {
         let path = path?;
-        count += usize::from(!companion(&path) && Format::expected(&extension(&path)));
+        count += usize::from(Format::expected(&extension(&path)));
     }
     Ok(count)
 }
@@ -409,7 +403,7 @@ fn cached_outcomes(db: &Connection, languages: &str, retry: bool) -> Result<Outc
     // covers results at removed paths that might match a new or moved original.
     let mut stmt = db.prepare(
         "SELECT size, sha256, failure, languages, body IS '', failed_pages FROM document_content
-         WHERE size IN (SELECT size FROM document_paths)",
+         WHERE size IN (SELECT size FROM document_paths JOIN snapshot USING(row_id))",
     )?;
     let mut rows = stmt.query([])?;
     let mut outcomes = HashMap::new();
@@ -565,7 +559,7 @@ impl Reader<'_> {
                 let stamp = original.stamp;
                 let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 if !tx
-                    .prepare("SELECT 1 FROM document_paths WHERE row_id=? AND size=? AND stamp=?")?
+                    .prepare("SELECT 1 FROM document_paths JOIN snapshot USING(row_id) WHERE row_id=? AND size=? AND stamp=?")?
                     .exists(params![original.row_id, stamp.size, stamp.time_inode])?
                 {
                     recheck()?;
