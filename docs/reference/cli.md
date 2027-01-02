@@ -106,6 +106,8 @@ Commands:
   status           Check an existing store without changing it
   recover          Resolve an interrupted database commit and verify the store
   refresh          Refresh paths and paired Markdown, upgrading the store if necessary
+  read             Read PDF, JPEG, PNG and TIFF text from the last refresh
+  text             Show the retained text for an archive-relative file path
   inspect          Inspect published locations and explicit document assertions
   attempts         List extraction attempts in recorded order without paths or text
   extract          Extract one verified synthetic P5 scan (trusted qualification builds only)
@@ -179,6 +181,42 @@ Usage: milton index refresh [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state 
 
 Arguments:
   <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton index read --help`
+
+```text
+Read PDF, JPEG, PNG and TIFF text from the last refresh
+
+Usage: milton index read [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+
+Arguments:
+  <WORKSPACE>
+
+Options:
+      --binding <TRUSTED_EXTERNAL_FILE>
+      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --retry                               Try previously failed files again
+      --json                                Print machine-readable results to stdout
+  -h, --help                                Print help
+```
+
+## `milton index text --help`
+
+```text
+Show the retained text for an archive-relative file path
+
+Usage: milton index text [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <ARCHIVE_PATH>
+
+Arguments:
+  <WORKSPACE>
+  <ARCHIVE_PATH>
 
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>

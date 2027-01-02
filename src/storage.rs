@@ -173,6 +173,7 @@ pub(crate) struct Verified {
     pub archive: File,
     pub root: String,
     pub bytes: [u8; 72],
+    pub config: String,
 }
 
 impl Verified {
@@ -270,5 +271,6 @@ pub(crate) fn verified(workspace: &Path, binding: &Path) -> Result<Verified, Ver
         archive,
         root,
         bytes,
+        config: text,
     })
 }

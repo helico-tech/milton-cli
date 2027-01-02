@@ -329,7 +329,7 @@ fn only_explicit_refresh_upgrades_the_verified_store() {
     for action in ["refresh", "status", "refresh"] {
         assert_eq!(
             f.success(action, &[]),
-            serde_json::json!({"schema_version":13})
+            serde_json::json!({"schema_version":14})
         );
     }
 }
@@ -400,7 +400,7 @@ fn recovery_resolves_stale_journals_without_changing_database() {
     f.valid("init");
     f.success("refresh", &[]);
     let healthy = f.snapshot();
-    let report = |recovered| serde_json::json!({"schema_version":13, "recovered":recovered});
+    let report = |recovered| serde_json::json!({"schema_version":14, "recovered":recovered});
     let mut damaged = [0; 4096];
     damaged[0] = 1; // Nonzero, but not valid rollback-journal magic.
     for contents in [&[][..], &[0; 4096], &damaged] {
@@ -519,6 +519,7 @@ fn rejects_substitution_unknown_schema_and_unsupported_versions() {
         "PRAGMA user_version=11",
         "PRAGMA user_version=12",
         "PRAGMA user_version=13",
+        "PRAGMA user_version=14",
         "PRAGMA journal_mode=WAL",
     ] {
         fs::write(f.db(), &good).unwrap();

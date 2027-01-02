@@ -90,10 +90,6 @@ fn inventory_with(
     ))
 }
 
-pub(crate) fn verified_inventory(storage: &crate::storage::Verified) -> Result<Inventory> {
-    Ok(pair_sidecars(verified_paths(storage, None)?))
-}
-
 // A baseline needs every entry accounted for, including directory metadata.
 // Legacy inventory and refresh intentionally skip links and special files.
 pub(crate) fn verified_paths(

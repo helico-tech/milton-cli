@@ -2,7 +2,7 @@
 
 *Paperwork. Sorted.*
 
-Milton is a local-first Rust CLI for personal and business administration. It creates and validates workspace configuration and reports originals and Markdown sidecars in a configured archive. In verified synthetic workspaces it can index paths and paired Markdown for local search. In ordinary builds `baseline`, `doctor` and the filing commands that plan, approve or move files read original contents. Explicit scan extraction requires a separate trusted qualification build. Milton can import a synthetic EML file, or fetch synthetic mail through an external tool without changing the mailbox.
+Milton is a local-first Rust CLI for personal and business administration. It creates and validates workspace configuration and reports originals and Markdown sidecars in a configured archive. In verified synthetic workspaces it can search paths, paired Markdown and text read from PDFs and scans. In ordinary builds `baseline`, `doctor` and the filing commands that plan, approve or move files read original contents. The older `index extract` command still requires a separate trusted qualification build. Milton can import a synthetic EML file, or fetch synthetic mail through an external tool without changing the mailbox.
 
 **Development preview.** Use disposable, synthetic data only. See the [security model](docs/security.md), [roadmap](docs/roadmap.md) and [contribution guide](CONTRIBUTING.md). This repository distributes source under [Apache-2.0](LICENSE); see [third-party dependencies](THIRD_PARTY.md).
 
@@ -106,7 +106,7 @@ A leftover rollback journal stops every other index command that reaches the sto
 milton index recover "$workspace" --binding "$binding" --state "$state" --json
 ```
 
-SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":13,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
+SQLite rolls back any interrupted transaction, then Milton verifies the store. For example, `{"schema_version":14,"recovered":true}` means a journal was resolved, not necessarily replayed. A healthy store returns `recovered:false` and is unchanged. No refresh, extraction or retry runs automatically.
 
 If verification fails, Milton stops. An interrupted initialisation holds no history; preserve that state and initialise a new store in an empty private directory. SQLite may discard a damaged or incomplete journal, or replay only part of it. If the damage was not from an interrupted commit, integrity checks cannot catch every resulting error, and a verified backup is the way back.
 
@@ -114,17 +114,34 @@ If verification fails, Milton stops. An interrupted initialisation holds no hist
 
 ### Refresh, search and rebuild
 
-Only `index refresh` upgrades schemas 1–4 and 6–12 to 13, skipping the isolated rehearsal schema 5. It returns `{"schema_version":13}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact.
+Only `index refresh` upgrades schemas 1–4 and 6–13 to 14, skipping the isolated rehearsal schema 5. It returns `{"schema_version":14}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, removing only the verified archive-root `.milton-id` before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact.
 
-`index search` is read-only and requires a successful refresh (`index_not_refreshed` otherwise). It searches the last snapshot, not pending edits. Supply a nonblank UTF-8 query of at most 4096 bytes without NUL (`invalid_query`). The query is one literal FTS5 `unicode61` token phrase, not a substring or expression: case and many Latin accents fold, punctuation separates tokens, and `OR` is a word, not an operator.
+`index search` is read-only and requires a successful refresh (`index_not_refreshed` otherwise). It searches the last snapshot; document text matches are suppressed if the original has changed or is missing. Supply a nonblank UTF-8 query of at most 4096 bytes without NUL (`invalid_query`). The query is one literal FTS5 `unicode61` token phrase, not a substring or expression: case and many Latin accents fold, punctuation separates tokens, and `OR` is a word, not an operator.
 
 JSON returns `{"hits":[]}` for no matches. Each hit has `occurrence_id`, `path`, `sidecar` (path or null), `path_match` and `sidecar_match` (paired text). Results sort by UTF-8 path then ID. Each location keeps its opaque ID in this store, even after absence or replacement; moving to a new path gets a different ID. This is not a document identity or proof of unchanged bytes. Protect state: it retains paths and stores sidecar text without encryption.
 
 On schema 7 and later, a matching successful extraction adds `extraction_match` to the same hit, with `attempt_id` (the result ID), `generation`, `profile`, `adapter_sha256`, `engine_sha256` and `model_sha256`. Otherwise the field is absent. Only the current generation and occurrence qualify. Every successful refresh retires these matches, even at unchanged paths: refresh does not hash originals. A failed refresh preserves them. Search never returns the extracted text.
 
-The Rust library’s `search_index` returns `SearchHit` for path and sidecar matches only. The CLI uses `search_index_with_extractions`, which returns `EnrichedSearchHit` with `hit` and optional `extraction_match`. An extraction-only match has both path and sidecar flags set to false.
+The Rust library’s `search_index` returns `SearchHit` for path and sidecar matches only. The CLI uses `search_index_with_extractions`, which also reports extraction and document text matches. A document text match is marked `[document text]` or `"document_text_match":true` in JSON. A match from either source can have both path and sidecar flags set to false.
 
-`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":13}` after a new refresh, or 2–4 and 6–12 for a legacy snapshot). Paths, paired text and IDs come from the last refresh, so pending archive edits stay invisible until you refresh again. Rebuild restores extraction terms from retained current successes on schema 7 and later. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage.
+`index rebuild` requires a successful refresh (`index_not_refreshed` otherwise). It verifies the workspace, archive and existing store, then replaces only FTS5 search terms in one transaction. It returns the existing schema version (`{"schema_version":14}` after a new refresh, or 2–4 and 6–13 for a legacy snapshot). Paths, paired text and IDs come from the last refresh. Rebuild restores extraction terms from retained current successes on schema 7 and later and document text terms on schema 14. It does not invoke an adapter, read originals, rescan the archive, migrate or recover storage.
+
+### Read PDFs, scans and photos
+
+Install the tools on your PATH: macOS `brew install poppler tesseract tesseract-lang`; Debian/Ubuntu `sudo apt install poppler-utils tesseract-ocr tesseract-ocr-eng` plus any needed languages (e.g. `tesseract-ocr-nld`). In `milton.toml`, set `languages = ["nld", "eng"]` under `[text]` if needed. The default is `["eng"]`; changing it rereads results that needed recognition, not text taken directly from a PDF.
+
+With a synthetic scan at `archive/scan.pdf` containing the word “Jacaranda” but no text layer:
+
+```sh
+milton index refresh "$workspace" --binding "$binding" --state "$state"
+milton index read "$workspace" --binding "$binding" --state "$state"
+milton index search "$workspace" jacaranda --binding "$binding" --state "$state"
+milton index text "$workspace" scan.pdf --binding "$binding" --state "$state"
+```
+
+`index read` handles PDF, JPEG, PNG and TIFF by file header. It checks the required tools and installed languages before processing, reports per-file progress on stderr and summarizes outcomes on stdout. In JSON mode the summary includes failures by workspace-relative path and skipped counts by extension. Failures cause a nonzero exit; other files are still processed unless storage becomes unavailable. Use `--retry` for prior failures; refresh first if the file changed or went missing. Equal bytes at different paths reuse one result. `index text` takes the path relative to the archive root and prints the retained text (use `--json` for line breaks and controls as data, and for recognized page numbers).
+
+Originals are not changed and Milton makes no temporary copies. **Text stays in the private index and backups even after the original is removed.** The tools parse untrusted files with your permissions; [keep them updated](docs/security.md#reading-document-text). The existing storage binding may still reject a remount if the archive root's device number changes.
 
 ### Inspect and assert document relationships
 

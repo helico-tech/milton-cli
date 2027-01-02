@@ -80,6 +80,21 @@ enum Index {
     Recover(IndexPaths),
     /// Refresh paths and paired Markdown, upgrading the store if necessary.
     Refresh(IndexPaths),
+    /// Read PDF, JPEG, PNG and TIFF text from the last refresh.
+    Read {
+        #[command(flatten)]
+        paths: IndexPaths,
+        /// Try previously failed files again.
+        #[arg(long)]
+        retry: bool,
+    },
+    /// Show the retained text for an archive-relative file path.
+    Text {
+        #[command(flatten)]
+        paths: IndexPaths,
+        #[arg(value_name = "ARCHIVE_PATH")]
+        archive_path: String,
+    },
     /// Inspect published locations and explicit document assertions.
     Inspect(IndexPaths),
     /// List extraction attempts in recorded order without paths or text.
@@ -605,6 +620,75 @@ fn write_report(cli: &Cli, emit: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Res
     }
 }
 
+fn print_document_read(cli: &Cli, p: &IndexPaths, retry: bool) -> Result<()> {
+    let report = index_result(
+        cli,
+        milton::read_documents(&p.workspace, &p.binding, &p.state, retry, |path, status| {
+            if !cli.json && !matches!(status, "read" | "without text") {
+                eprintln!("{status}: {}", path.escape_debug());
+            }
+        }),
+    )?;
+    if cli.json {
+        print_evidence(cli, &report)?;
+    } else {
+        write_report(cli, |out| {
+            writeln!(
+                out,
+                "Read: {}; already read: {}; without text: {}; failed: {}",
+                report.read,
+                report.already_read,
+                report.without_text,
+                report.failed.len()
+            )?;
+            for entry in &report.failed {
+                let hint = if entry.reason == "refresh_required" {
+                    " (refresh and run again)"
+                } else {
+                    ""
+                };
+                writeln!(
+                    out,
+                    "  {}: {}{hint}",
+                    entry.path.escape_debug(),
+                    entry.reason
+                )?;
+            }
+            for (extension, count) in &report.skipped {
+                writeln!(
+                    out,
+                    "Skipped unsupported {}: {count}",
+                    extension.escape_debug()
+                )?;
+            }
+            if let Some(error) = &report.stopped {
+                writeln!(out, "Stopped: {error}")?;
+            }
+            Ok(())
+        });
+    }
+    if !report.failed.is_empty() || report.stopped.is_some() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn print_document_text(out: &mut impl Write, text: &str) -> io::Result<()> {
+    let mut begin = 0;
+    for (i, c) in text.char_indices() {
+        if c != '\n' && (c.is_control() || (c >= '\x7f' && c.escape_debug().next() == Some('\\'))) {
+            out.write_all(&text.as_bytes()[begin..i])?;
+            write!(out, "{}", c.escape_debug())?;
+            begin = i + c.len_utf8();
+        }
+    }
+    out.write_all(&text.as_bytes()[begin..])?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 fn run(cli: &Cli) -> Result<()> {
     let (path, workspace, label) = match &cli.command {
         Command::Baseline { workspace, binding } => {
@@ -666,6 +750,28 @@ fn run(cli: &Cli) -> Result<()> {
                     return Ok(());
                 }
                 Index::Refresh(p) => milton::refresh_index(&p.workspace, &p.binding, &p.state),
+                Index::Read { paths: p, retry } => {
+                    return print_document_read(cli, p, *retry);
+                }
+                Index::Text {
+                    paths: p,
+                    archive_path,
+                } => {
+                    let report = index_result(
+                        cli,
+                        milton::read_document_text(
+                            &p.workspace,
+                            &p.binding,
+                            &p.state,
+                            archive_path,
+                        ),
+                    )?;
+                    if cli.json {
+                        return print_evidence(cli, report);
+                    }
+                    write_report(cli, |out| print_document_text(out, &report.text));
+                    return Ok(());
+                }
                 Index::Rebuild(p) => milton::rebuild_index(&p.workspace, &p.binding, &p.state),
                 Index::Extract {
                     paths: p,
@@ -751,6 +857,7 @@ fn run(cli: &Cli) -> Result<()> {
                         for milton::EnrichedSearchHit {
                             hit,
                             extraction_match,
+                            document_text_match,
                         } in hits
                         {
                             print!("  {} {}", hit.occurrence_id, hit.path.escape_debug());
@@ -764,6 +871,9 @@ fn run(cli: &Cli) -> Result<()> {
                             }
                             if let Some(source) = extraction_match {
                                 print!(" [extraction: {}]", source.attempt_id.0);
+                            }
+                            if document_text_match {
+                                print!(" [document text]");
                             }
                             println!();
                         }

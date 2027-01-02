@@ -67,7 +67,7 @@ grep -Fxq "applied $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-outp
 grep -Fq '"path":"archive/invoice/nota.txt","sidecar":"archive/invoice/nota.txt.md"' "$tmp/filing-output"
 grep -Fxq "Undone plan: $plan" "$tmp/filing-output"
 grep -Fxq "undone $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-output"
-test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 13)."
+test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 14)."
 run_example 'Inspect and import a synthetic mail file' > "$tmp/mail-output"
 cat "$tmp/mail-output"
 grep -Fq '"subject":["Synthetic example"]' "$tmp/mail-output"
