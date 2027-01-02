@@ -1,6 +1,8 @@
 # Read-only root verification
 
-**Recommendation:** for stable local directories, require both an owner-provisioned token and the opened directory's `(st_dev, st_ino)`. This checks continuity with an explicit enrollment, not physical media identity. It does not authorize activation.
+This research records the original device-and-inode experiment. Released verification uses token and inode only across runs, so a change in device number alone does not reject a remount. See [current storage verification](../../README.md#verify-synthetic-storage) for setup and limits.
+
+**Original recommendation:** for stable local directories, require both an owner-provisioned token and the opened directory's `(st_dev, st_ino)`. This checks continuity with an explicit enrollment, not physical media identity. It does not authorize activation.
 
 ## What the probe showed
 

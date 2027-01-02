@@ -1,3 +1,6 @@
+mod setup;
+pub use setup::{SetupIssue, StorageSetup, setup_storage, storage_defaults};
+
 use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, open, openat, statat};
 use std::{
     fs::File,
@@ -13,6 +16,7 @@ pub enum VerificationError {
     Workspace,
     Configuration,
     Archive,
+    PrivateStorage,
 }
 
 impl VerificationError {
@@ -22,12 +26,19 @@ impl VerificationError {
             Self::Workspace => "unverified_workspace",
             Self::Configuration => "invalid_configuration",
             Self::Archive => "unverified_archive",
+            Self::PrivateStorage => "missing_private_storage",
         }
     }
 }
 impl std::fmt::Display for VerificationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "storage verification failed: {}", self.code())
+        write!(f, "storage verification failed: {}", self.code())?;
+        match self {
+            Self::Workspace => f.write_str(". Use the original workspace at its current path; connect the drive if it is missing. Copies and restored backups are not supported."),
+            Self::Archive => f.write_str(". Connect the original archive and check its configured path. Copies and restored backups are not supported."),
+            Self::PrivateStorage => f.write_str(". The workspace's private binding or state is missing or unsafe. Restore the original private files or specify their trusted location; do not create a replacement."),
+            _ => Ok(()),
+        }
     }
 }
 impl std::error::Error for VerificationError {}
@@ -151,13 +162,15 @@ pub(crate) fn subdirectory(dir: &File, name: &str) -> rustix::io::Result<File> {
 
 fn matches_root(dir: &File, evidence: &[u8]) -> Option<()> {
     let stat = dir.metadata().ok()?;
-    if stat.dev() == 0
-        || stat.ino() == 0
-        || evidence[..8] != stat.dev().to_le_bytes()
-        || evidence[8..16] != stat.ino().to_le_bytes()
-    {
+    // The device number in the binding is historical, not a remount check.
+    if stat.ino() == 0 || evidence[8..16] != stat.ino().to_le_bytes() {
         return None;
     }
+    let token = root_token(dir)?;
+    (evidence[16..] == token).then_some(())
+}
+
+fn root_token(dir: &File) -> Option<[u8; 16]> {
     // A case-folded lookup alone could accept a differently named document.
     if !has_name(dir, ".milton-id").ok()?
         || !matches!(
@@ -167,8 +180,7 @@ fn matches_root(dir: &File, evidence: &[u8]) -> Option<()> {
     {
         return None;
     }
-    let token = fixed::<16>(regular(dir, Path::new(".milton-id"))?)?;
-    (evidence[16..] == token).then_some(())
+    fixed::<16>(regular(dir, Path::new(".milton-id"))?)
 }
 
 /// Check both roots against a caller-trusted external binding. Does not enroll or authorize writes.
@@ -192,10 +204,15 @@ pub(crate) struct Verified {
     pub archive: File,
     pub root: String,
     pub bytes: [u8; 72],
+    pub devices: (u64, u64),
     pub config: String,
 }
 
 impl Verified {
+    pub fn same_session(&self, other: &Self) -> bool {
+        self.bytes == other.bytes && self.root == other.root && self.devices == other.devices
+    }
+
     pub fn open_file(&self, path: &str) -> Option<File> {
         let relative = path.strip_prefix(&self.root)?.strip_prefix('/')?;
         let file = self.open_regular(relative)?;
@@ -232,6 +249,16 @@ impl Verified {
         file.take(LIMIT + 1).read_to_string(&mut body).ok()?;
         (body.len() as u64 <= LIMIT && !body.contains('\0')).then_some(body)
     }
+}
+
+fn config(dir: &File) -> Option<String> {
+    const LIMIT: usize = 1024 * 1024;
+    let mut text = String::new();
+    regular(dir, Path::new("milton.toml"))?
+        .take(LIMIT as u64 + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    (text.len() <= LIMIT).then_some(text)
 }
 
 pub(crate) fn external(workspace: &File, path: &Path) -> Option<File> {
@@ -279,31 +306,27 @@ pub(crate) fn verified(workspace: &Path, binding: &Path) -> Result<Verified, Ver
     let bytes = fixed::<72>(external(&dir, binding).ok_or(Binding)?).ok_or(Binding)?;
     let (header, records) = bytes.split_at(8);
     let (workspace_id, archive_id) = records.split_at(32);
-    if header != b"MILTON\0\x01"
-        || workspace_id[16..] == archive_id[16..]
-        || workspace_id[..16] == archive_id[..16]
-    {
+    if header != b"MILTON\0\x01" || workspace_id[16..] == archive_id[16..] {
         return Err(Binding);
     }
     matches_root(&dir, workspace_id).ok_or(Workspace)?;
-    const CONFIG_LIMIT: usize = 1024 * 1024;
-    let mut text = String::new();
-    regular(&dir, Path::new("milton.toml"))
-        .ok_or(Configuration)?
-        .take(CONFIG_LIMIT as u64 + 1)
-        .read_to_string(&mut text)
-        .map_err(|_| Configuration)?;
-    if text.len() > CONFIG_LIMIT {
-        return Err(Configuration);
-    }
+    let text = config(&dir).ok_or(Configuration)?;
     let root = crate::inventory::archive_root(&text).map_err(|_| Configuration)?;
     let archive = descend(&dir, &root).ok_or(Archive)?;
     matches_root(&archive, archive_id).ok_or(Archive)?;
+    let (parent, child) = (
+        dir.metadata().map_err(|_| Workspace)?,
+        archive.metadata().map_err(|_| Archive)?,
+    );
+    if (parent.dev(), parent.ino()) == (child.dev(), child.ino()) {
+        return Err(Archive);
+    }
     Ok(Verified {
         workspace: dir,
         archive,
         root,
         bytes,
+        devices: (parent.dev(), child.dev()),
         config: text,
     })
 }

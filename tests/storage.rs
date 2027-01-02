@@ -109,6 +109,26 @@ fn requires_exact_independent_evidence_and_regular_files() {
 }
 
 #[test]
+fn device_numbers_from_enrollment_do_not_affect_idle_verification() {
+    let f = fixture();
+    let mut bytes = fs::read(&f.binding).unwrap();
+    bytes[8] ^= 0xff;
+    bytes[40] ^= 0xff;
+    fs::write(&f.binding, bytes).unwrap();
+    verify_storage(&f.workspace, &f.binding).unwrap();
+    assert!(
+        run_verification(&f, &["--binding", "binding"])
+            .status
+            .success()
+    );
+    let state = f.binding.with_file_name("state");
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(&state).unwrap();
+    milton::init_index(&f.workspace, &f.binding, &state).unwrap();
+    milton::index_status(&f.workspace, &f.binding, &state).unwrap();
+}
+
+#[test]
 fn rejects_marker_conflicts_and_wrong_tokens_in_place() {
     let f = fixture();
     for (root, error) in [(&f.workspace, Workspace), (&f.archive, Archive)] {
@@ -196,7 +216,7 @@ fn separate_invocations_require_external_binding_and_redact_errors() {
     assert_eq!(snapshot(f._tmp.path()), before);
     assert_eq!(run(&args[..2]).stdout, b"Workspace and archive verified.\n");
     for (flags, code) in [
-        (&["--json"][..], "invalid_arguments"),
+        (&["--json"][..], "missing_private_storage"),
         (&["--binding", "missing", "--json"], "invalid_binding"),
     ] {
         let output = run(flags);
@@ -213,7 +233,7 @@ fn separate_invocations_require_external_binding_and_redact_errors() {
     assert!(output.stdout.is_empty());
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stderr).unwrap(),
-        serde_json::json!({"error":{"code":"unverified_archive","message":"storage verification failed: unverified_archive"}})
+        serde_json::json!({"error":{"code":"unverified_archive","message":Archive.to_string()}})
     );
     fs::write(f.archive.join(".milton-id"), b"archive-secret!!").unwrap();
     let oversized = format!("{CONFIG}#{}", "x".repeat(1024 * 1024));
@@ -242,6 +262,8 @@ fn separate_invocations_require_external_binding_and_redact_errors() {
 
 fn run_verification(f: &Fixture, args: &[&str]) -> std::process::Output {
     std::process::Command::new(env!("CARGO_BIN_EXE_milton"))
+        .env("HOME", f._tmp.path().join("isolated-home"))
+        .env("XDG_DATA_HOME", f._tmp.path().join("isolated-data"))
         .current_dir(f.binding.parent().unwrap())
         .args(["storage", "verify", "work"])
         .args(args)
@@ -255,9 +277,12 @@ fn assert_verification_error(f: &Fixture, binding: &str, code: &str) {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     let diagnostic: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+    let error = [Binding, Workspace, Archive]
+        .into_iter()
+        .find(|e| e.code() == code)
+        .unwrap();
     assert!(
-        diagnostic
-            == serde_json::json!({"error":{"code":code,"message":format!("storage verification failed: {code}")}}),
+        diagnostic == serde_json::json!({"error":{"code":code,"message":error.to_string()}}),
         "expected only the {code} diagnostic code and message"
     );
     assert!(

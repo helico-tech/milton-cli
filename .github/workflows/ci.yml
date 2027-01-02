@@ -49,6 +49,8 @@ jobs:
         run: python3 -IB scripts/mail/probe.py check
       - name: Check synthetic document fixtures
         run: python3 -IB scripts/documents/probe.py check
+      - name: Check synthetic storage setup and filing offline
+        run: python3 -IB scripts/storage/probe.py check
       - name: Check interrupted recovery with compiled CLI
         env:
           MILTON_RECOVERY_CLI: ${{ github.workspace }}/target/debug/milton

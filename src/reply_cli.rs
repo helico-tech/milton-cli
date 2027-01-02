@@ -60,14 +60,24 @@ pub(super) struct Number {
 }
 
 pub(super) fn run(cli: &Cli, command: &Reply) -> anyhow::Result<()> {
+    let p = match command {
+        Reply::Draft { paths, .. }
+        | Reply::List { paths, .. }
+        | Reply::Show(Number { paths, .. })
+        | Reply::Approve(Number { paths, .. })
+        | Reply::Sent {
+            target: Number { paths, .. },
+            ..
+        } => paths.checked(cli)?,
+    };
     let result = match command {
         Reply::Draft {
-            paths: p,
             work_number,
             to,
             subject,
             text,
             file,
+            ..
         } => milton::read_reply_text(text).and_then(|text| {
             milton::draft_reply(
                 &p.workspace,
@@ -82,17 +92,17 @@ pub(super) fn run(cli: &Cli, command: &Reply) -> anyhow::Result<()> {
                 },
             )
         }),
-        Reply::Show(Number { paths: p, number }) => {
+        Reply::Show(Number { number, .. }) => {
             milton::show_reply(&p.workspace, &p.binding, &p.state, *number)
         }
-        Reply::Approve(Number { paths: p, number }) => {
+        Reply::Approve(Number { number, .. }) => {
             milton::approve_reply(&p.workspace, &p.binding, &p.state, *number)
         }
         Reply::Sent {
-            target: Number { paths: p, number },
+            target: Number { number, .. },
             message,
         } => milton::mark_reply_sent(&p.workspace, &p.binding, &p.state, *number, message),
-        Reply::List { paths: p, find } => {
+        Reply::List { find, .. } => {
             let items = checked(
                 cli,
                 milton::list_replies(&p.workspace, &p.binding, &p.state, find.as_deref()),

@@ -1,5 +1,5 @@
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -24,14 +24,16 @@ enum Command {
     /// Capture a JSON integrity baseline for a quiescent synthetic archive.
     Baseline {
         workspace: PathBuf,
+        /// Override the binding found by storage setup.
         #[arg(long, value_name = "TRUSTED_EXTERNAL_FILE")]
-        binding: PathBuf,
+        binding: Option<PathBuf>,
     },
     /// Compare a protected baseline with a verified synthetic archive without writing.
     Doctor {
         workspace: PathBuf,
+        /// Override the binding found by storage setup.
         #[arg(long, value_name = "TRUSTED_EXTERNAL_FILE")]
-        binding: PathBuf,
+        binding: Option<PathBuf>,
         #[arg(long, value_name = "TRUSTED_EXTERNAL_FILE")]
         baseline: PathBuf,
     },
@@ -58,7 +60,7 @@ enum Command {
     Rule(Rule),
     #[command(name = milton::RULE_CHILD_COMMAND, hide = true)]
     RuleChild,
-    /// Check existing storage without changing it.
+    /// Preview or set up an existing archive, or verify its storage.
     #[command(subcommand)]
     Storage(Storage),
     /// Create milton.toml in an existing directory without overwriting it.
@@ -122,19 +124,64 @@ enum Index {
 #[derive(clap::Args)]
 struct IndexPaths {
     workspace: PathBuf,
+    /// Override the binding found by storage setup.
     #[arg(long, value_name = "TRUSTED_EXTERNAL_FILE")]
-    binding: PathBuf,
+    binding: Option<PathBuf>,
+    /// Override the private state found by storage setup.
     #[arg(long, value_name = "PRIVATE_EXTERNAL_DIRECTORY")]
+    state: Option<PathBuf>,
+}
+
+struct StorePaths {
+    workspace: PathBuf,
+    binding: PathBuf,
     state: PathBuf,
+}
+
+impl IndexPaths {
+    fn resolve(&self) -> Result<StorePaths, milton::IndexError> {
+        let (binding, state) = milton::storage_defaults(
+            &self.workspace,
+            self.binding.as_deref(),
+            self.state.as_deref(),
+            true,
+        )
+        .map_err(milton::IndexError::Verification)?;
+        Ok(StorePaths {
+            workspace: self.workspace.clone(),
+            binding,
+            state: state.unwrap(),
+        })
+    }
+
+    fn checked(&self, cli: &Cli) -> Result<StorePaths> {
+        index_result(cli, self.resolve())
+    }
+}
+
+fn binding_path(cli: &Cli, workspace: &Path, binding: Option<&Path>) -> Result<PathBuf> {
+    match milton::storage_defaults(workspace, binding, None, false) {
+        Ok((path, _)) => Ok(path),
+        Err(error) if cli.json => json_error(error.code(), error.to_string(), 1),
+        Err(error) => Err(error.into()),
+    }
 }
 
 #[derive(Subcommand)]
 enum Storage {
+    /// Inspect an existing archive folder without opening documents or writing anything.
+    Setup {
+        archive: PathBuf,
+        /// Create enrollment files and initialize the private index without replacing anything.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Verify a workspace and its archive against a trusted external binding.
     Verify {
         workspace: PathBuf,
+        /// Override the binding found by storage setup.
         #[arg(long, value_name = "TRUSTED_EXTERNAL_FILE")]
-        binding: PathBuf,
+        binding: Option<PathBuf>,
     },
 }
 
@@ -383,7 +430,6 @@ fn mail_evidence<T: serde::Serialize>(
         NotRefreshed => "Run `milton index refresh` to enable mail intake in this store.".into(),
         Empty => "Check the state directory. For a new store, run `milton index init` and `milton index refresh`.".into(),
         Busy => "The workspace or index is busy. Wait for the other command to finish and retry.".into(),
-        Verification(_) => "Check that the verified workspace, archive and trusted binding are available, then retry.".into(),
         State | Database => "Check the private index state and its backups. Do not initialize a replacement for an existing store.".into(),
         Mail(MailError::InvalidFile) => "Use the physical path to a readable, single-link EML file outside the archive, with no symlink components.".into(),
         Mail(error @ (MailError::SizeLimit | MailError::PartLimit | MailError::DepthLimit | MailError::HeaderLimit)) => {
@@ -606,7 +652,7 @@ fn write_report(cli: &Cli, emit: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Res
     }
 }
 
-fn print_document_read(cli: &Cli, p: &IndexPaths, retry: bool) -> Result<()> {
+fn print_document_read(cli: &Cli, p: &StorePaths, retry: bool) -> Result<()> {
     let report = index_result(
         cli,
         milton::read_documents(
@@ -776,10 +822,96 @@ fn print_document_text(out: &mut impl Write, text: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn print_setup(cli: &Cli, archive: &Path, apply: bool) -> Result<()> {
+    let report = match milton::setup_storage(archive, apply) {
+        Err(error) if cli.json => json_error("storage_setup_failed", format!("{error:#}"), 1),
+        other => other?,
+    };
+    let workspace = format!(
+        "'{}'",
+        report.workspace.to_string_lossy().replace('\'', "'\\''")
+    );
+    let next = if apply || report.already_set_up {
+        vec![
+            format!("milton index status {workspace}"),
+            format!("milton index refresh {workspace}"),
+        ]
+    } else {
+        Vec::new()
+    };
+    if cli.json {
+        let mut value = serde_json::to_value(report)?;
+        value["next"] = serde_json::to_value(next)?;
+        return print_evidence(cli, value);
+    }
+    write_report(cli, |out| {
+        let status = if report.already_set_up {
+            "Storage is already set up."
+        } else if apply {
+            "Storage set up. Existing documents were not changed."
+        } else {
+            "This folder can be set up. No changes made."
+        };
+        writeln!(out, "{status}")?;
+        for path in &report.additions {
+            let action = if apply { "Added" } else { "Would add" };
+            writeln!(out, "{action}: {}", terminal_json(&format!("{path:?}")))?;
+        }
+        writeln!(
+            out,
+            "Documents by filename type: {}",
+            report.document_types.values().sum::<usize>()
+        )?;
+        for (kind, count) in report.document_types {
+            writeln!(out, "  {kind}: {count}")?;
+        }
+        writeln!(
+            out,
+            "Other files (apart from paired notes): {}",
+            report.other_files
+        )?;
+        let blocked = !report.refresh_blockers.is_empty();
+        for (label, issues) in [
+            ("Skipped by refresh", report.skipped),
+            ("Would stop refresh", report.refresh_blockers),
+        ] {
+            writeln!(out, "{label}: {}", issues.len())?;
+            for issue in issues {
+                writeln!(
+                    out,
+                    "  {} ({})",
+                    terminal_json(&format!("{:?}", issue.path)),
+                    issue.reason
+                )?;
+            }
+        }
+        if !apply && !report.already_set_up {
+            writeln!(
+                out,
+                "After making a backup, rerun with --apply to set up storage."
+            )?;
+        }
+        if blocked && !next.is_empty() {
+            writeln!(out, "Review the listed blockers before refreshing.")?;
+        }
+        for cmd in next {
+            let text = if cmd.chars().any(char::is_control) {
+                format!("{cmd:?}")
+            } else {
+                cmd
+            };
+            writeln!(out, "Next: {}", terminal_json(&text))?;
+        }
+        Ok(())
+    });
+    Ok(())
+}
+
 fn run(cli: &Cli) -> Result<()> {
     let (path, workspace, label) = match &cli.command {
         Command::Baseline { workspace, binding } => {
-            let report = match milton::capture_baseline(workspace, binding) {
+            let binding = binding_path(cli, workspace, binding.as_deref())?;
+            let report = match milton::capture_baseline(workspace, &binding) {
                 Err(error) if cli.json => json_error(error.code(), error.to_string(), 1),
                 result => result?,
             };
@@ -790,7 +922,8 @@ fn run(cli: &Cli) -> Result<()> {
             binding,
             baseline,
         } => {
-            let report = match milton::doctor(workspace, binding, baseline) {
+            let binding = binding_path(cli, workspace, binding.as_deref())?;
+            let report = match milton::doctor(workspace, &binding, baseline) {
                 Err(error) if cli.json => json_error(error.code(), error.to_string(), 1),
                 result => result?,
             };
@@ -811,10 +944,22 @@ fn run(cli: &Cli) -> Result<()> {
             return Ok(());
         }
         Command::Index(command) => {
+            let p = match command {
+                Index::Init(p)
+                | Index::Status(p)
+                | Index::Recover(p)
+                | Index::Refresh(p)
+                | Index::Inspect(p)
+                | Index::Rebuild(p)
+                | Index::Read { paths: p, .. }
+                | Index::Text { paths: p, .. }
+                | Index::AssertDocument { paths: p, .. }
+                | Index::Search { paths: p, .. } => p.checked(cli)?,
+            };
             let result = match command {
-                Index::Init(p) => milton::init_index(&p.workspace, &p.binding, &p.state),
-                Index::Status(p) => milton::index_status(&p.workspace, &p.binding, &p.state),
-                Index::Recover(p) => {
+                Index::Init(_) => milton::init_index(&p.workspace, &p.binding, &p.state),
+                Index::Status(_) => milton::index_status(&p.workspace, &p.binding, &p.state),
+                Index::Recover(_) => {
                     let report = index_result(
                         cli,
                         milton::recover_index(&p.workspace, &p.binding, &p.state),
@@ -836,14 +981,11 @@ fn run(cli: &Cli) -> Result<()> {
                     });
                     return Ok(());
                 }
-                Index::Refresh(p) => milton::refresh_index(&p.workspace, &p.binding, &p.state),
-                Index::Read { paths: p, retry } => {
-                    return print_document_read(cli, p, *retry);
+                Index::Refresh(_) => milton::refresh_index(&p.workspace, &p.binding, &p.state),
+                Index::Read { retry, .. } => {
+                    return print_document_read(cli, &p, *retry);
                 }
-                Index::Text {
-                    paths: p,
-                    archive_path,
-                } => {
+                Index::Text { archive_path, .. } => {
                     let report = index_result(
                         cli,
                         milton::read_document_text(
@@ -865,17 +1007,17 @@ fn run(cli: &Cli) -> Result<()> {
                     write_report(cli, |out| print_document_text(out, &report.text));
                     return Ok(());
                 }
-                Index::Rebuild(p) => milton::rebuild_index(&p.workspace, &p.binding, &p.state),
-                Index::Inspect(p) => {
+                Index::Rebuild(_) => milton::rebuild_index(&p.workspace, &p.binding, &p.state),
+                Index::Inspect(_) => {
                     return evidence(
                         cli,
                         milton::inspect_index(&p.workspace, &p.binding, &p.state),
                     );
                 }
                 Index::AssertDocument {
-                    paths: p,
                     generation,
                     representation,
+                    ..
                 } => {
                     let groups: Vec<_> = representation
                         .iter()
@@ -897,7 +1039,7 @@ fn run(cli: &Cli) -> Result<()> {
                         ),
                     );
                 }
-                Index::Search { paths: p, query } => {
+                Index::Search { query, .. } => {
                     let report = index_result(
                         cli,
                         milton::search_index_report(&p.workspace, &p.binding, &p.state, query),
@@ -955,6 +1097,7 @@ fn run(cli: &Cli) -> Result<()> {
             rule,
             categories,
         }) => {
+            let p = p.checked(cli)?;
             let report = filing_result(
                 cli,
                 std::env::current_exe()
@@ -1003,6 +1146,7 @@ fn run(cli: &Cli) -> Result<()> {
             return Ok(());
         }
         Command::Filing(Filing::Approve(FilingPlanArgs { paths: p, plan })) => {
+            let p = p.checked(cli)?;
             let report = filing_result(
                 cli,
                 milton::approve_filing(&p.workspace, &p.binding, &p.state, plan),
@@ -1019,6 +1163,7 @@ fn run(cli: &Cli) -> Result<()> {
         Command::Filing(Filing::Apply(args) | Filing::Undo(args)) => {
             let undo = matches!(cli.command, Command::Filing(Filing::Undo(_)));
             let FilingPlanArgs { paths: p, plan } = args;
+            let p = p.checked(cli)?;
             let run = if undo {
                 milton::undo_filing
             } else {
@@ -1048,6 +1193,7 @@ fn run(cli: &Cli) -> Result<()> {
             return Ok(());
         }
         Command::Filing(Filing::List(p)) => {
+            let p = p.checked(cli)?;
             let plans =
                 filing_result(cli, milton::list_filing(&p.workspace, &p.binding, &p.state))?;
             if cli.json {
@@ -1082,6 +1228,7 @@ fn run(cli: &Cli) -> Result<()> {
             return work_cli::run(cli, command);
         }
         Command::Mail(Mail::Import { paths: p, file }) => {
+            let p = p.checked(cli)?;
             return mail_evidence(
                 cli,
                 milton::import_mail(&p.workspace, &p.binding, &p.state, file),
@@ -1097,6 +1244,7 @@ fn run(cli: &Cli) -> Result<()> {
             limit,
             timeout,
         }) => {
+            let p = p.checked(cli)?;
             let request = milton::MailFetchRequest {
                 program,
                 config,
@@ -1134,6 +1282,7 @@ fn run(cli: &Cli) -> Result<()> {
             return Ok(());
         }
         Command::Mail(Mail::List(p)) => {
+            let p = p.checked(cli)?;
             return mail_evidence(
                 cli,
                 milton::list_mail(&p.workspace, &p.binding, &p.state),
@@ -1141,6 +1290,7 @@ fn run(cli: &Cli) -> Result<()> {
             );
         }
         Command::Mail(Mail::Cancel(p)) => {
+            let p = p.checked(cli)?;
             return mail_evidence(
                 cli,
                 milton::cancel_mail_import(&p.workspace, &p.binding, &p.state),
@@ -1205,8 +1355,12 @@ fn run(cli: &Cli) -> Result<()> {
             }
             return Ok(());
         }
+        Command::Storage(Storage::Setup { archive, apply }) => {
+            return print_setup(cli, archive, *apply);
+        }
         Command::Storage(Storage::Verify { workspace, binding }) => {
-            if let Err(error) = milton::verify_storage(workspace, binding) {
+            let binding = binding_path(cli, workspace, binding.as_deref())?;
+            if let Err(error) = milton::verify_storage(workspace, &binding) {
                 if cli.json {
                     json_error(error.code(), error.to_string(), 1);
                 }

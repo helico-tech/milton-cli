@@ -242,6 +242,46 @@ fn killed_filing_can_continue_at_every_boundary() {
 }
 
 #[test]
+fn changed_device_does_not_block_resuming_a_split_pair_in_either_direction() {
+    for undo in [false, true] {
+        let (f, plan) = planned_archive();
+        let (w, b, s, id) = (&f.workspace, &f.binding, &f.state, &plan.plan_id);
+        if undo {
+            apply_filing(w, b, s, id).unwrap();
+        }
+        kill_filing(&f, &plan, "filing_first_move", undo);
+        let db = Connection::open(s.join(STORE)).unwrap();
+        let (mut original, mut sidecar): ([u8; 16], [u8; 16]) = db
+            .query_row(
+                "SELECT original, sidecar FROM filing_operations WHERE outcome='pending'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        for id in [&mut original, &mut sidecar] {
+            id[0] ^= 0xff; // Simulate older st_dev; keep the exact saved inode.
+        }
+        assert_eq!(
+            db.execute(
+                "UPDATE filing_operations SET original=?, sidecar=? WHERE outcome='pending'",
+                (original, sidecar)
+            )
+            .unwrap(),
+            1
+        );
+        drop(db);
+        let resume = if undo { undo_filing } else { apply_filing };
+        assert_eq!(resume(w, b, s, id).unwrap().moves.len(), 1);
+        let expected = if undo {
+            "archive/nota.pdf"
+        } else {
+            "archive/invoice/nota.pdf"
+        };
+        assert_eq!(fs::read(w.join(expected)).unwrap(), b"original");
+    }
+}
+
+#[test]
 fn document_text_path_link_commits_with_completed_filing_in_both_directions() {
     let f = fixture();
     let (w, b, s) = (&f.workspace, &f.binding, &f.state);

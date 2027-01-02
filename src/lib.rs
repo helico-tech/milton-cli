@@ -35,7 +35,9 @@ pub use rules::{
     diff_rule_files, preview_rule, preview_rule_files, run_rule_child,
 };
 mod storage;
-pub use storage::{VerificationError, verify_storage};
+pub use storage::{
+    SetupIssue, StorageSetup, VerificationError, setup_storage, storage_defaults, verify_storage,
+};
 mod inventory;
 pub use inventory::{Document, Inventory, inventory};
 

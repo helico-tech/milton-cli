@@ -241,7 +241,7 @@ impl Rehearsal {
             }
             let recheck = || {
                 let current = storage::verified(&w, &b).map_err(IndexError::Verification)?;
-                if current.bytes != v.bytes || current.root != v.root {
+                if !v.same_session(&current) {
                     return Err(Conflict);
                 }
                 Ok(current)

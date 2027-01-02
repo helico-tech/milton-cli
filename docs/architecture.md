@@ -4,7 +4,9 @@
 
 One Cargo package contains a synchronous Rust library and a thin `milton` executable. `init` exclusively creates `milton.toml` containing `format_version = 1` in an existing directory. `status` checks the format. Both support `--json` on success; errors are currently text on stderr with nonzero exit. `docs inventory` pairs originals and sidecars by path without reading their contents or persisting identities. These commands do not require a database.
 
-Independently, `storage verify` checks the continuity of an existing workspace and its configured archive against a caller-trusted external binding. Verification is read-only: it does not provision evidence, repair storage or build an index. Ordinary v1 inventory is unchanged and lists the archive marker like any other file. See the [README](../README.md) for runnable examples and [security](security.md#storage-verification) for the trust assumptions.
+`storage setup <archive>` surveys an existing archive by metadata only, reporting filename types, other files, skips and known refresh blockers. It uses the parent as the workspace and leaves existing files alone. `--apply` exclusively creates the configuration if needed, workspace marker, private binding and initial index, then publishes the archive marker last. Setup generates the complete initial SQLite image in memory so a retry never writes to a preexisting SQLite file. Before publication it accepts the exact initial image, not unknown state; complete files are synced with their directories. A conflict or a short write is preserved and reported, not repaired.
+
+`storage verify` checks the tokens and inodes of both opened roots against a trusted external binding. Device numbers are used for same-command checks, not continuity across mounts. Verified commands locate omitted binding and state paths under the platform's local data directory using the workspace token. Explicit paths take precedence; missing defaults do not trigger creation. Ordinary v1 inventory still lists the archive marker like any other file. See the [README](../README.md) and [security](security.md#storage-verification).
 
 `baseline` explicitly captures a versioned JSON observation of verified synthetic storage, independent of SQLite and refresh generations. It holds a shared workspace lock through a final binding and configured-root recheck, uses strict traversal with inventory pairing and streams every candidate’s raw bytes through SHA-256. Only the caller can retain the result; see [security](security.md#baseline-capture).
 
@@ -96,7 +98,7 @@ Only an explicit `filing approve` naming that ID inserts the separate approval r
 
 ### Filing execution and undo
 
-The private index keeps separate apply and undo records linked to the exact approval. For a new apply, recheck everything approval checks, including current generation and projected pairing. Under the exclusive workspace and state guards, require the same device before committing intent. The intent stores each file's device and inode and links to the hashes in its approved plan. A unique partial index allows only one unfinished operation per store. The category layout (`<category>/<file name>`) can change in a later version, not for recorded plans.
+The private index keeps separate apply and undo records linked to the exact approval. For a new apply, recheck everything approval checks, including current generation and projected pairing. Under the exclusive workspace and state guards, require the same current device before committing intent. Intent links each file's inode to the hashes in its approved plan; a stored device number is historical and not compared on retry. A unique partial index allows only one unfinished operation per store. The category layout (`<category>/<file name>`) can change in a later version, not for recorded plans.
 
 Only after intent commits may Milton create the category directory and rename either file. It uses descriptor-relative, no-replacement rename with no fallback. It syncs the affected directories (and the archive root for category creation), verifies each target's identity and bytes and each source name's absence, then commits completion. The same completion transaction links any stored read of the verified bytes to the new path for `index text`, in both directions. Refresh publishes that path in search and preserves the link when the stamp matches; no reread is needed. There is no staging, copying, rewriting or deletion. This does not use the test-only recovery extension.
 
@@ -118,7 +120,7 @@ Keep operations synchronous and bounded. No daemon, embedded AI, required server
 
 ## Planned storage
 
-The private workspace lives outside the repository. TOML holds static configuration, including archive layout, language, owners and retention policies. Managed storage will need persistent identities for the workspace and each storage root; neither a path nor a format version proves identity. Future managed operations must verify before access and recheck before mutation. An unavailable or substituted volume means offline or wrong storage, not missing files. Stop affected work without creating replacements or inferring removals.
+The private workspace lives outside the repository. TOML holds static configuration, including archive layout and text languages. Neither a path nor a format version proves identity. An unavailable or substituted volume means offline or wrong storage, not missing files. Stop affected work without creating replacements or inferring removals. Re-linking a restored archive is not implemented.
 
 [Authority is split](adr/0001-split-record-authority.md):
 

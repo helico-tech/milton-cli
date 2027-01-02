@@ -192,6 +192,7 @@ impl std::fmt::Display for IndexError {
                 write!(f, "This index was made by {other} development version of Milton. Create a new index with `milton index init` in a separate empty state directory.")
             }
             Self::Rule(error) => error.fmt(f),
+            Self::Verification(error) => error.fmt(f),
             Self::StalePlan => f.write_str("Filing plan is stale. Review a new plan."),
             Self::DocumentChanged => {
                 f.write_str("The document is missing, changed or not a plain file pair.")
@@ -311,7 +312,7 @@ fn open(path: &Path, mode: OpenFlags) -> Result<Connection> {
     Ok(db)
 }
 
-fn private(file: &File) -> Result<()> {
+pub(crate) fn private(file: &File) -> Result<()> {
     let meta = file.metadata()?;
     if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
         return Err(IndexError::State);
@@ -340,7 +341,7 @@ fn guard(
     #[cfg(test)]
     tests::checkpoint("verified");
     // Acquire separately so a busy state directory releases the workspace lock.
-    let root = DirectoryLock::acquire(first.workspace, writer)?;
+    let root = DirectoryLock::acquire(first.workspace.try_clone()?, writer)?;
     let parent = DirectoryLock::acquire(parent, writer)?;
     let current = storage::verified(workspace, binding).map_err(IndexError::Verification)?;
     let locked = parent.dir.metadata()?;
@@ -348,7 +349,7 @@ fn guard(
         .ok_or(IndexError::State)?
         .metadata()?;
     private(&parent.dir)?;
-    if current.bytes != first.bytes
+    if !first.same_session(&current)
         || (locked.dev(), locked.ino()) != (observed.dev(), observed.ino())
     {
         return Err(IndexError::State);
@@ -394,13 +395,7 @@ pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inde
         .open(&path)?;
     let mut db = open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    tx.execute_batch(SCHEMA)?;
-    tx.execute(
-        "INSERT INTO ownership VALUES (1, ?)",
-        [owner(&verified.bytes, &witness)],
-    )?;
-    tx.execute("INSERT INTO publication(id, published) VALUES (1, 0)", [])?;
-    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    create_schema(&tx, &verified.bytes, &witness)?;
     #[cfg(test)]
     {
         tx.cache_flush()?;
@@ -412,6 +407,26 @@ pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inde
     Ok(IndexStatus {
         schema_version: SCHEMA_VERSION,
     })
+}
+
+fn create_schema(db: &Connection, binding: &[u8; 72], witness: &[u8; 32]) -> Result<()> {
+    db.execute_batch(SCHEMA)?;
+    db.execute(
+        "INSERT INTO ownership VALUES (1, ?)",
+        [owner(binding, witness)],
+    )?;
+    db.execute("INSERT INTO publication(id, published, generation) VALUES (1, 0, '00000000000000000000000000000000')", [])?;
+    db.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+// Setup writes the complete image exclusively; a retry need not write to an existing database.
+pub(crate) fn empty_index_bytes(binding: &[u8; 72], witness: &[u8; 32]) -> Result<Vec<u8>> {
+    let mut db = Connection::open_in_memory()?;
+    let tx = db.transaction()?;
+    create_schema(&tx, binding, witness)?;
+    tx.commit()?;
+    Ok(db.serialize(rusqlite::MAIN_DB)?.to_vec())
 }
 
 // Require exact directory entries, even on a case-insensitive filesystem.
@@ -625,8 +640,7 @@ fn use_checked_store<T>(
         let mut token = [0; 32];
         let mut witness_file = existing(&current, "witness")?;
         witness_file.read_exact(&mut token)?;
-        if fresh.bytes != verified.bytes
-            || fresh.root != verified.root
+        if !verified.same_session(&fresh)
             || token != witness
             || witness_file.metadata()?.len() != 32
         {
@@ -862,7 +876,7 @@ fn commit_verified(
         tests::checkpoint("publish");
     }
     let current = storage::verified(workspace, binding).map_err(IndexError::Verification)?;
-    if current.bytes != verified.bytes || current.root != verified.root {
+    if !verified.same_session(&current) {
         return Err(IndexError::State);
     }
     tx.commit()?;

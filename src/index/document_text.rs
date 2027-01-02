@@ -357,7 +357,12 @@ fn extension(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
-pub(super) fn companion(path: &str) -> bool {
+pub(crate) fn expected_type(path: &str) -> Option<String> {
+    let extension = extension(path);
+    Format::expected(&extension).then_some(extension)
+}
+
+pub(crate) fn companion(path: &str) -> bool {
     path.rsplit('/')
         .next()
         .is_some_and(|name| name.starts_with("._"))
@@ -521,7 +526,7 @@ impl Original {
 }
 
 fn same_storage(expected: &Verified, observed: &Verified) -> Result<()> {
-    if expected.bytes != observed.bytes || expected.root != observed.root {
+    if !expected.same_session(observed) {
         return Err(IndexError::State);
     }
     Ok(())

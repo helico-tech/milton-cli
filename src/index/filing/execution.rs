@@ -358,7 +358,8 @@ impl Directories {
             };
             let (file, stat) = named_file(dir, filename).ok_or(IndexError::FilingConflict)?;
             self.check_device(&stat)?;
-            if identity(&stat) != id {
+            // Ignore the historical device in a stored operation; compare today's device above.
+            if identity(&stat)[8..] != id[8..] {
                 return Err(IndexError::FilingConflict);
             }
             let sha = baseline::hash_file_bytes(&file, &stat)
