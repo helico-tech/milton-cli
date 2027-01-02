@@ -11,18 +11,24 @@ pub(super) fn query(text: &str) -> Option<String> {
     (joined.chars().filter(|c| c.is_alphanumeric()).count() >= SHORTEST).then_some(joined)
 }
 
-/// Whether two digits are the cents of an amount, as in `2,50`, and not part of a longer
-/// grouped number, as in `1234.56.789`.
+/// Whether two digits are the cents of an amount, as in `2,50` or `12.847,50`. In a longer
+/// number grouped with one mark, as in `06.12.34.56.78` or `1234.56.789`, they are not.
 fn cents(before: &str, word: &str, after: &str) -> bool {
-    let point = |c| c == ',' || c == '.';
     let digit = |c: char| c.is_ascii_digit();
+    let amount = |point: char| {
+        before.strip_suffix(point).is_some_and(|rest| {
+            rest.ends_with(digit)
+                && !rest
+                    .trim_end_matches(digit)
+                    .strip_suffix(point)
+                    .is_some_and(|rest| rest.ends_with(digit))
+        })
+    };
     word.len() == 2
         && word.chars().all(digit)
-        && before
-            .strip_suffix(point)
-            .is_some_and(|rest| rest.ends_with(digit))
+        && (amount(',') || amount('.'))
         && !after
-            .strip_prefix(point)
+            .strip_prefix([',', '.'])
             .is_some_and(|rest| rest.starts_with(digit))
 }
 
@@ -75,6 +81,10 @@ fn numbers_match_however_they_are_written_but_cents_stay_cents() {
         ("1250", "€ 1.250,-"),
         ("123456789", "BSN 1234.56.789"),
         ("0612345678", "06-12 34 56 78"),
+        ("0612345678", "06.12.34.56.78"),
+        ("0203456789", "(020) 345.67.89"),
+        ("NL12ABCD0123456789", "NL12.ABCD.0123.4567.89"),
+        ("20261231", "2026.12.31"),
     ] {
         assert!(found(wanted, text), "{wanted} in {text}");
     }
