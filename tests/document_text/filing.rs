@@ -246,3 +246,23 @@ fn long_untrusted_document_text_is_data_with_a_utf8_safe_cut() {
     );
     assert_eq!(snapshot(&d.archive()), before);
 }
+
+#[test]
+fn a_document_too_large_to_read_is_planned_from_its_note() {
+    let d = Docs::new();
+    d.doc("big.pdf", PDF, b"");
+    d.doc("big.pdf.md", b"Factuur", b"");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(d.archive().join("big.pdf"))
+        .unwrap()
+        .set_len(128 * 1024 * 1024 + 1)
+        .unwrap();
+    d.refresh();
+    let rule = "if input.text == 'Factuur' and input.notes == 'Factuur' then return 'invoice' end";
+    let proposal = plan(&d, "big.pdf", rule).unwrap().unwrap();
+    assert_eq!(
+        proposal.evidence.text_evidence,
+        Some(milton::FilingTextEvidence::Note { shortened: false })
+    );
+}

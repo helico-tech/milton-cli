@@ -250,10 +250,11 @@ pub(super) fn for_filing(
     size: i64,
     sha: &[u8; 32],
 ) -> Result<Option<FilingText>> {
+    // `index read` never reads these, so do not ask for it.
+    if size > INPUT_LIMIT {
+        return Ok(None);
+    }
     if !Format::expected(&extension(name)) {
-        if size > INPUT_LIMIT {
-            return Ok(None);
-        }
         let mut header = [0; HEADER_LIMIT];
         let header = &mut header[..size.min(HEADER_LIMIT as i64) as usize];
         file.read_exact_at(header, 0)
