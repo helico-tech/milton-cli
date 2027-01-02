@@ -56,7 +56,7 @@ The manifest has `format_version: 1`, the configured `archive_root`, `binding_sh
 - `original_path`: the paired original’s workspace-relative path for a sidecar, otherwise `null`.
 - `size_bytes` and `sha256` over raw bytes, without parsing, text conversion or execution. Both digest fields use lowercase hexadecimal.
 
-Capture takes a shared nonblocking workspace lock. A conflicting writer (`workspace_busy`), failed verification, unreadable file, invalid UTF-8 name, symlink, hard-linked file, special file or detected change stops capture without a partial manifest. With `--json`, errors use the verification envelope above; incomplete scans report `invalid_baseline_source`. File reads stream in 64 KiB chunks with no index text limit. Memory also scales with the number and length of paths and the resulting JSON, and directory handles with traversal depth.
+Capture waits up to two seconds for a shared workspace lock. An unresolved writer conflict (`workspace_busy`), failed verification, unreadable file, invalid UTF-8 name, symlink, hard-linked file, special file or detected change stops capture without a partial manifest. With `--json`, errors use the verification envelope above; incomplete scans report `invalid_baseline_source`. File reads stream in 64 KiB chunks with no index text limit. Memory also scales with the number and length of paths and the resulting JSON, and directory handles with traversal depth.
 
 **Check the saved manifest size before relying on it for comparison.** Capture can succeed with a manifest larger than the **8 MiB (8,388,608 bytes)** that `doctor` accepts, including whitespace. `--json` produces compact output but does not guarantee it fits. The limit applies to the manifest, not to the original files.
 
