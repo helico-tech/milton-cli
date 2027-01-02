@@ -191,6 +191,7 @@ impl std::fmt::Display for IndexError {
                 let other = if *version < SCHEMA_VERSION { "an earlier" } else { "a different" };
                 write!(f, "This index was made by {other} development version of Milton. Create a new index with `milton index init` in a separate empty state directory.")
             }
+            Self::NotRefreshed => f.write_str("Run `milton index refresh` first."),
             Self::Rule(error) => error.fmt(f),
             Self::Verification(error) => error.fmt(f),
             Self::StalePlan => f.write_str("Filing plan is stale. Review a new plan."),

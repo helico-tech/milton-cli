@@ -521,6 +521,7 @@ fn rejects_substitution_unknown_schema_and_unsupported_versions() {
         "DROP INDEX mail_one_pending",
         "ALTER TABLE document_content ADD COLUMN unexpected TEXT",
         "DELETE FROM publication",
+        "INSERT INTO occurrences(path) VALUES ('archive/unpublished')",
         "PRAGMA user_version=0",
         "PRAGMA user_version=1",
         "PRAGMA user_version=2",

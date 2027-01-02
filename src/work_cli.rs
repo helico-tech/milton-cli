@@ -400,7 +400,6 @@ fn report<T: serde::Serialize>(
     };
     use IndexError::*;
     let message = match error {
-        NotRefreshed => "Run `milton index refresh` to enable work records in this store.".into(),
         Empty => "Check the state directory. For a new store, run `milton index init` and `milton index refresh`.".into(),
         Busy => "The workspace or index is busy. Wait for the other command to finish and retry.".into(),
         Verification(_) => "Check that the verified workspace, archive and trusted binding are available, then retry.".into(),

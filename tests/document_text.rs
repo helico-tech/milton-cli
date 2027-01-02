@@ -456,7 +456,7 @@ fn shares_content_and_refuses_changed_paths_until_refresh() {
 
 #[test]
 fn search_and_refresh_work_during_recognition_and_changed_bytes_are_not_linked() {
-    for change in [false, true] {
+    for (change, refresh) in [(false, true), (true, true), (true, false)] {
         let d = Docs::new();
         d.doc("first.png", PNG, b"previous commit");
         d.doc("slow.png", PNG, b"pause original");
@@ -471,7 +471,9 @@ fn search_and_refresh_work_during_recognition_and_changed_bytes_are_not_linked()
                 if change {
                     d.doc("slow.png", PNG, b"new words");
                 }
-                d.refresh();
+                if refresh {
+                    d.refresh();
+                }
                 d.toggle("resume");
             },
         );
@@ -481,6 +483,17 @@ fn search_and_refresh_work_during_recognition_and_changed_bytes_are_not_linked()
                 parse(&out.stdout)["failed"][0]["reason"],
                 "refresh_required"
             );
+            let stored: Vec<String> =
+                rusqlite::Connection::open(d.0.state.join("index/store.sqlite3"))
+                    .unwrap()
+                    .prepare("SELECT body FROM document_content")
+                    .unwrap()
+                    .query_map([], |r| r.get(0))
+                    .unwrap()
+                    .collect::<Result<_, _>>()
+                    .unwrap();
+            assert_eq!(stored, ["previous commit"]);
+            d.refresh();
             assert_eq!(d.read(&[], 0)["read"], 1);
             assert_eq!(d.text("slow.png")["text"], "new words");
         } else {
