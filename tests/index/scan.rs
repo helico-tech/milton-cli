@@ -259,7 +259,7 @@ fn native_hits(f: &Fixture, query: &str) -> Vec<milton::EnrichedSearchHit> {
     let hits = milton::search_index_with_extractions(w, b, s, query).unwrap();
     assert_eq!(
         f.success("search", &[query]),
-        serde_json::json!({"hits": hits})
+        serde_json::json!({"hits": hits, "without_current_text": 1})
     );
     hits
 }
@@ -475,7 +475,7 @@ fn extraction_records_verified_delivery_without_exporting_text() {
             "extraction_match":{"attempt_id":result.attempt_id,"generation":generation,
                 "profile":result.profile,"adapter_sha256":result.expected_adapter,
                 "engine_sha256":result.expected_engine,"model_sha256":result.expected_model}
-        }]})
+        }], "without_current_text": 1})
     );
     assert!(
         milton::search_index(&f.workspace, &f.binding, &f.state, MODEL)
@@ -578,7 +578,7 @@ fn extraction_merges_sources_by_occurrence_in_path_order_not_extraction_order() 
     assert_eq!(
         String::from_utf8(human.stdout).unwrap(),
         format!(
-            "Hits: 2\n  {} archive/a.pgm [extraction: {first}]\n  {occurrence_id} archive/nota.pdf [path] [sidecar: archive/nota.pdf.md] [extraction: {second}]\n",
+            "Hits: 2\n  {} archive/a.pgm [extraction: {first}]\n  {occurrence_id} archive/nota.pdf [path] [sidecar: archive/nota.pdf.md] [extraction: {second}]\nDocuments without current text: 1. Run `milton index read`.\n",
             view.occurrences[0].occurrence_id.0
         )
     );

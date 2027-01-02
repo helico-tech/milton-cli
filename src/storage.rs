@@ -183,6 +183,20 @@ impl Verified {
         (file.metadata().ok()?.nlink() == 1).then_some(file)
     }
 
+    pub fn stat_file(&self, path: &str) -> Option<rustix::fs::Stat> {
+        let relative = path.strip_prefix(&self.root)?.strip_prefix('/')?;
+        let stat = match relative.rsplit_once('/') {
+            Some((parent, name)) => statat(
+                descend(&self.archive, parent)?,
+                name,
+                AtFlags::SYMLINK_NOFOLLOW,
+            ),
+            None => statat(&self.archive, relative, AtFlags::SYMLINK_NOFOLLOW),
+        }
+        .ok()?;
+        (FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile).then_some(stat)
+    }
+
     pub fn open_regular(&self, relative: &str) -> Option<File> {
         match relative.rsplit_once('/') {
             Some((parent, name)) => {

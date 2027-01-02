@@ -183,7 +183,7 @@ impl MailFetchRequest<'_> {
         let limits = adapter::Limits {
             input: 0,
             stdout,
-            stderr: 64 * 1024,
+            stderr: Some(64 * 1024),
             time: self.timeout,
         };
         adapter::run_bounded_bytes(cmd, &[], &limits, &mut false, true)

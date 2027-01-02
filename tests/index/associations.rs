@@ -335,7 +335,10 @@ fn observations_never_follow_locations_into_a_later_generation() {
         }
         assert_eq!(f.inspect(), expected);
         assert_eq!(f.checked("search", &["notes"]), hits);
-        assert_eq!(f.checked("search", &["pending"]), json!({"hits":[]}));
+        assert_eq!(
+            f.checked("search", &["pending"]),
+            json!({"hits": [], "without_current_text": 4})
+        );
     }
 }
 

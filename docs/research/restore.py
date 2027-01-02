@@ -16,7 +16,7 @@ BACKUP_LIMIT = 1024 * 1024
 EVIDENCE_LIMIT = 16384
 STORE = 'state/index/store.sqlite3'
 # Pinned from independent, CLI-verified fresh stores, never from a backup (see restore.md).
-SCHEMA_14_SHA256 = '87cd7fdd8c94779b23e03dd1f6bfed74c3698ec3818d11bafdb723f409af435c'
+SCHEMA_14_SHA256 = '6faba49bd9fb6183617dbcd13670ee994d20ba7bebea9965c5b640ff5bf9ed02'
 ARCHIVE = 'workspace/archive'
 FIXTURE = {
     'workspace/milton.toml': b'format_version = 1\n[archive]\nroot = "archive"\n',
@@ -162,9 +162,9 @@ def check_store(root, files, view):
         check('reply sent evidence', 'SELECT * FROM reply_sent', [])
         check('document content', 'SELECT * FROM document_content', [])
         check('document terms', 'SELECT rowid FROM document_terms', [])
-        check('document paths', '''SELECT path, size, sha256, too_large FROM document_paths
-              JOIN occurrences USING(row_id) ORDER BY path''',
-              [(path, len(files['workspace/' + path]), None, 0) for _, path in occurrences])
+        check('document paths', '''SELECT path, size, length(stamp), sha256, too_large
+              FROM document_paths JOIN occurrences USING(row_id) ORDER BY path''',
+              [(path, len(files['workspace/' + path]), 24, None, 0) for _, path in occurrences])
         check('pending intent', 'SELECT * FROM pending_append', [])
         check('integrity', 'PRAGMA integrity_check', [('ok',)])
         check('foreign keys', 'PRAGMA foreign_key_check', [])
@@ -281,6 +281,7 @@ def rehearsal():
                    'DROP TABLE work_evidence', 'DROP TABLE reply_drafts',
                    'DROP TABLE reply_approvals', 'DROP TABLE reply_sent',
                    'DROP TABLE document_terms', 'DROP TABLE document_paths', 'DROP TABLE document_content',
+                   'ALTER TABLE document_content DROP COLUMN failed_pages',
                    'ALTER TABLE extraction_attempts ADD COLUMN unexpected TEXT'):
         with TemporaryDirectory() as tmp:
             copy = Path(tmp) / 'changed.sqlite3'

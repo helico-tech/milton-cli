@@ -7,7 +7,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub mod associations;
@@ -98,6 +98,7 @@ pub enum IndexError {
     ExtractionUnavailable,
     ScanTooLarge,
     InvalidTextLanguages,
+    DocumentLanguagesChanged,
     DocumentToolsUnavailable,
     DocumentTextUnavailable,
     Source,
@@ -116,6 +117,7 @@ impl IndexError {
             Self::Source => "invalid_index_source",
             Self::ScanTooLarge => "scan_too_large",
             Self::InvalidTextLanguages => "invalid_text_languages",
+            Self::DocumentLanguagesChanged => "document_languages_changed",
             Self::DocumentToolsUnavailable => "document_tools_unavailable",
             Self::DocumentTextUnavailable => "document_text_unavailable",
             Self::NotRefreshed => "index_not_refreshed",
@@ -248,8 +250,9 @@ impl std::fmt::Display for IndexError {
             Self::ReplyMessageUsed => f.write_str("This imported message already belongs to another reply."),
             Self::ReplyMismatch(differences) => differences.fmt(f),
             Self::InvalidTextLanguages => f.write_str("Set [text] languages in milton.toml to a nonempty list of Tesseract language names, for example [\"eng\", \"nld\"]."),
-            Self::DocumentToolsUnavailable => f.write_str("A required document tool could not start or a configured Tesseract language is missing. On macOS: `brew install poppler tesseract tesseract-lang`. On Debian/Ubuntu: `sudo apt install poppler-utils tesseract-ocr tesseract-ocr-eng` and install the configured language packs (for example `tesseract-ocr-nld`). Check PATH and run `milton index read` again."),
-            Self::DocumentTextUnavailable => f.write_str("No current text for that archive-relative path. Run `milton index refresh` and `milton index read`; use `--retry` to retry failures."),
+            Self::DocumentLanguagesChanged => f.write_str("The [text] languages setting changed during this run. Start `milton index read` again."),
+            Self::DocumentToolsUnavailable => f.write_str("A required document tool could not start or Tesseract is missing OSD or a configured language. On macOS: `brew install poppler tesseract tesseract-lang`. On Debian/Ubuntu: `sudo apt install poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-osd` and install the configured language packs (for example `tesseract-ocr-nld`). Check PATH and run `milton index read` again."),
+            Self::DocumentTextUnavailable => f.write_str("No current text for that path. Use the path printed by `milton index search`, or start at the archive root without the archive folder name. If the path is correct, run `milton index refresh` and `milton index read`; use `--retry` to retry failures."),
             _ => write!(f, "index operation failed: {}", self.code()),
         }
     }
@@ -480,7 +483,7 @@ fn store_files(state: &Path, parent: &File) -> Result<StoreFiles> {
 
 /// Verify an existing index without creating, upgrading or recovering it.
 pub fn index_status(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
-    with_store(workspace, binding, state, false, |_, schema_version, _| {
+    with_read_wait(workspace, binding, state, |_, schema_version, _| {
         Ok(IndexStatus { schema_version })
     })
 }
@@ -522,10 +525,28 @@ fn with_store<T>(
     .map(|(value, _)| value)
 }
 
+fn with_read_wait<T>(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    operation: impl FnOnce(&mut Connection, u32, &storage::Verified) -> Result<T>,
+) -> Result<T> {
+    with_checked_store(
+        workspace,
+        binding,
+        state,
+        StoreMode::ReadWaiting,
+        |db, version, verified, _| operation(db, version, verified),
+    )
+    .map(|(value, _)| value)
+}
+
 #[derive(PartialEq, Eq)]
 enum StoreMode {
     Read,
+    ReadWaiting,
     Write,
+    WriteWaiting,
     Recover,
 }
 
@@ -567,7 +588,21 @@ fn use_checked_store<T>(
         &dyn Fn() -> Result<()>,
     ) -> Result<T>,
 ) -> Result<(T, bool)> {
-    let (_root, parent, verified) = guard(workspace, binding, state, mode != StoreMode::Read)?;
+    let read_only = matches!(mode, StoreMode::Read | StoreMode::ReadWaiting);
+    let deadline = Instant::now()
+        + Duration::from_secs(match mode {
+            StoreMode::ReadWaiting => 2,
+            StoreMode::WriteWaiting => 60,
+            _ => 0,
+        });
+    let (_root, parent, verified) = loop {
+        match guard(workspace, binding, state, !read_only) {
+            Err(IndexError::Busy) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => break result?,
+        }
+    };
     if fs::read_dir(state)?.next().is_none() {
         return Err(IndexError::Empty);
     }
@@ -589,7 +624,7 @@ fn use_checked_store<T>(
         }
     }
     // Recovery always opens for writing: SQLite checks no CHECK constraints when read-only.
-    let flags = if mode == StoreMode::Read {
+    let flags = if read_only {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     } else {
         OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -836,7 +871,10 @@ fn publish_snapshot(
     files: Vec<(String, rustix::fs::Stat)>,
 ) -> Result<IndexStatus> {
     let version: u32 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let files: std::collections::BTreeMap<_, _> = files.into_iter().collect();
+    let files: std::collections::BTreeMap<_, _> = files
+        .into_iter()
+        .filter(|(path, _)| version < 14 || !document_text::companion(path))
+        .collect();
     let inventory = crate::inventory::pair_sidecars(files.keys().cloned().collect());
     tx.execute_batch("INSERT OR REPLACE INTO publication(id) VALUES(1); DELETE FROM snapshot;")?;
     {
@@ -858,7 +896,7 @@ fn publish_snapshot(
             save.execute((file.sidecar, body, &file.path))?;
             if let Some(observe) = &mut observe {
                 let stamp = document_text::Stamp::from(files[&file.path]);
-                observe.execute((stamp.size, stamp.times_inode, &file.path))?;
+                observe.execute((stamp.size, stamp.time_inode, &file.path))?;
             }
         }
     }
@@ -950,6 +988,14 @@ pub struct EnrichedSearchHit {
 }
 
 #[derive(Debug, Serialize)]
+pub struct IndexSearch {
+    pub hits: Vec<EnrichedSearchHit>,
+    pub without_current_text: usize,
+    #[serde(skip)]
+    pub withheld_text_hits: usize,
+}
+
+#[derive(Debug, Serialize)]
 pub struct ExtractionMatch {
     pub attempt_id: extraction::AttemptId,
     pub generation: associations::Generation,
@@ -966,7 +1012,7 @@ pub fn search_index(
     state: &Path,
     query: &str,
 ) -> Result<Vec<SearchHit>> {
-    search(workspace, binding, state, query, false, |result| result.hit)
+    search(workspace, binding, state, query, false, |result| result.hit).map(|(hits, _, _)| hits)
 }
 
 /// Also search retained document text and successful extractions in the current snapshot.
@@ -976,7 +1022,23 @@ pub fn search_index_with_extractions(
     state: &Path,
     query: &str,
 ) -> Result<Vec<EnrichedSearchHit>> {
-    search(workspace, binding, state, query, true, |result| result)
+    search_index_report(workspace, binding, state, query).map(|report| report.hits)
+}
+
+/// Include the number of unread supported paths and any withheld document-text hits.
+pub fn search_index_report(
+    workspace: &Path,
+    binding: &Path,
+    state: &Path,
+    query: &str,
+) -> Result<IndexSearch> {
+    let (hits, pending, withheld_text_hits) =
+        search(workspace, binding, state, query, true, |result| result)?;
+    Ok(IndexSearch {
+        hits,
+        without_current_text: pending + withheld_text_hits,
+        withheld_text_hits,
+    })
 }
 
 fn search<T>(
@@ -986,11 +1048,11 @@ fn search<T>(
     query: &str,
     enriched: bool,
     project: impl Fn(EnrichedSearchHit) -> T,
-) -> Result<Vec<T>> {
+) -> Result<(Vec<T>, usize, usize)> {
     if query.len() > 4096 || query.trim().is_empty() || query.contains('\0') {
         return Err(IndexError::Query);
     }
-    with_store(workspace, binding, state, false, |db, version, verified| {
+    with_read_wait(workspace, binding, state, |db, version, verified| {
         if version == 1 {
             return Err(IndexError::NotRefreshed);
         }
@@ -1024,14 +1086,24 @@ fn search<T>(
               LEFT JOIN extracted USING(id) LEFT JOIN documents USING(id)
               GROUP BY row_id ORDER BY path COLLATE BINARY, occurrence_id"
         ))?;
+        let pending = if enriched && version >= 14 {
+            document_text::pending(db)?
+        } else {
+            0
+        };
+        let mut withheld = 0;
         let rows = stmt.query_map([phrase], |r| {
             let path: String = r.get(1)?;
             let document_text_match = if let Some(size) = r.get(11)? {
                 let stamp = document_text::Stamp {
                     size,
-                    times_inode: r.get(12)?,
+                    time_inode: r.get(12)?,
                 };
-                stamp.matches(verified, &path)
+                let current = verified.stat_file(&path).is_some_and(|stat| {
+                    stat.st_nlink == 1 && document_text::Stamp::from(stat) == stamp
+                });
+                withheld += usize::from(!current);
+                current
             } else {
                 false
             };
@@ -1070,6 +1142,6 @@ fn search<T>(
                 hits.push(project(row));
             }
         }
-        Ok(hits)
+        Ok((hits, pending, withheld))
     })
 }

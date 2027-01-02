@@ -181,13 +181,12 @@ fn initialization_boundaries() {
             } else {
                 &[]
             };
-            for operation in [init_index, index_status, refresh_index, rebuild_index] {
+            for operation in [init_index, refresh_index, rebuild_index] {
                 let result = assert_released(acquired, || operation(workspace, binding, state));
                 assert!(matches!(result, Err(IndexError::Busy)));
             }
-            let result = assert_released(acquired, || {
-                search_index(workspace, binding, state, "notes")
-            });
+            // Check one read-guard attempt; search and status retry this guard on Busy.
+            let result = assert_released(acquired, || guard(workspace, binding, state, false));
             assert!(matches!(result, Err(IndexError::Busy)));
             let result = assert_released(acquired, || recover_index(workspace, binding, state));
             assert!(matches!(result, Err(IndexError::Busy)));
@@ -232,8 +231,12 @@ fn initialization_boundaries() {
             assert!(recover_index(workspace, binding, state).unwrap().recovered);
             return;
         }
-        if stage == "document_text_commit" {
-            crate::read_documents(workspace, binding, state, false, |_, _| {}).unwrap();
+        if stage.starts_with("document_text_") {
+            let report =
+                crate::read_documents(workspace, binding, state, false, |_, _, _| {}).unwrap();
+            if stage == "document_text_before_recheck" {
+                assert!(matches!(report.stopped, Some(IndexError::State)));
+            }
             return;
         }
         if matches!(stage.as_str(), "extraction_start" | "extraction_finish") {
@@ -586,7 +589,7 @@ fn interrupted_document_text_commit_rolls_back_text_path_and_terms() {
     fs::remove_file(w.join("archive/nota.pdf")).unwrap();
     fs::write(w.join("archive/scan.png"), b"\x89PNG\r\n\x1a\nsynthetic").unwrap();
     let program = b.with_file_name("tesseract");
-    fs::write(&program, "#!/bin/sh\nif [ \"$1\" = --list-langs ]; then printf 'eng\\n'; else /bin/cat >/dev/null; printf 'private readback'; fi\n").unwrap();
+    fs::write(&program, "#!/bin/sh\nif [ \"$1\" = --list-langs ]; then printf 'eng\\nosd\\n'; else /bin/cat >/dev/null; printf 'private readback'; fi\n").unwrap();
     fs::set_permissions(program, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     init_index(w, b, s).unwrap();
     refresh_index(w, b, s).unwrap();
@@ -612,6 +615,23 @@ fn interrupted_document_text_commit_rolls_back_text_path_and_terms() {
         crate::read_document_text(w, b, s, "scan.png"),
         Err(IndexError::DocumentTextUnavailable)
     ));
+
+    let witness = s.join("witness");
+    let original = fs::read(&witness).unwrap();
+    let result = watched(
+        initializer(&f, "document_text_before_recheck").env("PATH", b.parent().unwrap()),
+        |child| {
+            ready(child);
+            let mut changed = original.clone();
+            changed[0] ^= 1;
+            fs::write(&witness, changed).unwrap();
+            child.stdin.take().unwrap().write_all(b"x").unwrap();
+        },
+    );
+    fs::write(witness, original).unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!(search().is_empty());
+
     let result = watched(
         initializer(&f, "document_text_commit").env("PATH", b.parent().unwrap()),
         |child| {

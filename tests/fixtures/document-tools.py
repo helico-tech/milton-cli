@@ -19,6 +19,8 @@ def main(root, program, *args):
         assert program == 'tesseract' and not data
         print('List of available languages (2):')
         print('eng\nnld' if not (root / 'no-nld').exists() else 'eng')
+        if not (root / 'no-osd').exists():
+            print('osd')
         return 0
     if args == ('-v',):
         assert program in ('pdftotext', 'pdftoppm') and not data
@@ -35,19 +37,21 @@ def main(root, program, *args):
     if b'timeout' in data:
         time.sleep(40)
     if program == 'pdftotext':
-        assert args == ('-q', '-enc', 'UTF-8', '-', '-') and data.startswith(b'%PDF-')
+        assert args == ('-q', '-enc', 'UTF-8', '-', '-') and b'%PDF-' in data[:1024]
         if data.endswith(b'password') and not (root / 'fixed').exists():
             print('SECRET pdf diagnostic', file=sys.stderr)
             print('SECRET partial stdout')
             return 1
-        pages = data.partition(b'\n')[2]
+        pages = data[data.index(b'%PDF-'):].partition(b'\n')[2]
         if pages == b'501-scans':
             pages = b'\f' * 501
         sys.stdout.buffer.write(pages)
     elif program == 'pdftoppm':
         page = args[4]
         assert args == ('-q', '-png', '-gray', '-f', page, '-l', page, '-scale-to', '3508', '-')
-        assert data.startswith(b'%PDF-')
+        assert b'%PDF-' in data[:1024]
+        if b'fail-page' in data.split(b'\f')[int(page) - 1] and not (root / 'fixed').exists():
+            return 1
         if b'bad-render' in data:
             sys.stdout.buffer.write(b'not an image')
         else:
@@ -68,6 +72,9 @@ def main(root, program, *args):
             print('SECRET recognition diagnostic', file=sys.stderr)
             print('SECRET partial stdout')
             return 1
+        if text == b'noisy':
+            print('SECRET noisy line\n' * 10000, file=sys.stderr)
+            text = b'legible anyway'
         if text == b'huge':
             text = b'X' * (16 * 1024 * 1024 + 1)
         if text == b'localised':

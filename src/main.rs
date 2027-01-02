@@ -88,7 +88,7 @@ enum Index {
         #[arg(long)]
         retry: bool,
     },
-    /// Show the retained text for an archive-relative file path.
+    /// Show retained text for a path from search or relative to the archive.
     Text {
         #[command(flatten)]
         paths: IndexPaths,
@@ -628,15 +628,9 @@ fn print_document_read(cli: &Cli, p: &IndexPaths, retry: bool) -> Result<()> {
             &p.binding,
             &p.state,
             retry,
-            |path, progress| {
+            |path, position, total| {
                 if !cli.json {
-                    use milton::DocumentReadProgress::*;
-                    match progress {
-                        Reading { position, total } => {
-                            eprintln!("reading {position} of {total}: {}", path.escape_debug())
-                        }
-                        Failed(reason) => eprintln!("{reason}: {}", path.escape_debug()),
-                    }
+                    eprintln!("reading {position} of {total}: {}", path.escape_debug());
                 }
             },
         ),
@@ -659,12 +653,19 @@ fn print_document_read(cli: &Cli, p: &IndexPaths, retry: bool) -> Result<()> {
                 } else {
                     ""
                 };
-                writeln!(
+                write!(
                     out,
                     "  {}: {}{hint}",
                     entry.path.escape_debug(),
                     entry.reason
                 )?;
+                if !entry.failed_pages.is_empty() {
+                    write!(out, " (failed pages: {:?})", entry.failed_pages)?;
+                }
+                writeln!(out)?;
+            }
+            for path in &report.without_text_paths {
+                writeln!(out, "  {}: no text", path.escape_debug())?;
             }
             for (extension, count) in &report.skipped {
                 writeln!(
@@ -853,24 +854,19 @@ fn run(cli: &Cli) -> Result<()> {
                     );
                 }
                 Index::Search { paths: p, query } => {
-                    let hits = index_result(
+                    let report = index_result(
                         cli,
-                        milton::search_index_with_extractions(
-                            &p.workspace,
-                            &p.binding,
-                            &p.state,
-                            query,
-                        ),
+                        milton::search_index_report(&p.workspace, &p.binding, &p.state, query),
                     )?;
                     if cli.json {
-                        return print_evidence(cli, serde_json::json!({"hits": hits}));
+                        return print_evidence(cli, report);
                     } else {
-                        println!("Hits: {}", hits.len());
+                        println!("Hits: {}", report.hits.len());
                         for milton::EnrichedSearchHit {
                             hit,
                             extraction_match,
                             document_text_match,
-                        } in hits
+                        } in report.hits
                         {
                             print!("  {} {}", hit.occurrence_id, hit.path.escape_debug());
                             if hit.path_match {
@@ -888,6 +884,17 @@ fn run(cli: &Cli) -> Result<()> {
                                 print!(" [document text]");
                             }
                             println!();
+                        }
+                        if report.without_current_text != 0 {
+                            let refresh = if report.withheld_text_hits != 0 {
+                                "Run `milton index refresh`, then `milton index read`."
+                            } else {
+                                "Run `milton index read`."
+                            };
+                            println!(
+                                "Documents without current text: {}. {refresh}",
+                                report.without_current_text
+                            );
                         }
                     }
                     return Ok(());

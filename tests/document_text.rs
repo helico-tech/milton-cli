@@ -1,6 +1,8 @@
 #[path = "index/fixture.rs"]
 #[allow(dead_code)]
 mod fixture;
+#[path = "document_text/review.rs"]
+mod review;
 
 use fixture::{Fixture, fixture, snapshot, watched};
 use serde_json::{Value, json};
@@ -71,9 +73,13 @@ impl Docs {
     }
 
     fn cli(&self, action: &str) -> Command {
+        self.command("index", action)
+    }
+
+    fn command(&self, group: &str, action: &str) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_milton"));
         command
-            .args(["index", action])
+            .args([group, action])
             .arg(&self.0.workspace)
             .arg("--binding")
             .arg(&self.0.binding)
@@ -138,7 +144,14 @@ fn parse(bytes: &[u8]) -> Value {
 #[test]
 fn reads_mixed_pdf_and_photos_by_header_and_searches_after_rebuild() {
     let d = Docs::new();
-    d.doc("mixed.pdf", PDF, b"First typed page has many words and enough letters for direct reading\x0cPage 1 of 3\x0cThird typed page has many words and enough letters for direct reading\x0c");
+    let first = "First typed page. ".repeat(15);
+    let third = "Third typed page. ".repeat(15);
+    let stamp = "DocuSign Envelope ID: 8A9B7C6D-1234-4ABC-9DEF-1234567890AB";
+    d.doc(
+        "mixed.pdf",
+        PDF,
+        format!("{first}\x0c{stamp}\x0c{third}\x0c").as_bytes(),
+    );
     d.doc("photo.jpeg", JPEG, b"jacaranda\0");
     d.doc("scan.tiff", TIFF, b"linden\x0cpine\x0c");
     d.doc("wrong.pdf", PNG, b"elm");
@@ -146,7 +159,7 @@ fn reads_mixed_pdf_and_photos_by_header_and_searches_after_rebuild() {
     d.doc(
         "typed.pdf",
         PDF,
-        b"0123456789012345678901234567890123456789\x0c",
+        format!("{}\x0c", "0123456789".repeat(20)).as_bytes(),
     );
     d.doc("scan.pdf", PDF, b"\x0c");
     d.doc("no-text.png", PNG, b"");
@@ -157,11 +170,16 @@ fn reads_mixed_pdf_and_photos_by_header_and_searches_after_rebuild() {
     let report = d.read(&[], 0);
     assert_eq!(report["read"], 7);
     assert_eq!(report["without_text"], 1);
+    assert_eq!(report["without_text_paths"], json!(["archive/no-text.png"]));
     assert_eq!(report["skipped"], json!({"docx":1,"heic":1}));
     let mixed = d.text("mixed.pdf");
     assert_eq!(
         mixed["text"],
-        "First typed page has many words and enough letters for direct reading\n\nPage 1 of 3\nrendered page 2\n\nThird typed page has many words and enough letters for direct reading"
+        format!(
+            "{}\n\n{stamp}\nrendered page 2\n\n{}",
+            first.trim(),
+            third.trim()
+        )
     );
     assert_eq!(mixed["recognized_pages"], json!([2]));
     assert_eq!(d.text("photo.jpeg")["text"], "jacaranda");
@@ -192,7 +210,9 @@ fn reads_mixed_pdf_and_photos_by_header_and_searches_after_rebuild() {
     assert!(search().is_empty());
     success(d.cli("rebuild").output().unwrap());
     assert!(search()[0].document_text_match);
-    assert_eq!(d.read(&[], 0)["already_read"], 8);
+    let cached = d.read(&[], 0);
+    assert_eq!(cached["already_read"], 7);
+    assert_eq!(cached["without_text_paths"], json!(["archive/no-text.png"]));
     assert!(d.calls().is_empty());
     assert_eq!(snapshot(&d.archive()), archive);
 }
@@ -210,7 +230,7 @@ fn preflights_only_needed_tools_and_language_changes_only_revisit_recognition() 
     d.doc(
         "direct.pdf",
         PDF,
-        b"Direct text with enough letters to read without running OCR\x0c",
+        format!("{}\x0c", "Direct text without OCR. ".repeat(12)).as_bytes(),
     );
     d.refresh();
     let error = || {
@@ -313,7 +333,15 @@ fn failures_do_not_leak_diagnostics_and_only_retry_on_request() {
     d.toggle("fixed");
     assert_eq!(d.read(&["--retry"], 1)["read"], 2);
     assert_eq!(d.text("password.pdf")["text"], "password\nrendered page 1");
-    assert!(stderr.contains(r"not_this_format: archive/list\u{1b}.jpg"));
+    assert!(!stderr.contains("not_this_format"));
+    assert_eq!(stdout.matches("not_this_format").count(), 1);
+    let search = success(
+        d.cli("search")
+            .args(["legible", "--json"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(parse(&search.stdout)["without_current_text"], 0);
 }
 
 #[test]
@@ -404,11 +432,14 @@ fn only_refresh_migrates_schema_13_and_preserves_its_snapshot() {
         .stdout
     };
     let before = search();
+    assert_eq!(parse(&before)["without_current_text"], 1);
     rusqlite::Connection::open(d.0.state.join("index/store.sqlite3"))
         .unwrap()
         .execute_batch("DROP TABLE document_terms; DROP TABLE document_paths; DROP TABLE document_content; PRAGMA user_version=13")
         .unwrap();
-    assert_eq!(search(), before);
+    let legacy = parse(&search());
+    assert_eq!(legacy["hits"], parse(&before)["hits"]);
+    assert_eq!(legacy["without_current_text"], 0);
     let out = d.cli("read").arg("--json").output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(parse(&out.stderr)["error"]["code"], "index_not_refreshed");

@@ -107,7 +107,7 @@ Commands:
   recover          Resolve an interrupted database commit and verify the store
   refresh          Refresh paths and paired Markdown, upgrading the store if necessary
   read             Read PDF, JPEG, PNG and TIFF text from the last refresh
-  text             Show the retained text for an archive-relative file path
+  text             Show retained text for a path from search or relative to the archive
   inspect          Inspect published locations and explicit document assertions
   attempts         List extraction attempts in recorded order without paths or text
   extract          Extract one verified synthetic P5 scan (trusted qualification builds only)
@@ -210,7 +210,7 @@ Options:
 ## `milton index text --help`
 
 ```text
-Show the retained text for an archive-relative file path
+Show retained text for a path from search or relative to the archive
 
 Usage: milton index text [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <ARCHIVE_PATH>
 

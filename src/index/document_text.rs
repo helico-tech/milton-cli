@@ -1,5 +1,6 @@
 use super::{
-    IndexError, Result, StoreMode, StoreSession, commit_checkpoint, use_checked_store, with_store,
+    IndexError, Result, StoreMode, StoreSession, commit_checkpoint, use_checked_store,
+    with_read_wait,
 };
 use crate::storage::{self, Verified};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -14,7 +15,7 @@ use std::{
 };
 
 mod tools;
-use tools::{Format, INPUT_LIMIT, Tools};
+use tools::{Format, HEADER_LIMIT, INPUT_LIMIT, Tools};
 
 pub(super) const MIGRATION: &str = "
     CREATE TABLE document_content (
@@ -25,15 +26,16 @@ pub(super) const MIGRATION: &str = "
         failure TEXT CHECK(failure IN ('not_this_format','pdf_unreadable','recognition_failed',
                                        'timed_out','too_many_pages','output_limit')),
         pages TEXT NOT NULL CHECK(json_valid(pages)),
+        failed_pages TEXT NOT NULL CHECK(json_valid(failed_pages)),
         languages TEXT,
         recorded_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
         UNIQUE(size, sha256),
-        CHECK((body IS NULL) != (failure IS NULL))
+        CHECK(body IS NOT NULL OR failure IS NOT NULL)
     ) STRICT;
     CREATE TABLE document_paths (
         row_id INTEGER PRIMARY KEY REFERENCES occurrences,
         size INTEGER NOT NULL CHECK(size>=0),
-        stamp BLOB NOT NULL CHECK(length(stamp)=40),
+        stamp BLOB NOT NULL CHECK(length(stamp)=24),
         sha256 BLOB,
         too_large INTEGER NOT NULL DEFAULT 0 CHECK(too_large IN (0,1)),
         FOREIGN KEY(size, sha256) REFERENCES document_content(size, sha256),
@@ -52,25 +54,23 @@ pub(super) fn ready(version: u32) -> Result<()> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Stamp {
     pub size: i64,
-    pub times_inode: [u8; 40],
+    pub time_inode: [u8; 24],
 }
 
 impl From<Stat> for Stamp {
     fn from(stat: Stat) -> Self {
-        // Ignore atime and device numbers. An archive can be remounted on another device number.
-        let mut times_inode = [0; 40];
-        for (slot, word) in times_inode.as_chunks_mut::<8>().0.iter_mut().zip([
+        // macOS may change ctime when a file is opened, without changing its bytes.
+        let mut time_inode = [0; 24];
+        for (slot, word) in time_inode.as_chunks_mut::<8>().0.iter_mut().zip([
             stat.st_ino.to_le_bytes(),
             stat.st_mtime.to_le_bytes(),
             stat.st_mtime_nsec.to_le_bytes(),
-            stat.st_ctime.to_le_bytes(),
-            stat.st_ctime_nsec.to_le_bytes(),
         ]) {
             *slot = word;
         }
         Self {
             size: stat.st_size,
-            times_inode,
+            time_inode,
         }
     }
 }
@@ -133,6 +133,7 @@ pub struct DocumentRead {
     pub read: usize,
     pub already_read: usize,
     pub without_text: usize,
+    pub without_text_paths: Vec<String>,
     pub failed: Vec<DocumentReadFailure>,
     pub skipped: BTreeMap<String, usize>,
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "stop_code")]
@@ -150,6 +151,8 @@ fn stop_code<S: serde::Serializer>(
 pub struct DocumentReadFailure {
     pub path: String,
     pub reason: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub failed_pages: Vec<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -166,12 +169,22 @@ pub fn read_document_text(
     state: &Path,
     archive_path: &str,
 ) -> Result<DocumentText> {
-    with_store(workspace, binding, state, false, |db, version, verified| {
+    with_read_wait(workspace, binding, state, |db, version, verified| {
         ready(version)?;
-        let path = format!("{}/{archive_path}", verified.root);
-        let (size, times_inode, text, pages, languages, recorded_at): (
+        let path = if archive_path
+            .strip_prefix(&verified.root)
+            .is_some_and(|rest| rest.starts_with('/'))
+            && db
+                .prepare("SELECT 1 FROM occurrences JOIN snapshot USING(row_id) WHERE path=?")?
+                .exists([archive_path])?
+        {
+            archive_path.to_owned()
+        } else {
+            format!("{}/{archive_path}", verified.root)
+        };
+        let (size, time_inode, text, pages, languages, recorded_at): (
             i64,
-            [u8; 40],
+            [u8; 24],
             String,
             String,
             Option<String>,
@@ -195,7 +208,7 @@ pub fn read_document_text(
             )
             .optional()?
             .ok_or(IndexError::DocumentTextUnavailable)?;
-        if !(Stamp { size, times_inode }).matches(verified, &path) {
+        if !(Stamp { size, time_inode }).matches(verified, &path) {
             return Err(IndexError::DocumentTextUnavailable);
         }
         Ok(DocumentText {
@@ -222,43 +235,77 @@ struct Original {
     too_large: bool,
 }
 
-struct Outcome {
-    text: std::result::Result<String, &'static str>,
+#[derive(Clone)]
+struct Issue {
+    reason: String,
     pages: Vec<usize>,
-    used_ocr: bool,
 }
 
-impl Outcome {
-    fn failure(reason: &'static str) -> Self {
+impl From<&str> for Issue {
+    fn from(reason: &str) -> Self {
         Self {
-            text: Err(reason),
+            reason: reason.into(),
             pages: Vec::new(),
-            used_ocr: false,
         }
     }
 }
 
-struct Cached {
-    failure: Option<String>,
-    languages: Option<String>,
+#[derive(Default)]
+struct Outcome {
+    text: Option<String>,
+    pages: Vec<usize>,
+    used_ocr: bool,
+    issue: Option<Issue>,
 }
 
-impl Cached {
-    fn usable(&self, languages: &str, retry: bool) -> bool {
-        self.languages
-            .as_deref()
-            .is_none_or(|value| value == languages)
-            && (!retry || self.failure.is_none())
+impl Outcome {
+    fn failure(reason: &str) -> Self {
+        Self {
+            issue: Some(reason.into()),
+            ..Self::default()
+        }
+    }
+
+    fn recorded(&self) -> Recorded {
+        if let Some(issue) = &self.issue {
+            Recorded::Failed(issue.clone())
+        } else if self.text.as_ref().is_some_and(String::is_empty) {
+            Recorded::Empty
+        } else {
+            Recorded::Text
+        }
     }
 }
 
-type Outcomes = HashMap<Key, Option<String>>;
+#[derive(Clone)]
+enum Recorded {
+    Text,
+    Empty,
+    Failed(Issue),
+}
+
+impl Recorded {
+    fn report(self, summary: &mut DocumentRead, path: &str, reused: bool) -> Option<Issue> {
+        match self {
+            Self::Text if reused => summary.already_read += 1,
+            Self::Text => summary.read += 1,
+            Self::Empty => {
+                summary.without_text += 1;
+                summary.without_text_paths.push(path.into());
+            }
+            Self::Failed(issue) => return Some(issue),
+        }
+        None
+    }
+}
+
+type Outcomes = HashMap<Key, Recorded>;
 
 enum Work {
-    Refresh,
+    Failure(&'static str),
     Skip(String),
     Oversized { cached: bool },
-    Current(Option<String>),
+    Current(Recorded),
     Read(Option<Format>),
 }
 
@@ -269,6 +316,26 @@ fn extension(path: &str) -> String {
         .filter(|v| !v.is_empty())
         .unwrap_or("(none)")
         .to_ascii_lowercase()
+}
+
+pub(super) fn companion(path: &str) -> bool {
+    path.rsplit('/')
+        .next()
+        .is_some_and(|name| name.starts_with("._"))
+}
+
+pub(super) fn pending(db: &Connection) -> Result<usize> {
+    let mut statement = db.prepare(
+        "SELECT path FROM document_paths JOIN occurrences USING(row_id)
+         WHERE sha256 IS NULL AND too_large=0",
+    )?;
+    let paths = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut count = 0;
+    for path in paths {
+        let path = path?;
+        count += usize::from(!companion(&path) && Format::expected(&extension(&path)));
+    }
+    Ok(count)
 }
 
 fn originals(db: &Connection) -> Result<Vec<Original>> {
@@ -284,7 +351,7 @@ fn originals(db: &Connection) -> Result<Vec<Original>> {
                 path: row.get(1)?,
                 stamp: Stamp {
                     size: row.get(2)?,
-                    times_inode: row.get(3)?,
+                    time_inode: row.get(3)?,
                 },
                 sha: row.get(4)?,
                 too_large: row.get(5)?,
@@ -297,35 +364,59 @@ fn cached_outcomes(db: &Connection, languages: &str, retry: bool) -> Result<Outc
     // Capture only outcome metadata for published sizes, never bodies. This also
     // covers results at removed paths that might match a new or moved original.
     let mut stmt = db.prepare(
-        "SELECT size, sha256, failure, languages FROM document_content
+        "SELECT size, sha256, failure, languages, body IS '', failed_pages FROM document_content
          WHERE size IN (SELECT size FROM document_paths)",
     )?;
-    let rows = stmt.query_map([], |row| {
-        Ok((
+    let mut rows = stmt.query([])?;
+    let mut outcomes = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let language: Option<String> = row.get(3)?;
+        let reason: Option<String> = row.get(2)?;
+        if language.as_deref().is_some_and(|value| value != languages)
+            || (retry && reason.is_some())
+        {
+            continue;
+        }
+        let recorded = if let Some(reason) = reason {
+            let pages =
+                serde_json::from_str(row.get_ref(5)?.as_str().map_err(|_| IndexError::Database)?)
+                    .map_err(|_| IndexError::Database)?;
+            Recorded::Failed(Issue { reason, pages })
+        } else if row.get(4)? {
+            Recorded::Empty
+        } else {
+            Recorded::Text
+        };
+        outcomes.insert(
             Key {
                 size: row.get(0)?,
                 sha: row.get(1)?,
             },
-            Cached {
-                failure: row.get(2)?,
-                languages: row.get(3)?,
-            },
-        ))
-    })?;
-    let mut outcomes = HashMap::new();
-    for row in rows {
-        let (key, cached) = row?;
-        if cached.usable(languages, retry) {
-            outcomes.insert(key, cached.failure);
-        }
+            recorded,
+        );
     }
     Ok(outcomes)
 }
 
 impl Original {
+    fn unavailable(&self, verified: &Verified) -> &'static str {
+        match verified.stat_file(&self.path) {
+            Some(stat) if Stamp::from(stat) == self.stamp && stat.st_nlink != 1 => "multiple_links",
+            Some(stat) if Stamp::from(stat) == self.stamp => "cannot_open",
+            _ => "refresh_required",
+        }
+    }
+
+    fn open(&self, verified: &Verified) -> std::result::Result<File, &'static str> {
+        self.stamp
+            .open(verified, &self.path)
+            .ok_or_else(|| self.unavailable(verified))
+    }
+
     fn plan(&self, verified: &Verified, outcomes: &Outcomes, retry: bool) -> Work {
-        let Some(mut file) = self.stamp.open(verified, &self.path) else {
-            return Work::Refresh;
+        let mut file = match self.open(verified) {
+            Ok(file) => file,
+            Err(reason) => return Work::Failure(reason),
         };
         let ext = extension(&self.path);
         if self.stamp.size > INPUT_LIMIT {
@@ -338,17 +429,17 @@ impl Original {
             };
         }
         if let Some(sha) = self.sha
-            && let Some(failure) = outcomes.get(&Key {
+            && let Some(recorded) = outcomes.get(&Key {
                 size: self.stamp.size,
                 sha,
             })
         {
-            return Work::Current(failure.clone());
+            return Work::Current(recorded.clone());
         }
-        let mut header = [0; 8];
-        let head = &mut header[..(self.stamp.size as usize).min(8)];
+        let mut header = [0; HEADER_LIMIT];
+        let head = &mut header[..(self.stamp.size as usize).min(HEADER_LIMIT)];
         if file.read_exact(head).is_err() {
-            return Work::Refresh;
+            return Work::Failure(self.unavailable(verified));
         }
         let format = Format::detect(head);
         if format.is_none() && !Format::expected(&ext) {
@@ -357,24 +448,33 @@ impl Original {
         Work::Read(format)
     }
 
-    fn input(&self, verified: &Verified, format: Option<Format>) -> Option<(Key, Vec<u8>)> {
-        let mut file = self.stamp.open(verified, &self.path)?;
+    fn input(
+        &self,
+        verified: &Verified,
+        format: Option<Format>,
+    ) -> std::result::Result<(Key, Vec<u8>), &'static str> {
+        let mut file = self.open(verified)?;
         let size = usize::try_from(self.stamp.size)
             .ok()
-            .filter(|&n| n <= INPUT_LIMIT as usize)?;
+            .filter(|&n| n <= INPUT_LIMIT as usize)
+            .ok_or("refresh_required")?;
         let mut bytes = vec![0; size];
-        file.read_exact(&mut bytes).ok()?;
-        if file.read(&mut [0]).ok()? != 0
+        file.read_exact(&mut bytes)
+            .map_err(|_| self.unavailable(verified))?;
+        if file
+            .read(&mut [0])
+            .map_err(|_| self.unavailable(verified))?
+            != 0
             || !self.stamp.matches_file(&file)
             || Format::detect(&bytes) != format
         {
-            return None;
+            return Err("refresh_required");
         }
         let sha = Sha256::digest(&bytes).into();
         if self.sha.is_some_and(|previous| previous != sha) {
-            return None;
+            return Err("refresh_required");
         }
-        Some((
+        Ok((
             Key {
                 size: self.stamp.size,
                 sha,
@@ -412,68 +512,94 @@ impl Reader<'_> {
         original: &Original,
         key: Option<Key>,
         outcome: Option<&Outcome>,
-    ) -> Result<bool> {
-        use_checked_store(self.workspace, self.binding, self.state, StoreMode::Write, Some(&mut self.session), |db, version, verified, recheck| {
-            ready(version)?;
-            same_storage(&self.verified, verified)?;
-            let stamp = original.stamp;
-            let condition = params![original.row_id, stamp.size, stamp.times_inode];
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if !tx.prepare("SELECT 1 FROM document_paths WHERE row_id=?1 AND size=?2 AND stamp=?3")?.exists(condition)?
-                || !stamp.matches(verified, &original.path)
-            {
-                recheck()?;
-                return Ok(false);
-            }
-            if let Some(key) = key {
-                if let Some(value) = outcome {
-                    if value.used_ocr && configuration(verified)? != self.languages {
-                        return Err(IndexError::InvalidTextLanguages);
-                    }
-                    let text = value.text.as_deref().ok();
-                    let failure = value.text.as_ref().err();
-                    let pages = serde_json::to_string(&value.pages).map_err(|_| IndexError::Database)?;
-                    let languages = value.used_ocr.then_some(&self.languages);
-                    let id: i64 = tx.query_one("INSERT INTO document_content(size,sha256,body,failure,pages,languages)
-                        VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(size,sha256) DO UPDATE SET
-                        body=excluded.body,failure=excluded.failure,pages=excluded.pages,languages=excluded.languages,
-                        recorded_at=excluded.recorded_at RETURNING id", params![key.size, key.sha, text, failure, pages, languages], |r| r.get(0))?;
-                    tx.execute("DELETE FROM document_terms WHERE rowid=?", [id])?;
-                    if let Some(text) = text.filter(|text| !text.is_empty()) {
-                        tx.execute("INSERT INTO document_terms(rowid,body) VALUES(?,?)", params![id, text])?;
-                    }
+    ) -> Result<Option<Issue>> {
+        use_checked_store(
+            self.workspace,
+            self.binding,
+            self.state,
+            StoreMode::WriteWaiting,
+            Some(&mut self.session),
+            |db, version, verified, recheck| {
+                ready(version)?;
+                same_storage(&self.verified, verified)?;
+                let stamp = original.stamp;
+                let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if !tx
+                    .prepare("SELECT 1 FROM document_paths WHERE row_id=? AND size=? AND stamp=?")?
+                    .exists(params![original.row_id, stamp.size, stamp.time_inode])?
+                {
+                    recheck()?;
+                    return Ok(Some("refresh_required".into()));
                 }
-                tx.execute("UPDATE document_paths SET sha256=? WHERE row_id=?", params![key.sha, original.row_id])?;
-            } else {
-                tx.execute("UPDATE document_paths SET too_large=1 WHERE row_id=?", [original.row_id])?;
-            }
-            recheck()?;
-            if !stamp.matches(verified, &original.path) { return Ok(false); }
-            commit_checkpoint(tx, "document_text_commit")?;
-            Ok(true)
-        }).map(|(saved, _)| saved)
+                if configuration(verified).as_deref().ok() != Some(&self.languages) {
+                    return Err(IndexError::DocumentLanguagesChanged);
+                }
+                if let Some(key) = key {
+                    if let Some(outcome) = outcome {
+                        retain(&tx, key, outcome, &self.languages)?;
+                    }
+                    tx.execute(
+                        "UPDATE document_paths SET sha256=? WHERE row_id=?",
+                        params![key.sha, original.row_id],
+                    )?;
+                } else {
+                    tx.execute(
+                        "UPDATE document_paths SET too_large=1 WHERE row_id=?",
+                        [original.row_id],
+                    )?;
+                }
+                #[cfg(test)]
+                super::tests::checkpoint("document_text_before_recheck");
+                recheck()?;
+                if let Err(reason) = original.open(verified) {
+                    return Ok(Some(reason.into()));
+                }
+                commit_checkpoint(tx, "document_text_commit")?;
+                Ok(None)
+            },
+        )
+        .map(|(issue, _)| issue)
     }
 }
 
-/// Per-file progress. Cached paths and unsupported formats are counted in the
-/// final report, but do not produce progress events.
-pub enum DocumentReadProgress<'a> {
-    Reading { position: usize, total: usize },
-    Failed(&'a str),
+fn retain(db: &Connection, key: Key, value: &Outcome, languages: &str) -> Result<()> {
+    let text = value.text.as_deref();
+    let failure = value.issue.as_ref().map(|issue| issue.reason.as_str());
+    let pages = serde_json::to_string(&value.pages).map_err(|_| IndexError::Database)?;
+    let failed = value
+        .issue
+        .as_ref()
+        .map_or(&[][..], |issue| issue.pages.as_slice());
+    let failed_pages = serde_json::to_string(failed).map_err(|_| IndexError::Database)?;
+    let languages = value.used_ocr.then_some(languages);
+    let id: i64 = db.query_one("INSERT INTO document_content(size,sha256,body,failure,pages,failed_pages,languages)
+        VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(size,sha256) DO UPDATE SET
+        body=excluded.body,failure=excluded.failure,pages=excluded.pages,failed_pages=excluded.failed_pages,
+        languages=excluded.languages,recorded_at=excluded.recorded_at RETURNING id",
+        params![key.size, key.sha, text, failure, pages, failed_pages, languages], |r| r.get(0))?;
+    db.execute("DELETE FROM document_terms WHERE rowid=?", [id])?;
+    if let Some(text) = text.filter(|text| !text.is_empty()) {
+        db.execute(
+            "INSERT INTO document_terms(rowid,body) VALUES(?,?)",
+            params![id, text],
+        )?;
+    }
+    Ok(())
 }
 
 /// Read the published originals. Full reads and tools run without either store
 /// guard; each completed result or reused path match is committed separately.
+/// Progress is called with the path, position and total before each full read.
 pub fn read_documents(
     workspace: &Path,
     binding: &Path,
     state: &Path,
     retry: bool,
-    mut progress: impl FnMut(&str, DocumentReadProgress<'_>),
+    mut progress: impl FnMut(&str, usize, usize),
 ) -> Result<DocumentRead> {
     let verified = storage::verified(workspace, binding).map_err(IndexError::Verification)?;
     let (languages, originals, mut outcomes) =
-        with_store(workspace, binding, state, false, |db, version, current| {
+        with_read_wait(workspace, binding, state, |db, version, current| {
             ready(version)?;
             same_storage(&verified, current)?;
             let languages = configuration(current)?;
@@ -513,90 +639,77 @@ pub fn read_documents(
     let mut position = 0;
     let mut summary = DocumentRead::default();
     for (original, work) in plan {
-        let step = (|| -> Result<Option<String>> {
-            if matches!(work, Work::Refresh)
-                || (!matches!(work, Work::Read(_))
-                    && !original.stamp.matches(&reader.verified, &original.path))
-            {
-                reader.check_storage()?;
-                return Ok(Some("refresh_required".into()));
-            }
-            match work {
-                Work::Refresh => unreachable!(),
-                Work::Skip(ext) => *summary.skipped.entry(ext).or_default() += 1,
+        let step = (|| -> Result<Option<Issue>> {
+            let work = if matches!(work, Work::Failure(_) | Work::Read(_)) {
+                work
+            } else {
+                match original.open(&reader.verified) {
+                    Ok(_) => work,
+                    Err(reason) => Work::Failure(reason),
+                }
+            };
+            let issue = match work {
+                Work::Failure(reason) => {
+                    reader.check_storage()?;
+                    Some(reason.into())
+                }
+                Work::Skip(ext) => {
+                    *summary.skipped.entry(ext).or_default() += 1;
+                    None
+                }
                 Work::Oversized { cached } => {
-                    let saved = cached || reader.save(&original, None, None)?;
-                    return Ok(Some(
-                        if saved {
-                            "too_large"
-                        } else {
-                            "refresh_required"
-                        }
-                        .into(),
-                    ));
-                }
-                Work::Current(failure) => {
-                    if failure.is_some() {
-                        return Ok(failure);
+                    if !cached && let Some(issue) = reader.save(&original, None, None)? {
+                        return Ok(Some(issue));
                     }
-                    summary.already_read += 1;
+                    Some("too_large".into())
                 }
+                Work::Current(recorded) => recorded.report(&mut summary, &original.path, true),
                 Work::Read(format) => {
                     position += 1;
-                    progress(
-                        &original.path,
-                        DocumentReadProgress::Reading { position, total },
-                    );
-                    let Some((key, bytes)) = original.input(&reader.verified, format) else {
-                        reader.check_storage()?;
-                        return Ok(Some("refresh_required".into()));
+                    progress(&original.path, position, total);
+                    let (key, bytes) = match original.input(&reader.verified, format) {
+                        Ok(input) => input,
+                        Err(reason) => {
+                            reader.check_storage()?;
+                            return Ok(Some(reason.into()));
+                        }
                     };
-                    if let Some(failure) = outcomes.get(&key) {
-                        if original.sha.is_none() && !reader.save(&original, Some(key), None)? {
-                            return Ok(Some("refresh_required".into()));
+                    if let Some(recorded) = outcomes.get(&key) {
+                        if original.sha.is_none()
+                            && let Some(issue) = reader.save(&original, Some(key), None)?
+                        {
+                            return Ok(Some(issue));
                         }
-                        if failure.is_some() {
-                            return Ok(failure.clone());
-                        }
-                        summary.already_read += 1;
-                        return Ok(None);
+                        return Ok(recorded.clone().report(&mut summary, &original.path, true));
                     }
                     let mut outcome = match format {
                         None => Outcome::failure("not_this_format"),
                         Some(format) => tools
                             .as_ref()
                             .expect("preflight for every pending format")
-                            .read(format, &bytes, &reader.languages),
+                            .read(format, &bytes, &reader.languages)?,
                     };
-                    if let Ok(body) = &mut outcome.text
+                    if let Some(body) = &mut outcome.text
                         && body.trim().is_empty()
                     {
                         body.clear();
                     }
-                    if !reader.save(&original, Some(key), Some(&outcome))? {
-                        return Ok(Some("refresh_required".into()));
+                    if let Some(issue) = reader.save(&original, Some(key), Some(&outcome))? {
+                        return Ok(Some(issue));
                     }
-                    outcomes.insert(
-                        key,
-                        outcome.text.as_ref().err().map(|reason| (*reason).into()),
-                    );
-                    match outcome.text {
-                        Ok(text) if text.is_empty() => summary.without_text += 1,
-                        Ok(_) => summary.read += 1,
-                        Err(reason) => return Ok(Some(reason.into())),
-                    }
+                    let recorded = outcome.recorded();
+                    outcomes.insert(key, recorded.clone());
+                    recorded.report(&mut summary, &original.path, false)
                 }
-            }
-            Ok(None)
+            };
+            Ok(issue)
         })();
         match step {
-            Ok(Some(reason)) => {
-                progress(&original.path, DocumentReadProgress::Failed(&reason));
-                summary.failed.push(DocumentReadFailure {
-                    path: original.path,
-                    reason,
-                });
-            }
+            Ok(Some(issue)) => summary.failed.push(DocumentReadFailure {
+                path: original.path,
+                reason: issue.reason,
+                failed_pages: issue.pages,
+            }),
             Ok(None) => (),
             Err(error) => {
                 summary.stopped = Some(error);

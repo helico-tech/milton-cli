@@ -14,8 +14,7 @@ pub use doctor::*;
 mod index;
 pub use index::associations::*;
 pub use index::document_text::{
-    DocumentRead, DocumentReadFailure, DocumentReadProgress, DocumentText, read_document_text,
-    read_documents,
+    DocumentRead, DocumentReadFailure, DocumentText, read_document_text, read_documents,
 };
 pub use index::extraction::*;
 pub use index::filing::*;
@@ -25,9 +24,9 @@ pub use index::reply::*;
 pub use index::scan::{VerifiedScan, verify_scan};
 pub use index::work::*;
 pub use index::{
-    EnrichedSearchHit, ExtractionMatch, IndexError, IndexRecovery, IndexStatus, SearchHit,
-    index_status, init_index, rebuild_index, recover_index, refresh_index, search_index,
-    search_index_with_extractions,
+    EnrichedSearchHit, ExtractionMatch, IndexError, IndexRecovery, IndexSearch, IndexStatus,
+    SearchHit, index_status, init_index, rebuild_index, recover_index, refresh_index, search_index,
+    search_index_report, search_index_with_extractions,
 };
 mod mail;
 pub use mail::*;
