@@ -6,6 +6,20 @@ Milton is a local-first Rust CLI for personal and business administration. It cr
 
 **Development preview.** Use disposable, synthetic data only. See the [security model](docs/security.md), [roadmap](docs/roadmap.md) and [contribution guide](CONTRIBUTING.md). This repository distributes source under [Apache-2.0](LICENSE); see [third-party dependencies](THIRD_PARTY.md).
 
+## Use Milton with an existing archive
+
+**Make and verify an independent backup first. Milton has only been tested with synthetic data.** Start by looking, without opening documents or writing anything:
+
+```sh
+milton storage setup /path/to/workspace/archive
+```
+
+Milton uses the archive's parent as the workspace. Use a dedicated, writable parent; if the archive is the drive root, use a folder within a workspace on that drive instead. Review what setup would add and the issues it reports by path. Refresh will index what it can instead of stopping on an unusable entry. The type counts are based on filename extensions, not whether the files can be opened or read. The preview cannot detect invalid note contents.
+
+When ready, rerun with `--apply`. Setup adds two markers, `milton.toml` if needed, a private binding and an empty index. It does not replace existing files. An existing `milton.toml` must already name this archive. Retry the same `--apply` after interruption. If the private index is already present and valid but the archive marker is missing, preview reports that `--apply` can restore only that marker. If setup finds conflicting files, preserve them and stop. Then run `milton index refresh /path/to/workspace` and `milton index status /path/to/workspace`. Use the workspace's new path after a remount. You no longer need `--binding` or `--state`; either flag overrides its own default.
+
+A different drive, a copied folder or a restored backup is not a replacement for the enrolled archive. Re-linking is not supported. See [storage verification](#verify-synthetic-storage) for filesystem limits.
+
 ## Quickstart
 
 With stable Rust, Cargo and a C compiler for bundled SQLite, run from the repository root:
@@ -36,19 +50,19 @@ See the [CLI reference](docs/reference/cli.md) for options and [architecture](do
 
 ## Verify synthetic storage
 
-`milton storage verify <workspace> --binding <trusted-external-file> [--json]` checks an existing v1 workspace and its configured archive without enrolling, repairing, indexing or writing anything. Run `cargo test --locked --test storage` for a disposable example, including two independent CLI runs. Only synthetic test fixtures provision evidence (see [storage tests](tests/storage.rs)). Do not add markers to a live archive. Unbound commands still work as before: inventory lists the archive marker like any other file.
+`milton storage verify <workspace> [--binding <trusted-external-file>] [--json]` checks a workspace and its configured archive without enrolling, repairing, indexing or writing anything. After `storage setup --apply`, Milton reads the workspace marker to locate the binding and state under `~/Library/Application Support/milton/<workspace-token>` on macOS, or `${XDG_DATA_HOME:-$HOME/.local/share}/milton/<workspace-token>` on Linux (XDG must be absolute). A missing private folder is an error, not a reason to create a replacement. Unbound inventory still lists the archive marker like any other file.
 
-The caller must independently trust the binding contents, its parent and path to it, including the working directory for relative paths. Keep it protected outside the workspace. Milton rejects a binding beneath the opened workspace and never discovers one from configuration or defaults. Use physical paths without `..` or symlink components (on macOS, `/private/tmp` rather than `/tmp`). The binding, `milton.toml` (at most 1 MiB for verification) and both markers must be single-link regular files. The archive follows the same relative root rules as inventory.
+Protect the private folder and its path. When supplying a binding explicitly, independently trust its contents and its path, including the working directory for relative paths. Milton rejects a binding beneath the opened workspace. Use physical paths without `..` or symlink components (on macOS, `/private/tmp` rather than `/tmp`). The binding, `milton.toml` (at most 1 MiB for verification) and both markers must be single-link regular files. The archive follows the same relative root rules as inventory.
 
-The v1 binding is exactly 72 binary bytes: ASCII `MILTON`, byte zero, byte one, then two 32-byte records in **workspace, archive** order. Each record contains the directory's nonzero device and inode numbers (each unsigned 64-bit little-endian), then an independent 16-byte token matching the exact contents of `.milton-id` in that directory. Neither directory identities nor tokens may coincide. Any adjacent `.milton-id.md` is a conflict, not a sidecar to ignore.
+The v1 binding is 72 bytes: ASCII `MILTON`, byte zero, byte one, then two 32-byte records in **workspace, archive** order. Each record holds the historical device number and nonzero inode (64-bit unsigned little-endian), followed by an independent 16-byte token matching `.milton-id` in that directory. Only the inode and token are compared across runs. Roots and tokens must be distinct. Any adjacent `.milton-id.md` is a conflict, not a sidecar to ignore.
 
-Success prints `Workspace and archive verified.` or `{"verified":true}`. With `--json`, failures leave stdout empty and return a nonzero exit with `error.code` and `error.message` on stderr. Codes are `invalid_arguments`, `invalid_binding`, `unverified_workspace`, `invalid_configuration` and `unverified_archive`. Failure does not establish that any files were lost.
+Success prints `Workspace and archive verified.` or `{"verified":true}`. With `--json`, failures leave stdout empty and return a nonzero exit with `error.code` and `error.message` on stderr. Codes are `invalid_arguments`, `invalid_binding`, `unverified_workspace`, `invalid_configuration`, `unverified_archive` and `missing_private_storage`. Failure does not establish that any files were lost.
 
-This is a [continuity check](docs/research/storage-identity.md) for quiescent local trees with stable descriptor identities, not authentication or permission to write. A remount may renumber devices; reused numbers and a copied token can make clones indistinguishable. It cannot detect trusted-state replacement or rollback by the same user, concurrent substitution or mount aliases. Network and virtual filesystems are unqualified.
+This is a continuity check for still local trees with stable inodes, not authentication or permission to write. Device numbers and mount paths may change. A block-level clone is indistinguishable, as is a copy if both copied folders happen to get the same inode numbers and retain their markers. Filesystems that change inode numbers across mounts (such as exFAT or FAT on Linux) can cause a safe refusal after reconnecting. Network and virtual filesystems are unqualified. The [manual synthetic storage probe](.github/workflows/storage.yml) uses temporary images to test APFS, ext4 and macOS exFAT. On macOS exFAT it reports whether filing continues or whether changed inodes force a safe refusal.
 
 ## Capture a synthetic archive baseline
 
-`milton baseline <workspace> --binding <trusted-external-file> [--json]` prints a JSON manifest (compact with `--json`, otherwise indented). Use only trusted, quiescent synthetic storage meeting the verification requirements above. Run `cargo test --locked --test baseline` for [disposable examples](tests/baseline.rs). No index is required or consulted. Neither verification nor refresh captures a baseline automatically.
+`milton baseline <workspace> [--binding <trusted-external-file>] [--json]` prints a JSON manifest (compact with `--json`, otherwise indented). Use only trusted, quiescent synthetic storage meeting the verification requirements above. Run `cargo test --locked --test baseline` for [disposable examples](tests/baseline.rs). No index is required or consulted. Neither verification nor refresh captures a baseline automatically.
 
 The manifest has `format_version: 1`, the configured `archive_root`, `binding_sha256` over the exact 72 verified bytes and `files` sorted by workspace-relative UTF-8 `path`. Each file records:
 
@@ -64,7 +78,7 @@ Capture waits up to two seconds for a shared workspace lock. An unresolved write
 
 ## Compare a synthetic archive with a protected baseline
 
-`milton doctor <workspace> --binding <trusted-external-file> --baseline <protected-manifest> [--json]` compares a saved v1 baseline with a complete fresh capture. Use the same trusted, quiescent synthetic storage as above. See `cargo test --locked --test doctor` for [disposable CLI examples](tests/doctor.rs). No search index, generation or document assertion is consulted. Doctor does not update the baseline, repair files or create missing storage.
+`milton doctor <workspace> --baseline <protected-manifest> [--binding <trusted-external-file>] [--json]` compares a saved v1 baseline with a complete fresh capture. Use the same trusted, quiescent synthetic storage as above. See `cargo test --locked --test doctor` for [disposable CLI examples](tests/doctor.rs). No search index, generation or document assertion is consulted. Doctor does not update the baseline, repair files or create missing storage.
 
 Supply a single-link regular manifest outside the workspace and index state. The same physical path rules as for the binding apply. The limit is **8 MiB (8,388,608 bytes)** including whitespace, even if capture produced a larger manifest. Doctor requires exact v1 fields, lowercase digests, strictly sorted unique paths under the configured root, and roles and pairings consistent with those paths. The verified binding digest and configured root must both match. Protect the file, its path and the report independently; validation cannot authenticate evidence or detect rollback.
 
@@ -82,7 +96,7 @@ The [local synthetic restore rehearsal](docs/research/restore.md#run-locally) us
 
 ## Initialise a synthetic index store
 
-Run `cargo test --locked --test index` for a disposable example using the [synthetic fixture](tests/index/fixture.rs). With equivalent **synthetic** verified storage, supply the binding and the same dedicated state directory explicitly on each run:
+`storage setup --apply` initializes the index for you. For an explicitly provisioned **synthetic** fixture, `cargo test --locked --test index` exercises supplying the binding and dedicated state directory on each run:
 
 ```sh
 milton index init "$workspace" --binding "$binding" --state "$state" --json
@@ -94,7 +108,7 @@ milton index rebuild "$workspace" --binding "$binding" --state "$state" --json
 
 Both commands report `{"schema_version":15}` for a new store. `index init` needs an existing, empty, caller-trusted private directory outside the workspace, separate from the binding. Use physical paths as for verification and local, quiescent storage. The directory must belong to the effective user with no group or other permission bits (normally `0700`). Protect its ancestors and check ACLs yourself. Do not select a new location to work around missing storage.
 
-Initialisation exclusively creates and syncs `witness`, then creates `index/store.sqlite3` in a fresh directory. It creates the complete schema and records a SHA-256 digest of the verified binding and random witness in one transaction. It does not scan the archive or publish a snapshot; run `index refresh` before using the index. Keep both files together. `index status` is read-only. Unexpected entries and partial or mismatched state stop verification. A store from an earlier development version is refused unchanged. Keep it and use a separate empty state directory for a new index; Milton never deletes or converts it automatically. **If all evidence disappears**, or a different empty parent is supplied, Milton cannot distinguish that from first use; only explicit `index init` can create a store.
+Initialisation exclusively creates and syncs `witness`, then creates `index/store.sqlite3` in a fresh directory. It creates the complete schema and records a SHA-256 digest of the verified binding and random witness in one transaction. It does not scan the archive or publish a snapshot; run `index refresh` before using the index. Keep both files together. `index status` is read-only. Unexpected entries and partial or mismatched state stop verification. A store from an earlier development version is refused unchanged. Keep it and use a separate empty state directory for a new index; Milton never deletes or converts it automatically. **If all evidence disappears**, or a different empty parent is supplied, Milton cannot distinguish that from first use. Normal commands never create replacement state.
 
 With `--json`, errors use the storage verification envelope and codes above, plus `index_busy` (cooperating lock held), `index_not_initialized` (empty state directory outside init), `invalid_index_state` (including missing, non-private, unexpected or already occupied state), `invalid_index_database` (SQLite, schema or ownership check failed) and `unsupported_index_schema` (a different store version). An empty directory is not evidence that no earlier store existed.
 
@@ -114,7 +128,11 @@ If verification fails, Milton stops. An interrupted initialisation holds no hist
 
 ### Refresh, search and rebuild
 
-`index refresh` returns `{"schema_version":15}` and publishes one complete snapshot with a fresh generation, even when nothing changed. Refresh reuses inventory rules, excluding the verified archive-root `.milton-id` and macOS `._` companion files before pairing. It indexes workspace-relative original paths and text from paired Markdown, never original bytes, symlinks or orphan text. Paired files must be readable single-link regular files, UTF-8 without NUL, at most 1 MiB each. Traversal or text errors (`invalid_index_source`) abort the refresh, not just one file. Keep the tree still. A failed scan leaves the previous snapshot intact.
+`index refresh` publishes a fresh generation of the paths and paired Markdown it can read, even when nothing changed. It never reads original bytes. Setup and refresh both exclude the verified archive-root `.milton-id`, `.DS_Store` and `._` companion files from their counts and pairing.
+
+Refresh exits 0 and reports the count, paths and reasons when it skips an unreadable folder, a name that is not UTF-8, a link or another special file. A folder that could not be looked at is not evidence of deletion: its paths leave the snapshot, but their occurrence IDs and stored document text stay. When an unchanged path is visible at a later refresh, its ID and text match return. An unreadable, non-regular, multiply linked, oversized (more than 1 MiB) or non-text file at the exact paired note path is reported and omitted from search text, but its original and the note path are still indexed. Filing will not treat that pair as a document without a note. With `--json`, the result is `{"schema_version":15}` and includes `issue_count` and `issues` (each with `path` and `reason`) when there are issues.
+
+Keep the tree still. A detected change during the scan, loss of the archive root or failed storage verification stops refresh and keeps the previous snapshot. Baseline, doctor and mail duplicate detection do not use the partial refresh scan.
 
 `index search` is read-only and requires a successful refresh (`index_not_refreshed` otherwise). It searches the last snapshot; document text matches are suppressed if the original has changed or is missing. Supply a nonblank UTF-8 query of at most 4096 bytes without NUL (`invalid_query`). The query is one literal FTS5 `unicode61` token phrase, not a substring or expression: case and many Latin accents fold, punctuation separates tokens, and `OR` is a word, not an operator. If the query contains a digit (0–9) and at least four letters and digits, search also compares whole words with the spaces, punctuation, case and accents ignored on both sides. For example, `SABLE4827` finds `SABLE 4827`, and `12847,50` and `12847` find `12.847,50`. Cents stay cents: `1250` finds `1.250` but not `12,50`. `4827` alone does not match the single word `SABLE4827`. This applies to paths, paired notes and retained document text without changing their match flags.
 
@@ -143,7 +161,7 @@ Equal bytes at different paths reuse one result. For PDF pages with fewer than 2
 
 If Ctrl-C interrupts a commit, you may need to run `index recover` before restarting `index read`; originals and results already committed are not lost.
 
-Originals are not changed and Milton makes no temporary copies. **Text stays in the private index and backups even after the original is removed.** The tools parse untrusted files with your permissions; [keep them updated](docs/security.md#reading-document-text). The existing storage binding may still reject a remount if the archive root's device number changes.
+Originals are not changed and Milton makes no temporary copies. **Text stays in the private index and backups even after the original is removed.** The tools parse untrusted files with your permissions; [keep them updated](docs/security.md#reading-document-text).
 
 #### Synthetic document-text probe
 
@@ -265,7 +283,7 @@ For PDFs and supported images, run `index read` before planning. Milton uses the
 
 A rule suggests only a category. Milton keeps the names and plans moves into that category under the archive root. The report shows the archive-relative paths, their SHA-256 values, and whether the category folder was missing when planned. An empty folder appearing or disappearing does not stale the plan. With `--json`, an abstention returns `null`; otherwise the report is one plan, including `sidecar: null` if there is none. Planning and approval show `text_evidence`: the note or the recorded document read time, recognized or failed pages, and any failure, empty result or shortening. Approval prints the ID and a repeat returns the same result while the plan still matches. A read that changes the plan's text or its recorded evidence makes it stale at approval or first apply; make and review a new plan. Neither planning nor approval changes the workspace or archive.
 
-Apply rechecks the exact approval and current inputs, then renames files within the same filesystem without replacing anything. Undo requires the recorded files to be unchanged and the original locations free. Both report the moves made by that invocation (`{"plan_id":"…","moves":[…]}` with `--json`); an interrupted operation may finish with no new moves. Run the same command again to continue, or run `filing undo` to reverse an interrupted apply. If a database commit was interrupted (`interrupted_commit`), run `milton index recover` first (it never moves files), then rerun apply or undo. If a file was edited, replaced or moved while its operation was unfinished, both commands stop with `filing_conflict` and refresh stays blocked until the recorded files are back at one of their recorded locations. Milton has no command to abandon an operation.
+Filing checks pairing in the source and destination directories. An unreadable folder elsewhere does not block a move, but an unusable note on the chosen document does. Apply rechecks the exact approval and current inputs, then renames files within the same filesystem without replacing anything. Undo requires the recorded files to be unchanged and the original locations free. Both report the moves made by that invocation (`{"plan_id":"…","moves":[…]}` with `--json`); an interrupted operation may finish with no new moves. Run the same command again to continue, or run `filing undo` to reverse an interrupted apply. If a database commit was interrupted (`interrupted_commit`), run `milton index recover` first (it never moves files), then rerun apply or undo. If a file was edited, replaced or moved while its operation was unfinished, both commands stop with `filing_conflict` and refresh stays blocked until the recorded files are back at one of their recorded locations. Milton has no command to abandon an operation.
 
 List prints one line per plan in recording order (`[{"state":"proposed","plan":{…}}]` with `--json`). It shows `proposed`, `approved`, `interrupted`, `applied`, `undone` or `stale` without checking live files. Refresh makes unexecuted plans stale, not completed history. An unfinished filing operation blocks mail import and cancel, refresh, planning, approval and applying or undoing a different plan. A completed plan cannot be applied or undone twice. After undo, refresh and make a new plan to file that occurrence again.
 

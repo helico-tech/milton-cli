@@ -391,19 +391,50 @@ fn check_pairing(
     notes: Option<&str>,
     to: Option<&str>,
 ) -> Result<()> {
-    let paths =
-        inventory::verified_paths(verified, None).map_err(|_| IndexError::DocumentChanged)?;
-    check_pairing_paths(paths, from, notes, to)
+    check_pairing_paths(pairing_paths(verified, from, to)?, from, notes, to)
+}
+
+fn pairing_paths(
+    verified: &storage::Verified,
+    from: &str,
+    to: Option<&str>,
+) -> Result<Vec<(String, bool)>> {
+    let (parent_path, _) = from.rsplit_once('/').ok_or(IndexError::DocumentChanged)?;
+    let relative = from
+        .strip_prefix(&verified.root)
+        .and_then(|p| p.strip_prefix('/'))
+        .ok_or(IndexError::DocumentChanged)?;
+    let origin = parent(verified, relative).ok_or(IndexError::DocumentChanged)?;
+    let mut paths = inventory::direct_files(&origin, parent_path, parent_path == verified.root)
+        .map_err(|_| IndexError::DocumentChanged)?;
+    if let Some((folder, _)) = to.and_then(|to| to.rsplit_once('/'))
+        && folder != parent_path
+    {
+        let category = folder
+            .strip_prefix(&verified.root)
+            .and_then(|p| p.strip_prefix('/'))
+            .filter(|p| preview::valid_category(p))
+            .ok_or(IndexError::DestinationConflict)?;
+        match storage::subdirectory(&verified.archive, category) {
+            Ok(dir) => paths.extend(
+                inventory::direct_files(&dir, folder, false)
+                    .map_err(|_| IndexError::DestinationConflict)?,
+            ),
+            Err(Errno::NOENT) if vacant(&verified.archive, category) => (),
+            Err(_) => return Err(IndexError::DestinationConflict),
+        }
+    }
+    Ok(paths)
 }
 
 fn check_pairing_paths(
-    mut paths: Vec<String>,
+    mut paths: Vec<(String, bool)>,
     from: &str,
     notes: Option<&str>,
     to: Option<&str>,
 ) -> Result<()> {
     let pairings = |paths| {
-        inventory::pair_sidecars(paths)
+        inventory::pair_entries(paths)
             .documents
             .into_iter()
             .map(|doc| (doc.path, doc.sidecar))
@@ -414,10 +445,10 @@ fn check_pairing_paths(
         return Err(IndexError::DocumentChanged);
     }
     if let Some(to) = to {
-        paths.retain(|path| path != from && Some(path.as_str()) != notes);
-        paths.push(to.into());
+        paths.retain(|(path, _)| path != from && Some(path.as_str()) != notes);
+        paths.push((to.into(), true));
         let moved_notes = notes.map(|_| format!("{to}.md"));
-        paths.extend(moved_notes.clone());
+        paths.extend(moved_notes.clone().map(|path| (path, true)));
         let mut after = pairings(paths);
         if after.remove(to) != Some(moved_notes) || before != after {
             return Err(IndexError::DestinationConflict);

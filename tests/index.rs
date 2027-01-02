@@ -223,16 +223,13 @@ fn only_paired_text_is_searchable_and_queries_are_literal_phrases() {
 }
 
 #[test]
-fn failed_refresh_keeps_the_last_snapshot_until_a_complete_publication() {
+fn lost_archive_still_refuses_refresh_without_changing_the_index() {
     let f = fixture();
     let a = f.workspace.join("archive");
     let sidecar = a.join("nota.pdf.md");
     fs::write(a.join("old.pdf"), "original").unwrap();
     fs::write(a.join("old.pdf.md"), "notes").unwrap();
     f.valid("init");
-    fs::write(&sidecar, [0xff]).unwrap();
-    error(f.cli("refresh").output().unwrap(), "invalid_index_source");
-    f.valid("status");
     fs::write(&sidecar, "notes").unwrap();
     f.success("refresh", &[]);
     let old = f.hits("notes");
@@ -250,34 +247,62 @@ fn failed_refresh_keeps_the_last_snapshot_until_a_complete_publication() {
     assert_eq!(before, f.snapshot());
     fs::remove_dir_all(&a).unwrap();
     fs::rename(saved, &a).unwrap();
-    fs::write(&sidecar, "changed").unwrap();
-    fs::remove_file(a.join("old.pdf")).unwrap();
-    fs::write(a.join("z.pdf"), "original").unwrap();
-    let last = a.join("z.pdf.md");
+    assert_eq!(f.hits("notes"), old);
+}
+
+#[test]
+fn refresh_keeps_an_original_and_its_pair_but_drops_unusable_note_text() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let a = f.workspace.join("archive");
+    let sidecar = a.join("nota.pdf.md");
     let limit = 1024 * 1024;
-    for invalid in [vec![0xff], b"bad\0text".to_vec(), vec![b' '; limit + 1]] {
-        fs::write(&last, invalid).unwrap();
-        let before = f.snapshot();
-        assert_eq!(f.hits("notes"), old);
-        error(f.cli("refresh").output().unwrap(), "invalid_index_source");
-        assert_eq!(f.hits("notes"), old);
-        assert!(f.hits("changed").is_empty());
-        assert_eq!(before, f.snapshot());
-    }
-    fs::remove_file(&last).unwrap();
-    fs::hard_link(&sidecar, &last).unwrap();
-    error(f.cli("refresh").output().unwrap(), "invalid_index_source");
-    fs::remove_file(&last).unwrap();
-    fs::write(&last, " ".repeat(limit - 7) + "changed").unwrap();
-    let before = snapshot(&f.workspace);
+    f.valid("init");
     f.success("refresh", &[]);
-    let new = f.hits("changed");
-    assert_eq!(new.len(), 2);
-    assert_eq!(new[0]["occurrence_id"], old[0]["occurrence_id"]);
-    assert_eq!(new[1]["path"], "archive/z.pdf");
-    assert!(f.hits("notes").is_empty());
-    assert!(f.hits("old").is_empty());
-    assert_eq!(before, snapshot(&f.workspace));
+    let occurrence = f.hits("notes")[0]["occurrence_id"].clone();
+    let check = |reason| {
+        let report = f.success("refresh", &[]);
+        assert_eq!(report["issue_count"], 1);
+        assert_eq!(
+            report["issues"],
+            serde_json::json!([{"path":"archive/nota.pdf.md", "reason":reason}])
+        );
+        assert!(f.hits("notes").is_empty());
+        let hit = &f.hits("nota")[0];
+        assert_eq!(hit["occurrence_id"], occurrence);
+        assert_eq!(hit["sidecar"], "archive/nota.pdf.md");
+    };
+    for (bytes, reason) in [
+        (vec![0xff], "note_not_text"),
+        (b"bad\0text".to_vec(), "note_not_text"),
+        (vec![b' '; limit + 1], "note_too_large"),
+    ] {
+        fs::write(&sidecar, bytes).unwrap();
+        check(reason);
+    }
+    fs::write(&sidecar, "notes").unwrap();
+    fs::hard_link(&sidecar, a.join("extra")).unwrap();
+    check("note_multiple_links");
+    fs::remove_file(a.join("extra")).unwrap();
+    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o0)).unwrap();
+    if fs::read(&sidecar).is_err() {
+        check("note_unreadable");
+    }
+    fs::remove_file(&sidecar).unwrap();
+    std::os::unix::fs::symlink("missing", &sidecar).unwrap();
+    check("link_or_special_file");
+    fs::remove_file(&sidecar).unwrap();
+    fs::create_dir(&sidecar).unwrap();
+    check("note_not_regular");
+    fs::remove_dir(&sidecar).unwrap();
+    for name in [".DS_Store", "._metadata"] {
+        fs::write(a.join(name), "ignored metadata").unwrap();
+    }
+    fs::write(&sidecar, " ".repeat(limit - 5) + "notes").unwrap();
+    f.success("refresh", &[]);
+    assert_eq!(f.hits("notes")[0]["occurrence_id"], occurrence);
+    let view = f.success("inspect", &[]);
+    assert_eq!(view["occurrences"].as_array().unwrap().len(), 1);
 }
 
 #[test]

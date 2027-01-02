@@ -7,7 +7,7 @@ Milton connects the evidence people keep with the work they owe or expect from o
 ### Records
 
 **Workspace**:
-A private collection of administrative records, settings and links to storage.
+The folder containing Milton's configuration and workspace marker. Storage setup uses the archive's parent. Operational records live separately in the private **Index Store**.
 _Avoid_: Archive
 
 **Archive**:
@@ -16,6 +16,9 @@ The organised collection of retained **Files** and their **Sidecars**.
 **File**:
 One stored copy at a particular location. Two copies can contain identical bytes.
 _Avoid_: Document
+
+**Storage Binding**:
+Private evidence of the enrolled **Workspace** and **Archive**, using each folder's marker token and inode. It checks continuity but does not identify physical media.
 
 **Index Store**:
 The private SQLite store for operational records and derived search terms. Initialising it creates the full schema; a refresh publishes observations from the **Archive**.

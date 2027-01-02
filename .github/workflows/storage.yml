@@ -1,0 +1,55 @@
+name: Native synthetic storage probe
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    if: &main github.repository == 'helico-tech/milton-cli' && github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 15
+    outputs: &counts
+      cases: ${{ steps.probe.outputs.cases }}
+    steps: &probe
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Build debug Milton
+        run: cargo +stable build --locked
+      - name: Verify setup and filing across real volume remounts
+        id: probe
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/storage-cases.log"
+          python3 -IB scripts/storage/probe.py hosted | tee "$log"
+          count=$(grep -c '^PASS ' "$log")
+          test "$(tail -n 1 "$log")" = "STORAGE CASES $count"
+          printf 'cases=%s\n' "$count" >> "$GITHUB_OUTPUT"
+
+  ubuntu:
+    if: *main
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs: *counts
+    steps: *probe
+
+  ubuntu-arm:
+    if: *main
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    outputs: *counts
+    steps: *probe
+
+  all-cases:
+    if: always() && github.repository == 'helico-tech/milton-cli' && github.ref == 'refs/heads/main'
+    needs: [macos, ubuntu, ubuntu-arm]
+    runs-on: ubuntu-24.04
+    env:
+      MAC: ${{ needs.macos.result }}:${{ needs.macos.outputs.cases }}
+      UBUNTU: ${{ needs.ubuntu.result }}:${{ needs.ubuntu.outputs.cases }}
+      ARM: ${{ needs.ubuntu-arm.result }}:${{ needs.ubuntu-arm.outputs.cases }}
+    steps:
+      - name: Require complete reports on all three platforms
+        run: |
+          printf 'macOS %s\nUbuntu %s\nUbuntu ARM %s\n' "$MAC" "$UBUNTU" "$ARM"
+          test "$MAC/$UBUNTU/$ARM" = success:2/success:1/success:1

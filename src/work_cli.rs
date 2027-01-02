@@ -116,7 +116,7 @@ impl Number {
     }
 
     fn change(&self, change: WorkChange<'_>) -> Result<WorkUpdate, IndexError> {
-        let p = &self.paths;
+        let p = self.paths.resolve()?;
         milton::change_work(&p.workspace, &p.binding, &p.state, self.parse()?, change)
     }
 }
@@ -132,6 +132,7 @@ pub(super) fn run(cli: &Cli, command: &Work) -> anyhow::Result<()> {
             all,
             case,
         } => {
+            let p = p.checked(cli)?;
             return listing(
                 cli,
                 milton::list_work(&p.workspace, &p.binding, &p.state, *all, case.as_deref()),
@@ -139,7 +140,7 @@ pub(super) fn run(cli: &Cli, command: &Work) -> anyhow::Result<()> {
             );
         }
         Work::Show(target) => {
-            let p = &target.paths;
+            let p = target.paths.checked(cli)?;
             let shown = target
                 .parse()
                 .and_then(|n| milton::show_work(&p.workspace, &p.binding, &p.state, n));
@@ -215,6 +216,7 @@ pub(super) fn run(cli: &Cli, command: &Work) -> anyhow::Result<()> {
             case,
             due,
         } => kind.parse().and_then(|kind| {
+            let p = p.resolve()?;
             milton::add_work(
                 &p.workspace,
                 &p.binding,
@@ -302,7 +304,7 @@ fn evidence_change(
     target: &Number,
     change: WorkEvidenceChange<'_>,
 ) -> anyhow::Result<()> {
-    let p = &target.paths;
+    let p = target.paths.checked(cli)?;
     let update = target
         .parse()
         .and_then(|n| milton::change_work_evidence(&p.workspace, &p.binding, &p.state, n, change));

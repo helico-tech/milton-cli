@@ -358,7 +358,8 @@ impl Directories {
             };
             let (file, stat) = named_file(dir, filename).ok_or(IndexError::FilingConflict)?;
             self.check_device(&stat)?;
-            if identity(&stat) != id {
+            // Ignore the historical device in a stored operation; compare today's device above.
+            if identity(&stat)[8..] != id[8..] {
                 return Err(IndexError::FilingConflict);
             }
             let sha = baseline::hash_file_bytes(&file, &stat)
@@ -374,13 +375,13 @@ impl Directories {
 
     fn check_pairing(&self, v: &storage::Verified, e: &FilingEvidence, undo: bool) -> Result<()> {
         // A crash can split the pair. Compare the two complete arrangements, not the split one.
-        let mut paths =
-            inventory::verified_paths(v, None).map_err(|_| IndexError::FilingConflict)?;
         let at = |path| format!("{}/{path}", v.root);
+        let mut paths = pairing_paths(v, &at(&e.original.from), Some(&at(&e.original.to)))
+            .map_err(|_| IndexError::FilingConflict)?;
         for m in e.moves() {
             let (from, to) = (at(&m.from), at(&m.to));
-            paths.retain(|p| *p != from && *p != to);
-            paths.push(from);
+            paths.retain(|(p, _)| *p != from && *p != to);
+            paths.push((from, true));
         }
         if !undo
             && e.sidecar.is_none()

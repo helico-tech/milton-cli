@@ -146,6 +146,41 @@ fn parse(bytes: &[u8]) -> Value {
 }
 
 #[test]
+fn a_folder_returns_to_the_snapshot_with_its_occurrence_and_retained_text() {
+    let d = Docs::new();
+    let hidden = d.archive().join("hidden");
+    fs::create_dir(&hidden).unwrap();
+    d.doc("hidden/photo.png", PNG, b"jacaranda");
+    d.refresh();
+    d.read(&[], 0);
+    let f = &d.0;
+    let library_search =
+        || milton::search_index_report(&f.workspace, &f.binding, &f.state, "jacaranda").unwrap();
+    let initial = library_search();
+    assert_eq!(initial.hits.len(), 1);
+    let text = d.text("hidden/photo.png");
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o0)).unwrap();
+    if fs::read_dir(&hidden).is_ok() {
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+        return; // A privileged runner may ignore mode bits.
+    }
+    let output = success(d.cli("refresh").output().unwrap());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("1 issue") && stdout.contains("archive/hidden"),
+        "{stdout}"
+    );
+    assert!(library_search().hits.is_empty());
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(library_search().hits.is_empty());
+    d.refresh();
+    let hits = library_search().hits;
+    assert_eq!(hits[0].hit.occurrence_id, initial.hits[0].hit.occurrence_id);
+    assert!(hits[0].document_text_match);
+    assert_eq!(d.text("hidden/photo.png"), text);
+}
+
+#[test]
 fn reads_mixed_pdf_and_photos_by_header_and_searches_after_rebuild() {
     let d = Docs::new();
     let first = "First typed page. ".repeat(15);

@@ -102,23 +102,25 @@ pub(crate) fn hash_file_bytes(file: &File, expected: &Stat) -> Option<[u8; 32]> 
 /// Observe a trusted, quiescent synthetic archive without opening an index.
 pub fn capture_baseline(workspace: &Path, binding: &Path) -> Result<Baseline, BaselineError> {
     use BaselineError::{Source, Verification};
-    let (bytes, root, _lock) = storage::wait_for_lock(
+    let (first, _lock) = storage::wait_for_lock(
         storage::LOCK_WAIT,
         || {
             let first = storage::verified(workspace, binding).map_err(Verification)?;
-            let lock = storage::DirectoryLock::acquire(first.workspace, false).map_err(
-                |error| match error {
-                    std::fs::TryLockError::WouldBlock => BaselineError::Busy,
-                    _ => Source,
-                },
-            )?;
-            Ok((first.bytes, first.root, lock))
+            let lock = storage::DirectoryLock::acquire(
+                first.workspace.try_clone().map_err(|_| Source)?,
+                false,
+            )
+            .map_err(|error| match error {
+                std::fs::TryLockError::WouldBlock => BaselineError::Busy,
+                _ => Source,
+            })?;
+            Ok((first, lock))
         },
         |error| matches!(error, BaselineError::Busy),
     )?;
     let recheck = || {
         let current = storage::verified(workspace, binding).map_err(Verification)?;
-        if current.bytes != bytes || current.root != root {
+        if !first.same_session(&current) {
             return Err(Source);
         }
         Ok(current)

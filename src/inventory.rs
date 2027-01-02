@@ -1,12 +1,21 @@
-use crate::Workspace;
+use crate::{Workspace, baseline, storage};
 use anyhow::{Context, Result, ensure};
-use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, fstat, open, openat, statat};
+use rustix::{
+    fs::{
+        Access, AtFlags, Dir, FileType, Mode, OFlags, Stat, accessat, fstat, open, openat, statat,
+    },
+    io::Errno,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    ffi::{OsStr, OsString},
     fs::File,
     io::Read,
-    os::fd::{AsFd, BorrowedFd},
+    os::{
+        fd::{AsFd, BorrowedFd},
+        unix::ffi::OsStrExt,
+    },
     path::Path,
 };
 
@@ -79,7 +88,7 @@ fn inventory_with(
         dir = child;
     }
     opened(&root, dir.as_fd());
-    let paths = scan(Dir::read_from(&dir)?, root.clone(), opened, None)
+    let paths = scan(Dir::read_from(&dir)?, root.clone(), opened, Scan::Legacy)
         .context("cannot complete archive traversal")?;
     for (parent, name) in parents.into_iter().rev() {
         verify_directory(&parent, name, &dir)?;
@@ -91,7 +100,7 @@ fn inventory_with(
 }
 
 // A baseline needs every entry accounted for, including directory metadata.
-// Legacy inventory and refresh intentionally skip links and special files.
+// Mail duplicate detection uses the legacy walk, never the tolerant refresh walk.
 pub(crate) fn verified_paths(
     storage: &crate::storage::Verified,
     strict: Option<&mut BTreeMap<String, rustix::fs::Stat>>,
@@ -110,7 +119,7 @@ pub(crate) fn verified_files(
         Dir::read_from(&storage.archive)?,
         storage.root.clone(),
         |_, _| {},
-        strict,
+        strict.map_or(Scan::Legacy, Scan::Strict),
     )?;
     let marker = format!("{}/.milton-id", storage.root);
     let position = paths
@@ -122,13 +131,23 @@ pub(crate) fn verified_files(
 }
 
 pub(crate) fn pair_sidecars(paths: Vec<String>) -> Inventory {
-    let mut remaining = std::collections::BTreeSet::from_iter(paths);
+    pair_entries(paths.into_iter().map(|path| (path, true)))
+}
+
+// A non-regular entry can occupy a note's name, but cannot be an original.
+pub(crate) fn pair_entries(paths: impl IntoIterator<Item = (String, bool)>) -> Inventory {
+    let mut remaining = BTreeMap::from_iter(paths);
     let mut documents = Vec::new();
     let mut missing_sidecars = Vec::new();
     let mut orphan_sidecars = Vec::new();
     // Each original sorts before its own sidecar, even in a chain of .md suffixes.
-    while let Some(path) = remaining.pop_first() {
-        let sidecar = remaining.take(&format!("{path}.md"));
+    while let Some((path, regular)) = remaining.pop_first() {
+        if !regular {
+            continue;
+        }
+        let sidecar = remaining
+            .remove_entry(&format!("{path}.md"))
+            .map(|(path, _)| path);
         if sidecar.is_none() {
             if looks_like_sidecar(&path) {
                 orphan_sidecars.push(path);
@@ -167,37 +186,311 @@ fn verify_directory(parent: impl AsFd, name: &str, child: impl AsFd) -> Result<(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArchiveIssueReason {
+    DirectoryUnreadable,
+    NameNotUtf8,
+    LinkOrSpecialFile,
+    NoteNotRegular,
+    NoteMultipleLinks,
+    NoteTooLarge,
+    NoteUnreadable,
+    NoteNotText,
+}
+
+impl std::fmt::Display for ArchiveIssueReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::DirectoryUnreadable => {
+                "directory could not be looked at; its contents were not observed"
+            }
+            Self::NameNotUtf8 => "name is not UTF-8",
+            Self::LinkOrSpecialFile => "link or special file",
+            Self::NoteNotRegular => "paired note is a directory, not a regular file",
+            Self::NoteMultipleLinks => "paired note has multiple hard links",
+            Self::NoteTooLarge => "paired note exceeds 1 MiB",
+            Self::NoteUnreadable => "paired note could not be read",
+            Self::NoteNotText => "paired note is not UTF-8 text without NUL bytes",
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct ArchiveIssue {
+    pub path: String,
+    pub reason: ArchiveIssueReason,
+}
+
+pub(crate) fn sort_issues(issues: &mut Vec<ArchiveIssue>) {
+    issues.sort_by(|a, b| (&a.path, a.reason).cmp(&(&b.path, b.reason)));
+    issues.dedup();
+}
+
+struct ViewedDirectory {
+    path: String,
+    stamp: Stat,
+    entries: Vec<(OsString, Stat)>,
+}
+
+#[derive(Default)]
+struct WalkChecks {
+    dirs: Vec<ViewedDirectory>,
+    issues: Vec<ArchiveIssue>,
+}
+
+impl WalkChecks {
+    fn record_dir(&mut self, path: String, stamp: Stat) -> usize {
+        self.dirs.push(ViewedDirectory {
+            path,
+            stamp,
+            entries: Vec::new(),
+        });
+        self.dirs.len() - 1
+    }
+}
+
+pub(crate) struct ArchiveWalk {
+    root: String,
+    pub files: BTreeMap<String, Stat>,
+    pub inventory: Inventory,
+    pub issues: Vec<ArchiveIssue>,
+    dirs: Vec<ViewedDirectory>,
+}
+
+pub(crate) fn archive_walk(archive: &File, root: &str) -> Result<ArchiveWalk> {
+    let mut checked = WalkChecks::default();
+    let files: BTreeMap<_, _> = scan(
+        Dir::read_from(archive)?,
+        root.into(),
+        |_, _| {},
+        Scan::Checked(&mut checked),
+    )?
+    .into_iter()
+    .collect();
+    Ok(ArchiveWalk {
+        root: root.into(),
+        inventory: pair_entries(
+            files
+                .iter()
+                .map(|(path, stat)| (path.clone(), is_regular(stat))),
+        ),
+        files,
+        issues: checked.issues,
+        dirs: checked.dirs,
+    })
+}
+
+impl ArchiveWalk {
+    fn open_dir(&self, archive: &File, path: &str) -> Result<File> {
+        if path == self.root {
+            return Ok(archive.try_clone()?);
+        }
+        path.strip_prefix(&self.root)
+            .and_then(|p| p.strip_prefix('/'))
+            .and_then(|p| storage::descend(archive, p))
+            .context("archive directory changed during traversal")
+    }
+
+    // Recheck the observed names without discovering new ones. Directory stamps cover new entries.
+    pub(crate) fn recheck(&self, archive: &File) -> Result<()> {
+        for seen in &self.dirs {
+            let dir = self.open_dir(archive, &seen.path)?;
+            ensure!(
+                baseline::unchanged(&seen.stamp, &fstat(&dir)?),
+                "archive directory changed during traversal"
+            );
+            for (name, old) in &seen.entries {
+                ensure!(
+                    baseline::unchanged(old, &statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?),
+                    "archive entry changed during traversal"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn note(
+        &self,
+        archive: &File,
+        path: &str,
+        read: bool,
+    ) -> Result<Result<String, ArchiveIssue>> {
+        use ArchiveIssueReason::*;
+        let issue = |reason| {
+            Ok(Err(ArchiveIssue {
+                path: path.into(),
+                reason,
+            }))
+        };
+        let expected = &self.files[path];
+        match FileType::from_raw_mode(expected.st_mode) {
+            FileType::RegularFile => (),
+            FileType::Directory => return issue(NoteNotRegular),
+            _ => return issue(LinkOrSpecialFile),
+        }
+        if expected.st_nlink != 1 {
+            return issue(NoteMultipleLinks);
+        }
+        if expected.st_size as u64 > storage::NOTE_LIMIT {
+            return issue(NoteTooLarge);
+        }
+        let (parent, name) = path.rsplit_once('/').context("missing note parent")?;
+        let dir = self.open_dir(archive, parent)?;
+        match accessat(
+            &dir,
+            name,
+            Access::READ_OK,
+            AtFlags::EACCESS | AtFlags::SYMLINK_NOFOLLOW,
+        ) {
+            Ok(()) => (),
+            Err(Errno::ACCESS | Errno::PERM) => return issue(NoteUnreadable),
+            Err(error) => return Err(error.into()),
+        }
+        if !read {
+            return Ok(Ok(String::new()));
+        }
+        let Some(file) = storage::regular(&dir, Path::new(name)) else {
+            return issue(NoteUnreadable);
+        };
+        ensure!(
+            baseline::unchanged(expected, &fstat(&file)?),
+            "paired note changed before reading"
+        );
+        let mut bytes = Vec::new();
+        let read = (&file)
+            .take(storage::NOTE_LIMIT + 1)
+            .read_to_end(&mut bytes);
+        ensure!(
+            baseline::unchanged(expected, &fstat(&file)?),
+            "paired note changed during reading"
+        );
+        if read.is_err() {
+            return issue(NoteUnreadable);
+        }
+        ensure!(
+            bytes.len() as i64 == expected.st_size,
+            "paired note size changed during reading"
+        );
+        match String::from_utf8(bytes) {
+            Ok(body) if !body.contains('\0') => Ok(Ok(body)),
+            _ => issue(NoteNotText),
+        }
+    }
+}
+
+// Pairing is local to one directory. A filing operation need not open unrelated subtrees.
+pub(crate) fn direct_files(
+    dir: &File,
+    prefix: &str,
+    archive_root: bool,
+) -> Result<Vec<(String, bool)>> {
+    Ok(scan(
+        Dir::read_from(dir)?,
+        prefix.into(),
+        |_, _| {},
+        Scan::Direct(archive_root),
+    )?
+    .into_iter()
+    .map(|(path, stat)| (path, is_regular(&stat)))
+    .collect())
+}
+
+fn is_regular(stat: &Stat) -> bool {
+    FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+}
+
+enum Scan<'a> {
+    Legacy,
+    Strict(&'a mut BTreeMap<String, Stat>),
+    Direct(bool),
+    Checked(&'a mut WalkChecks),
+}
+
 fn scan(
     dir: Dir,
     root: String,
     mut opened: impl FnMut(&str, BorrowedFd<'_>),
-    mut strict: Option<&mut BTreeMap<String, rustix::fs::Stat>>,
-) -> Result<Vec<(String, rustix::fs::Stat)>> {
+    mut mode: Scan<'_>,
+) -> Result<Vec<(String, Stat)>> {
     let mut paths = Vec::new();
-    let mut stack = vec![(dir, root)];
-    while let Some((dir, prefix)) = stack.last_mut() {
+    let mut root_view = None;
+    if let Scan::Checked(checks) = &mut mode {
+        root_view = Some(checks.record_dir(root.clone(), fstat(dir.fd()?)?));
+    }
+    let mut stack = vec![(dir, root, root_view)];
+    while let Some((dir, prefix, view)) = stack.last_mut() {
         let Some(entry) = dir.read().transpose()? else {
-            let (child, path) = stack.pop().unwrap();
-            if let Some((parent, _)) = stack.last() {
-                let name = path.rsplit('/').next().unwrap();
-                verify_directory(parent.fd()?, name, child.fd()?)?;
+            let (child, path, _) = stack.pop().unwrap();
+            if let Some((parent, _, _)) = stack.last() {
+                verify_directory(parent.fd()?, path.rsplit('/').next().unwrap(), child.fd()?)?;
             }
             continue;
         };
         let name = entry.file_name();
-        if matches!(name.to_bytes(), b"." | b"..") {
+        // The archive-root marker has its own binding recheck.
+        if matches!(name.to_bytes(), b"." | b"..")
+            || ((*view == Some(0) || matches!(mode, Scan::Direct(true)))
+                && name.to_bytes() == b".milton-id")
+        {
             continue;
         }
         let stat = statat(dir.fd()?, name, AtFlags::SYMLINK_NOFOLLOW)
             .with_context(|| format!("cannot inspect {name:?} in {prefix:?}"))?;
         let kind = FileType::from_raw_mode(stat.st_mode);
-        if !matches!(kind, FileType::RegularFile | FileType::Directory) {
-            ensure!(strict.is_none(), "unsupported archive entry");
+        let regular_or_dir = matches!(kind, FileType::RegularFile | FileType::Directory);
+        if let Scan::Checked(checks) = &mut mode {
+            let view = view.unwrap();
+            checks.dirs[view]
+                .entries
+                .push((OsStr::from_bytes(name.to_bytes()).into(), stat));
+        }
+        if matches!(mode, Scan::Checked(_) | Scan::Direct(_))
+            && kind == FileType::RegularFile
+            && (name.to_bytes() == b".DS_Store" || name.to_bytes().starts_with(b"._"))
+        {
+            continue;
+        }
+        if matches!(mode, Scan::Checked(_) | Scan::Direct(_))
+            && kind != FileType::RegularFile
+            && let Ok(note) = name.to_str()
+            && note.ends_with(".md")
+        {
+            paths.push((format!("{prefix}/{note}"), stat));
+        }
+        if let Scan::Checked(checks) = &mut mode {
+            let reason = if !regular_or_dir {
+                Some(ArchiveIssueReason::LinkOrSpecialFile)
+            } else if name.to_str().is_err() {
+                Some(ArchiveIssueReason::NameNotUtf8)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                let name = name.to_str().map_or_else(
+                    |_| format!("{:?}", OsStr::from_bytes(name.to_bytes())),
+                    str::to_owned,
+                );
+                checks.issues.push(ArchiveIssue {
+                    path: format!("{prefix}/{name}"),
+                    reason,
+                });
+                continue;
+            }
+        }
+        if !regular_or_dir {
+            ensure!(
+                !matches!(mode, Scan::Strict(_)),
+                "unsupported archive entry"
+            );
+            continue;
+        }
+        if kind == FileType::Directory && matches!(mode, Scan::Direct(_)) {
             continue;
         }
         let name = name.to_str().context("archive name is not UTF-8")?;
         let path = format!("{prefix}/{name}");
-        if let Some(entries) = &mut strict {
+        if let Scan::Strict(entries) = &mut mode {
             ensure!(
                 entries.insert(path.clone(), stat).is_none(),
                 "duplicate archive entry"
@@ -206,10 +499,42 @@ fn scan(
         if kind == FileType::RegularFile {
             paths.push((path, stat));
         } else {
-            let child = openat(dir.fd()?, name, DIRECTORY, Mode::empty())
-                .with_context(|| format!("cannot open {path:?}"))?;
+            let checked = matches!(mode, Scan::Checked(_));
+            let child = openat(dir.fd()?, name, DIRECTORY, Mode::empty()).and_then(|fd| {
+                if checked {
+                    accessat(
+                        &fd,
+                        ".",
+                        Access::READ_OK | Access::EXEC_OK,
+                        AtFlags::EACCESS,
+                    )?;
+                }
+                Ok(fd)
+            });
+            let child = match child {
+                Err(Errno::ACCESS | Errno::PERM) if let Scan::Checked(checks) = &mut mode => {
+                    checks.issues.push(ArchiveIssue {
+                        path,
+                        reason: ArchiveIssueReason::DirectoryUnreadable,
+                    });
+                    continue;
+                }
+                other => other.with_context(|| format!("cannot open {path:?}"))?,
+            };
+            let view = if let Scan::Checked(checks) = &mut mode {
+                ensure!(
+                    baseline::unchanged(&stat, &fstat(&child)?),
+                    "archive directory changed before traversal"
+                );
+                let view = checks.record_dir(path.clone(), stat);
+                #[cfg(test)]
+                crate::index::tests::checkpoint("refresh_walk");
+                Some(view)
+            } else {
+                None
+            };
             opened(&path, child.as_fd());
-            stack.push((Dir::new(child)?, path));
+            stack.push((Dir::new(child)?, path, view));
         }
     }
     Ok(paths)

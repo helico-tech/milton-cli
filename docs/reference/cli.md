@@ -19,7 +19,7 @@ Commands:
   work      Track administrative work and inspect its history
   reply     Draft, approve and verify replies without sending mail
   rule      Evaluate owner-written filing rules without changing anything
-  storage   Check existing storage without changing it
+  storage   Preview or set up an existing archive, or verify its storage
   init      Create milton.toml in an existing directory without overwriting it
   status    Read and validate a workspace without changing it
   help      Print this message or the help of the given subcommand(s)
@@ -35,13 +35,13 @@ Options:
 ```text
 Capture a JSON integrity baseline for a quiescent synthetic archive
 
-Usage: milton baseline [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> <WORKSPACE>
+Usage: milton baseline [OPTIONS] <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
+      --binding <TRUSTED_EXTERNAL_FILE>  Override the binding found by storage setup
       --json                             Print machine-readable results to stdout
   -h, --help                             Print help
 ```
@@ -51,13 +51,13 @@ Options:
 ```text
 Compare a protected baseline with a verified synthetic archive without writing
 
-Usage: milton doctor [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --baseline <TRUSTED_EXTERNAL_FILE> <WORKSPACE>
+Usage: milton doctor [OPTIONS] --baseline <TRUSTED_EXTERNAL_FILE> <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
+      --binding <TRUSTED_EXTERNAL_FILE>   Override the binding found by storage setup
       --baseline <TRUSTED_EXTERNAL_FILE>
       --json                              Print machine-readable results to stdout
   -h, --help                              Print help
@@ -105,7 +105,7 @@ Commands:
   init             Create a complete index store in an empty private state directory
   status           Check an existing store without changing it
   recover          Resolve an interrupted database commit and verify the store
-  refresh          Publish archive paths, paired Markdown and current file observations
+  refresh          Publish available archive paths and text, and report entries that could not be used
   read             Read PDF, JPEG, PNG and TIFF text from the last refresh
   text             Show retained text for a path from search or relative to the archive
   inspect          Inspect published locations and explicit document assertions
@@ -124,14 +124,14 @@ Options:
 ```text
 Create a complete index store in an empty private state directory
 
-Usage: milton index init [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+Usage: milton index init [OPTIONS] <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -141,14 +141,14 @@ Options:
 ```text
 Check an existing store without changing it
 
-Usage: milton index status [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+Usage: milton index status [OPTIONS] <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -158,14 +158,14 @@ Options:
 ```text
 Resolve an interrupted database commit and verify the store
 
-Usage: milton index recover [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+Usage: milton index recover [OPTIONS] <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -173,16 +173,16 @@ Options:
 ## `milton index refresh --help`
 
 ```text
-Publish archive paths, paired Markdown and current file observations
+Publish available archive paths and text, and report entries that could not be used
 
-Usage: milton index refresh [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+Usage: milton index refresh [OPTIONS] <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -192,14 +192,14 @@ Options:
 ```text
 Read PDF, JPEG, PNG and TIFF text from the last refresh
 
-Usage: milton index read [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+Usage: milton index read [OPTIONS] <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --retry                               Try previously failed files again
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
@@ -210,15 +210,15 @@ Options:
 ```text
 Show retained text for a path from search or relative to the archive
 
-Usage: milton index text [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <ARCHIVE_PATH>
+Usage: milton index text [OPTIONS] <WORKSPACE> <ARCHIVE_PATH>
 
 Arguments:
   <WORKSPACE>
   <ARCHIVE_PATH>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -228,14 +228,14 @@ Options:
 ```text
 Inspect published locations and explicit document assertions
 
-Usage: milton index inspect [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+Usage: milton index inspect [OPTIONS] <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -245,16 +245,16 @@ Options:
 ```text
 Assert one document with one or more explicitly selected forms
 
-Usage: milton index assert-document [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --generation <GENERATION> <WORKSPACE>
+Usage: milton index assert-document [OPTIONS] --generation <GENERATION> <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>
-
+          Override the binding found by storage setup
       --state <PRIVATE_EXTERNAL_DIRECTORY>
-
+          Override the private state found by storage setup
       --generation <GENERATION>
           Published generation from index inspect
       --representation <ID,...>
@@ -270,14 +270,14 @@ Options:
 ```text
 Rebuild search terms from the last refresh without rescanning the archive
 
-Usage: milton index rebuild [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+Usage: milton index rebuild [OPTIONS] <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -287,15 +287,15 @@ Options:
 ```text
 Search the last refresh without changing it
 
-Usage: milton index search [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <QUERY>
+Usage: milton index search [OPTIONS] <WORKSPACE> <QUERY>
 
 Arguments:
   <WORKSPACE>
   <QUERY>      Words in this order. A number of four or more characters is found with or without spaces and punctuation
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -327,7 +327,7 @@ Suggest a category from document text or a paired note, and record a plan.
 
 Run `milton index read` first for PDFs and supported images.
 
-Usage: milton filing plan [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --generation <GENERATION> --occurrence <OCCURRENCE> --rule <RULE_LUA> --category <CATEGORIES> <WORKSPACE>
+Usage: milton filing plan [OPTIONS] --generation <GENERATION> --occurrence <OCCURRENCE> --rule <RULE_LUA> --category <CATEGORIES> <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
@@ -335,10 +335,10 @@ Arguments:
 
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>
-
+          Override the binding found by storage setup
 
       --state <PRIVATE_EXTERNAL_DIRECTORY>
-
+          Override the private state found by storage setup
 
       --generation <GENERATION>
           Current generation from index inspect
@@ -364,14 +364,14 @@ Options:
 ```text
 Explicitly approve one exact plan after checking it is still current
 
-Usage: milton filing approve [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --plan <PLAN> <WORKSPACE>
+Usage: milton filing approve [OPTIONS] --plan <PLAN> <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --plan <PLAN>                         Plan ID from filing plan or filing list
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
@@ -382,14 +382,14 @@ Options:
 ```text
 Apply or continue applying an approved plan without replacing files
 
-Usage: milton filing apply [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --plan <PLAN> <WORKSPACE>
+Usage: milton filing apply [OPTIONS] --plan <PLAN> <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --plan <PLAN>                         Plan ID from filing plan or filing list
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
@@ -400,14 +400,14 @@ Options:
 ```text
 Undo or continue undoing a plan without replacing files
 
-Usage: milton filing undo [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --plan <PLAN> <WORKSPACE>
+Usage: milton filing undo [OPTIONS] --plan <PLAN> <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --plan <PLAN>                         Plan ID from filing plan or filing list
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
@@ -418,14 +418,14 @@ Options:
 ```text
 List plans and their state in recording order without reading document files
 
-Usage: milton filing list [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+Usage: milton filing list [OPTIONS] <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -470,14 +470,14 @@ Options:
 ```text
 Archive one local EML file or finish an interrupted import
 
-Usage: milton mail import [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --file <FILE.EML> <WORKSPACE>
+Usage: milton mail import [OPTIONS] --file <FILE.EML> <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --file <FILE.EML>                     Single-link EML file outside the archive
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
@@ -488,16 +488,16 @@ Options:
 ```text
 Fetch and import one page of synthetic mail using Himalaya v3.0.0
 
-Usage: milton mail fetch [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --program <PROGRAM> --config <CONFIG> --account <ACCOUNT> <WORKSPACE>
+Usage: milton mail fetch [OPTIONS] --program <PROGRAM> --config <CONFIG> --account <ACCOUNT> <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>
-
+          Override the binding found by storage setup
       --state <PRIVATE_EXTERNAL_DIRECTORY>
-
+          Override the private state found by storage setup
       --program <PROGRAM>
           Absolute path to an owner-trusted Himalaya executable
       --config <CONFIG>
@@ -521,14 +521,14 @@ Options:
 ```text
 List message records and the source of each attachment
 
-Usage: milton mail list [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+Usage: milton mail list [OPTIONS] <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -538,14 +538,14 @@ Options:
 ```text
 Cancel an interrupted mail import that has not been published
 
-Usage: milton mail cancel [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+Usage: milton mail cancel [OPTIONS] <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -579,14 +579,14 @@ Options:
 ```text
 Record a new open item and print its number
 
-Usage: milton work add [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --kind <KIND> --title <TITLE> <WORKSPACE>
+Usage: milton work add [OPTIONS] --kind <KIND> --title <TITLE> <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --kind <KIND>                         Task, expectation or obligation (use lowercase)
       --title <TITLE>
       --party <PARTY>                       Required for an expectation or obligation
@@ -601,14 +601,14 @@ Options:
 ```text
 List open items, earliest due first, followed by undated items
 
-Usage: milton work list [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+Usage: milton work list [OPTIONS] <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --all                                 Include done and dropped items
       --case <CASE>                         Include only items in this case
       --json                                Print machine-readable results to stdout
@@ -620,15 +620,15 @@ Options:
 ```text
 Show the item's history, linked evidence and imported source messages
 
-Usage: milton work show [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+Usage: milton work show [OPTIONS] <WORKSPACE> <NUMBER>
 
 Arguments:
   <WORKSPACE>
   <NUMBER>     Number from work add or work list
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -638,7 +638,7 @@ Options:
 ```text
 Link the current bytes of one archive file
 
-Usage: milton work link [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --file <FILE> <WORKSPACE> <NUMBER>
+Usage: milton work link [OPTIONS] --file <FILE> <WORKSPACE> <NUMBER>
 
 Arguments:
   <WORKSPACE>
@@ -646,9 +646,9 @@ Arguments:
 
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>
-
+          Override the binding found by storage setup
       --state <PRIVATE_EXTERNAL_DIRECTORY>
-
+          Override the private state found by storage setup
       --file <FILE>
           File path from the archive root, without the archive folder name
       --json
@@ -662,7 +662,7 @@ Options:
 ```text
 Remove an evidence link by current file bytes or recorded SHA-256
 
-Usage: milton work unlink [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+Usage: milton work unlink [OPTIONS] <WORKSPACE> <NUMBER>
 
 Arguments:
   <WORKSPACE>
@@ -670,9 +670,9 @@ Arguments:
 
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>
-
+          Override the binding found by storage setup
       --state <PRIVATE_EXTERNAL_DIRECTORY>
-
+          Override the private state found by storage setup
       --file <FILE>
           File path from the archive root, without the archive folder name
       --sha256 <SHA256>
@@ -688,15 +688,15 @@ Options:
 ```text
 Edit the title, party, case or due date of an item
 
-Usage: milton work edit [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+Usage: milton work edit [OPTIONS] <WORKSPACE> <NUMBER>
 
 Arguments:
   <WORKSPACE>
   <NUMBER>     Number from work add or work list
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --title <TITLE>
       --party <PARTY>
       --clear-party
@@ -713,15 +713,15 @@ Options:
 ```text
 Mark an item done
 
-Usage: milton work done [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+Usage: milton work done [OPTIONS] <WORKSPACE> <NUMBER>
 
 Arguments:
   <WORKSPACE>
   <NUMBER>     Number from work add or work list
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --note <NOTE>
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
@@ -732,15 +732,15 @@ Options:
 ```text
 Drop an item without deleting it
 
-Usage: milton work drop [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+Usage: milton work drop [OPTIONS] <WORKSPACE> <NUMBER>
 
 Arguments:
   <WORKSPACE>
   <NUMBER>     Number from work add or work list
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --note <NOTE>
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
@@ -751,15 +751,15 @@ Options:
 ```text
 Return an item to the open list
 
-Usage: milton work reopen [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+Usage: milton work reopen [OPTIONS] <WORKSPACE> <NUMBER>
 
 Arguments:
   <WORKSPACE>
   <NUMBER>     Number from work add or work list
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --note <NOTE>
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
@@ -790,7 +790,7 @@ Options:
 ```text
 Record an immutable proposed reply for a work item
 
-Usage: milton reply draft [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --to <TO> --subject <SUBJECT> --text <TEXT> <WORKSPACE> <WORK_NUMBER>
+Usage: milton reply draft [OPTIONS] --to <TO> --subject <SUBJECT> --text <TEXT> <WORKSPACE> <WORK_NUMBER>
 
 Arguments:
   <WORKSPACE>
@@ -798,9 +798,9 @@ Arguments:
 
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>
-
+          Override the binding found by storage setup
       --state <PRIVATE_EXTERNAL_DIRECTORY>
-
+          Override the private state found by storage setup
       --to <TO>
           Recipient address (repeat for additional addresses)
       --subject <SUBJECT>
@@ -820,15 +820,15 @@ Options:
 ```text
 Show the exact proposed reply and any approval and sent evidence
 
-Usage: milton reply show [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+Usage: milton reply show [OPTIONS] <WORKSPACE> <NUMBER>
 
 Arguments:
   <WORKSPACE>
   <NUMBER>     Reply number from reply draft or reply list
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -838,15 +838,15 @@ Options:
 ```text
 Approve the newest draft after rechecking its documents; do not send it
 
-Usage: milton reply approve [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE> <NUMBER>
+Usage: milton reply approve [OPTIONS] <WORKSPACE> <NUMBER>
 
 Arguments:
   <WORKSPACE>
   <NUMBER>     Reply number from reply draft or reply list
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
-      --state <PRIVATE_EXTERNAL_DIRECTORY>
+      --binding <TRUSTED_EXTERNAL_FILE>     Override the binding found by storage setup
+      --state <PRIVATE_EXTERNAL_DIRECTORY>  Override the private state found by storage setup
       --json                                Print machine-readable results to stdout
   -h, --help                                Print help
 ```
@@ -856,7 +856,7 @@ Options:
 ```text
 Record a matching imported message as sent evidence
 
-Usage: milton reply sent [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> --message <MESSAGE> <WORKSPACE> <NUMBER>
+Usage: milton reply sent [OPTIONS] --message <MESSAGE> <WORKSPACE> <NUMBER>
 
 Arguments:
   <WORKSPACE>
@@ -864,9 +864,9 @@ Arguments:
 
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>
-
+          Override the binding found by storage setup
       --state <PRIVATE_EXTERNAL_DIRECTORY>
-
+          Override the private state found by storage setup
       --message <MESSAGE>
           Completed import folder from mail list, or its archive-relative message.eml path
       --json
@@ -880,16 +880,16 @@ Options:
 ```text
 List replies and their states in recording order
 
-Usage: milton reply list [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> --state <PRIVATE_EXTERNAL_DIRECTORY> <WORKSPACE>
+Usage: milton reply list [OPTIONS] <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
       --binding <TRUSTED_EXTERNAL_FILE>
-
+          Override the binding found by storage setup
       --state <PRIVATE_EXTERNAL_DIRECTORY>
-
+          Override the private state found by storage setup
       --find <FIND>
           Find text in recipients, subjects, bodies or document paths (case-insensitive)
       --json
@@ -947,11 +947,12 @@ Options:
 ## `milton storage --help`
 
 ```text
-Check existing storage without changing it
+Preview or set up an existing archive, or verify its storage
 
 Usage: milton storage [OPTIONS] <COMMAND>
 
 Commands:
+  setup   Inspect an existing archive folder without opening documents or writing anything
   verify  Verify a workspace and its archive against a trusted external binding
   help    Print this message or the help of the given subcommand(s)
 
@@ -960,18 +961,34 @@ Options:
   -h, --help  Print help
 ```
 
+## `milton storage setup --help`
+
+```text
+Inspect an existing archive folder without opening documents or writing anything
+
+Usage: milton storage setup [OPTIONS] <ARCHIVE>
+
+Arguments:
+  <ARCHIVE>
+
+Options:
+      --apply  Create enrollment files and initialize the private index without replacing anything
+      --json   Print machine-readable results to stdout
+  -h, --help   Print help
+```
+
 ## `milton storage verify --help`
 
 ```text
 Verify a workspace and its archive against a trusted external binding
 
-Usage: milton storage verify [OPTIONS] --binding <TRUSTED_EXTERNAL_FILE> <WORKSPACE>
+Usage: milton storage verify [OPTIONS] <WORKSPACE>
 
 Arguments:
   <WORKSPACE>
 
 Options:
-      --binding <TRUSTED_EXTERNAL_FILE>
+      --binding <TRUSTED_EXTERNAL_FILE>  Override the binding found by storage setup
       --json                             Print machine-readable results to stdout
   -h, --help                             Print help
 ```

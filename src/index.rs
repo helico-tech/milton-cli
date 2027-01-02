@@ -1,4 +1,7 @@
-use crate::storage::{self, DirectoryLock, VerificationError};
+use crate::{
+    inventory::{ArchiveIssue, ArchiveIssueReason, ArchiveWalk, archive_walk},
+    storage::{self, DirectoryLock, VerificationError},
+};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -25,6 +28,24 @@ pub mod work;
 #[derive(Debug, Serialize)]
 pub struct IndexStatus {
     pub schema_version: u32,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub issue_count: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<ArchiveIssue>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
+}
+
+impl IndexStatus {
+    fn ready() -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            issue_count: 0,
+            issues: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -192,7 +213,9 @@ impl std::fmt::Display for IndexError {
                 write!(f, "This index was made by {other} development version of Milton. Create a new index with `milton index init` in a separate empty state directory.")
             }
             Self::NotRefreshed => f.write_str("Run `milton index refresh` first."),
+            Self::Source => f.write_str("The archive could not be read completely, or something in it changed meanwhile. Check the drive and run the command again. The last published index is unchanged."),
             Self::Rule(error) => error.fmt(f),
+            Self::Verification(error) => error.fmt(f),
             Self::StalePlan => f.write_str("Filing plan is stale. Review a new plan."),
             Self::DocumentChanged => {
                 f.write_str("The document is missing, changed or not a plain file pair.")
@@ -312,7 +335,7 @@ fn open(path: &Path, mode: OpenFlags) -> Result<Connection> {
     Ok(db)
 }
 
-fn private(file: &File) -> Result<()> {
+pub(crate) fn private(file: &File) -> Result<()> {
     let meta = file.metadata()?;
     if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o077 != 0 {
         return Err(IndexError::State);
@@ -341,7 +364,7 @@ fn guard(
     #[cfg(test)]
     tests::checkpoint("verified");
     // Acquire separately so a busy state directory releases the workspace lock.
-    let root = DirectoryLock::acquire(first.workspace, writer)?;
+    let root = DirectoryLock::acquire(first.workspace.try_clone()?, writer)?;
     let parent = DirectoryLock::acquire(parent, writer)?;
     let current = storage::verified(workspace, binding).map_err(IndexError::Verification)?;
     let locked = parent.dir.metadata()?;
@@ -349,7 +372,7 @@ fn guard(
         .ok_or(IndexError::State)?
         .metadata()?;
     private(&parent.dir)?;
-    if current.bytes != first.bytes
+    if !first.same_session(&current)
         || (locked.dev(), locked.ino()) != (observed.dev(), observed.ino())
     {
         return Err(IndexError::State);
@@ -374,6 +397,11 @@ pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inde
             _ => error,
         });
     }
+    create_index(state, &parent.dir, &verified.bytes)
+}
+
+// Setup builds a store in its own new directory before publishing the archive marker.
+pub(crate) fn create_index(state: &Path, parent: &File, binding: &[u8; 72]) -> Result<IndexStatus> {
     let mut witness = [0; 32];
     getrandom::fill(&mut witness).map_err(|_| IndexError::State)?;
     let mut file = OpenOptions::new()
@@ -383,7 +411,7 @@ pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inde
         .open(state.join("witness"))?;
     file.write_all(&witness)?;
     file.sync_all()?;
-    parent.dir.sync_all()?;
+    parent.sync_all()?;
     #[cfg(test)]
     tests::checkpoint("witness");
     DirBuilder::new().mode(0o700).create(state.join("index"))?;
@@ -398,7 +426,7 @@ pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inde
     tx.execute_batch(SCHEMA)?;
     tx.execute(
         "INSERT INTO ownership VALUES (1, ?)",
-        [owner(&verified.bytes, &witness)],
+        [owner(binding, &witness)],
     )?;
     tx.execute("INSERT INTO publication(id, published) VALUES (1, 0)", [])?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -409,10 +437,8 @@ pub fn init_index(workspace: &Path, binding: &Path, state: &Path) -> Result<Inde
     }
     tx.commit()?;
     File::open(state.join("index"))?.sync_all()?;
-    parent.dir.sync_all()?;
-    Ok(IndexStatus {
-        schema_version: SCHEMA_VERSION,
-    })
+    parent.sync_all()?;
+    Ok(IndexStatus::ready())
 }
 
 // Require exact directory entries, even on a case-insensitive filesystem.
@@ -444,7 +470,20 @@ struct StoreFiles {
     journal: bool,
 }
 
+impl StoreFiles {
+    fn version(&mut self, recover: bool) -> Result<Option<u32>> {
+        let version = store_version(&mut self.store, self.journal)?;
+        if self.journal && !recover {
+            return Err(IndexError::InterruptedCommit);
+        }
+        Ok(version)
+    }
+}
+
 fn store_files(state: &Path, parent: &File) -> Result<StoreFiles> {
+    if fs::read_dir(state)?.next().is_none() {
+        return Err(IndexError::Empty);
+    }
     contents(state, &["index", "witness"])?;
     let mut witness = [0; 32];
     let mut file = existing(parent, "witness")?;
@@ -482,12 +521,28 @@ fn store_files(state: &Path, parent: &File) -> Result<StoreFiles> {
 
 /// Verify an existing index without creating, upgrading or recovering it.
 pub fn index_status(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
-    with_checked_store(workspace, binding, state, StoreMode::Status, |_, _, _| {
-        Ok(IndexStatus {
-            schema_version: SCHEMA_VERSION,
-        })
-    })
-    .map(|(value, _)| value)
+    let (_root, parent, verified) = storage::wait_for_lock(
+        storage::LOCK_WAIT,
+        || guard(workspace, binding, state, false),
+        |error| matches!(error, IndexError::Busy),
+    )?;
+    check_index(state, &parent.dir, &verified.bytes)
+}
+
+// Setup already holds the workspace guard, including when restoring a missing archive marker.
+pub(crate) fn check_setup_index(state: &Path, verified: &storage::Verified) -> Result<IndexStatus> {
+    let dir = storage::directory(state, Some(&verified.workspace)).ok_or(IndexError::State)?;
+    private(&dir)?;
+    let lock = DirectoryLock::acquire(dir, false)?;
+    check_index(state, &lock.dir, &verified.bytes)
+}
+
+fn check_index(state: &Path, parent: &File, binding: &[u8; 72]) -> Result<IndexStatus> {
+    let mut files = store_files(state, parent)?;
+    let version = files.version(false)?.ok_or(IndexError::Database)?;
+    let db = open(&state.join(STORE), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    validate_store(&db, version, owner(binding, &files.witness))?;
+    Ok(IndexStatus::ready())
 }
 
 /// Explicitly resolve a leftover rollback journal through SQLite, then verify the store.
@@ -522,7 +577,6 @@ fn with_store<T>(
 
 #[derive(PartialEq, Eq)]
 enum StoreMode {
-    Status,
     Read,
     Write,
     Refresh,
@@ -557,7 +611,7 @@ fn use_checked_store<T>(
     mut session: Option<&mut Option<StoreSession>>,
     operation: impl FnOnce(&mut Connection, &storage::Verified, &dyn Fn() -> Result<()>) -> Result<T>,
 ) -> Result<(T, bool)> {
-    let read_only = matches!(mode, StoreMode::Read | StoreMode::Status);
+    let read_only = mode == StoreMode::Read;
     let wait = if mode == StoreMode::DocumentSave {
         Duration::from_secs(60)
     } else {
@@ -568,19 +622,14 @@ fn use_checked_store<T>(
         || guard(workspace, binding, state, !read_only),
         |error| matches!(error, IndexError::Busy),
     )?;
-    if fs::read_dir(state)?.next().is_none() {
-        return Err(IndexError::Empty);
-    }
+    let mut files = store_files(state, &parent.dir)?;
+    let version = files.version(mode == StoreMode::Recover)?;
     let StoreFiles {
         dir,
-        mut store,
+        store,
         witness,
         journal,
-    } = store_files(state, &parent.dir)?;
-    let version = store_version(&mut store, journal)?;
-    if journal && mode != StoreMode::Recover {
-        return Err(IndexError::InterruptedCommit);
-    }
+    } = files;
     // Recovery always opens for writing: SQLite checks no CHECK constraints when read-only.
     let flags = if read_only {
         OpenFlags::SQLITE_OPEN_READ_ONLY
@@ -626,8 +675,7 @@ fn use_checked_store<T>(
         let mut token = [0; 32];
         let mut witness_file = existing(&current, "witness")?;
         witness_file.read_exact(&mut token)?;
-        if fresh.bytes != verified.bytes
-            || fresh.root != verified.root
+        if !verified.same_session(&fresh)
             || token != witness
             || witness_file.metadata()?.len() != 32
         {
@@ -774,10 +822,10 @@ pub fn refresh_index(workspace: &Path, binding: &Path, state: &Path) -> Result<I
         StoreMode::Refresh,
         |db, verified, _| {
             require_no_unfinished(db)?;
-            let files =
-                crate::inventory::verified_files(verified, None).map_err(|_| IndexError::Source)?;
+            let walk =
+                archive_walk(&verified.archive, &verified.root).map_err(|_| IndexError::Source)?;
             let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            publish_snapshot(tx, workspace, binding, verified, files)
+            publish_snapshot(tx, workspace, binding, verified, walk)
         },
     )
     .map(|(value, _)| value)
@@ -788,13 +836,9 @@ fn publish_snapshot(
     workspace: &Path,
     binding: &Path,
     verified: &storage::Verified,
-    files: Vec<(String, rustix::fs::Stat)>,
+    mut walk: ArchiveWalk,
 ) -> Result<IndexStatus> {
-    let files: std::collections::BTreeMap<_, _> = files
-        .into_iter()
-        .filter(|(path, _)| !document_text::companion(path))
-        .collect();
-    let inventory = crate::inventory::pair_sidecars(files.keys().cloned().collect());
+    let mut issues = std::mem::take(&mut walk.issues);
     tx.execute_batch("INSERT OR REPLACE INTO publication(id) VALUES(1); DELETE FROM snapshot;")?;
     {
         let mut record =
@@ -804,51 +848,70 @@ fn publish_snapshot(
                 SELECT row_id, ?, ? FROM occurrences WHERE path=?",
         )?;
         let mut observe = tx.prepare(document_text::REFRESH_PATH)?;
-        for file in inventory.documents {
+        for file in &walk.inventory.documents {
             record.execute([&file.path])?;
-            let body = match &file.sidecar {
-                Some(path) => verified.read_sidecar(path).ok_or(IndexError::Source)?,
-                None => String::new(),
-            };
-            save.execute((file.sidecar, body, &file.path))?;
-            let stamp = document_text::Stamp::from(files[&file.path]);
+            let mut body = String::new();
+            if let Some(path) = &file.sidecar {
+                match walk
+                    .note(&verified.archive, path, true)
+                    .map_err(|_| IndexError::Source)?
+                {
+                    Ok(text) => body = text,
+                    Err(issue) => issues.push(issue),
+                }
+            }
+            // Retain the paired path even when its text cannot be indexed. Filing must check it.
+            save.execute((&file.sidecar, body, &file.path))?;
+            let stamp = document_text::Stamp::from(walk.files[&file.path]);
             observe.execute((stamp.size, stamp.time_inode, &file.path))?;
         }
     }
+    let unobserved: Vec<_> = issues
+        .iter()
+        .filter(|i| i.reason == ArchiveIssueReason::DirectoryUnreadable)
+        .map(|i| i.path.as_str())
+        .collect();
+    let unobserved = serde_json::to_string(&unobserved).map_err(|_| IndexError::Database)?;
+    // Retain text links under unobserved folders, but do not publish their paths in this snapshot.
     tx.execute(
-        "DELETE FROM document_paths WHERE row_id NOT IN (SELECT row_id FROM snapshot)",
-        [],
+        "DELETE FROM document_paths WHERE row_id NOT IN (SELECT row_id FROM snapshot)
+         AND NOT EXISTS (SELECT 1 FROM occurrences o JOIN json_each(?) folder
+                         WHERE o.row_id=document_paths.row_id AND instr(o.path, folder.value || '/')=1)",
+        [unobserved],
     )?;
-    publish_terms(tx, workspace, binding, verified, false)
+    build_terms(&tx, false)?;
+    commit_with_recheck(tx, workspace, binding, verified, || {
+        walk.recheck(&verified.archive)
+            .map_err(|_| IndexError::Source)
+    })?;
+    crate::inventory::sort_issues(&mut issues);
+    Ok(IndexStatus {
+        issue_count: issues.len(),
+        issues,
+        ..IndexStatus::ready()
+    })
 }
 
 /// Rebuild only search terms from the last successful refresh.
 pub fn rebuild_index(workspace: &Path, binding: &Path, state: &Path) -> Result<IndexStatus> {
     with_store(workspace, binding, state, true, |db, verified| {
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        publish_terms(tx, workspace, binding, verified, true)
+        build_terms(&tx, true)?;
+        commit_verified(tx, workspace, binding, verified)?;
+        Ok(IndexStatus::ready())
     })
 }
 
-fn publish_terms(
-    tx: rusqlite::Transaction<'_>,
-    workspace: &Path,
-    binding: &Path,
-    verified: &storage::Verified,
-    rebuild: bool,
-) -> Result<IndexStatus> {
-    tx.execute_batch(
+fn build_terms(db: &Connection, rebuild: bool) -> Result<()> {
+    db.execute_batch(
         "DELETE FROM terms;
          INSERT INTO terms(rowid, path, body)
          SELECT row_id, path, body FROM occurrences JOIN snapshot USING(row_id);",
     )?;
     if rebuild {
-        tx.execute_batch(document_text::REBUILD_TERMS)?;
+        db.execute_batch(document_text::REBUILD_TERMS)?;
     }
-    commit_verified(tx, workspace, binding, verified)?;
-    Ok(IndexStatus {
-        schema_version: SCHEMA_VERSION,
-    })
+    Ok(())
 }
 
 fn commit_verified(
@@ -857,13 +920,24 @@ fn commit_verified(
     binding: &Path,
     verified: &storage::Verified,
 ) -> Result<()> {
+    commit_with_recheck(tx, workspace, binding, verified, || Ok(()))
+}
+
+fn commit_with_recheck(
+    tx: rusqlite::Transaction<'_>,
+    workspace: &Path,
+    binding: &Path,
+    verified: &storage::Verified,
+    recheck: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     #[cfg(test)]
     {
         tx.cache_flush()?;
         tests::checkpoint("publish");
     }
+    recheck()?;
     let current = storage::verified(workspace, binding).map_err(IndexError::Verification)?;
-    if current.bytes != verified.bytes || current.root != verified.root {
+    if !verified.same_session(&current) {
         return Err(IndexError::State);
     }
     tx.commit()?;

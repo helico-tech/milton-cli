@@ -361,6 +361,40 @@ fn report(cmd: &mut Command) -> Value {
 }
 
 #[test]
+fn filing_refuses_an_unusable_paired_note_but_not_an_unreadable_subtree_elsewhere() {
+    let f = fixture();
+    let archive = f.workspace.join("archive");
+    let inaccessible = archive.join("unrelated");
+    fs::create_dir(&inaccessible).unwrap();
+    fs::write(inaccessible.join("extra.txt"), b"not part of this filing").unwrap();
+    fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o0)).unwrap();
+    let note = archive.join("nota.txt.md");
+    fs::write(&note, b"invalid\0text").unwrap();
+    let filing = Filing::new(f, "return 'invoice'");
+    reject(&mut filing.plan(), "document_changed", DOCUMENT_CHANGED);
+    fs::write(&note, b"notes").unwrap();
+    filing.f.success("refresh", &[]);
+    let filing = Filing::published(filing.f, "return 'invoice'");
+    let plan = report(&mut filing.plan());
+    report(&mut filing.approve(&plan));
+    assert_eq!(
+        report(&mut filing.for_plan("apply", &plan))["moves"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        report(&mut filing.for_plan("undo", &plan))["moves"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    fs::set_permissions(&inaccessible, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
 fn exact_plan_requires_an_explicit_id_to_approve() {
     let f = fixture();
     let w = &f.workspace;
@@ -826,7 +860,7 @@ fn destination_must_preserve_roles_and_never_adopt_foreign_notes() {
 }
 
 #[test]
-fn source_pairing_ignores_aliases_and_links_that_inventory_ignores() {
+fn source_pairing_ignores_aliases_but_refuses_a_link_at_the_exact_note_name() {
     for neighbour in ["a.txt.MD", "a.txt.md"] {
         let f = archive_with(&["a.txt"]);
         let path = f.workspace.join("archive").join(neighbour);
@@ -837,10 +871,14 @@ fn source_pairing_ignores_aliases_and_links_that_inventory_ignores() {
         }
         let before = snapshot(&f.workspace);
         let filing = Filing::new(f, "return 'invoice'");
-        let plan = report(&mut filing.plan());
-        assert_eq!(plan["original"]["from"], "a.txt");
-        assert!(plan["sidecar"].is_null());
-        report(&mut filing.approve(&plan));
+        if neighbour.ends_with(".MD") {
+            let plan = report(&mut filing.plan());
+            assert_eq!(plan["original"]["from"], "a.txt");
+            assert!(plan["sidecar"].is_null());
+            report(&mut filing.approve(&plan));
+        } else {
+            reject(&mut filing.plan(), "document_changed", DOCUMENT_CHANGED);
+        }
         assert_eq!(snapshot(&filing.f.workspace), before);
     }
 }
