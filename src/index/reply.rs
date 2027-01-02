@@ -100,7 +100,7 @@ pub struct ReplyMessage {
     pub unreadable_bcc: bool,
     pub date: Option<String>,
     pub text_check: ReplyTextCheck,
-    pub has_signature: bool,
+    pub signatures: Vec<mail::ReplySignature>,
     pub unapproved_inline_images: usize,
 }
 
@@ -564,7 +564,7 @@ fn compare(
         mut attachments,
         has_html,
         separate_html,
-        has_signature,
+        signatures,
     } = mail::reply_parts(&message, |body| {
         let body = normalized_text(body);
         if !body.is_empty() {
@@ -651,7 +651,7 @@ fn compare(
         unreadable_bcc,
         date,
         text_check,
-        has_signature,
+        signatures,
         unapproved_inline_images,
     })
 }

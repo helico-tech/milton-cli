@@ -169,13 +169,15 @@ pub(super) fn summary_line(out: &mut impl Write, reply: &ReplySummary) -> io::Re
     if let Some(count) = reply.unapproved_inline_images.filter(|&count| count > 0) {
         write!(out, " — inline images not approved: {count}")?;
     }
-    if reply.bcc_count > 0 || reply.unreadable_bcc {
+    if reply.bcc_count > 0 {
         write!(
             out,
             " — Bcc, not approved: {}{}",
             reply.bcc_count,
             unreadable_bcc(reply.unreadable_bcc)
         )?;
+    } else if reply.unreadable_bcc {
+        write!(out, " — Bcc, not approved: unreadable")?;
     }
     writeln!(out)
 }
@@ -265,8 +267,16 @@ fn detail(out: &mut impl Write, reply: ReplyReport) -> io::Result<()> {
             }
             writeln!(out)?;
         }
-        if msg.has_signature {
-            writeln!(out, "  Message has a signature that Milton did not check.")?;
+        for signature in msg.signatures {
+            writeln!(
+                out,
+                "  Signature: {} ({} bytes); Milton did not check it.",
+                signature
+                    .name
+                    .as_deref()
+                    .map_or_else(|| "unnamed".into(), path_text),
+                signature.size
+            )?;
         }
         if msg.subjects != [content.subject.as_str()] {
             writeln!(out, "  Approved subject: {}", path_text(&content.subject))?;

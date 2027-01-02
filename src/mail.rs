@@ -462,12 +462,18 @@ pub(crate) enum ReplyPartError {
     UnreadableText,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+pub struct ReplySignature {
+    pub name: Option<String>,
+    pub size: usize,
+}
+
 #[derive(Default)]
 pub(crate) struct ReplyParts<'a> {
     pub attachments: Vec<ReplyAttachment<'a>>,
     pub has_html: bool,
     pub separate_html: bool,
-    pub has_signature: bool,
+    pub signatures: Vec<ReplySignature>,
 }
 
 // Alternatives have a shared multipart/alternative ancestor but different immediate arms.
@@ -499,27 +505,32 @@ pub(crate) fn reply_parts<'a>(
     let mut reply = ReplyParts::default();
     let mut html = Vec::new();
     let mut plain_arms = BTreeSet::new();
-    for part in message.root().parts().filter(|part| !part.is_multipart()) {
-        if let Some(parent) = part.parent()
-            && parent.is_content_type("multipart", "signed")
-            && parent
-                .children()
-                .nth(1)
-                .is_some_and(|child| child.id() == part.id())
-            && parent
-                .content_type()
-                .and_then(|ct| ct.attribute("protocol"))
-                .and_then(|protocol| protocol.split_once('/'))
-                .is_some_and(|(ty, subtype)| part.is_content_type(ty, subtype))
-        {
-            reply.has_signature = true;
+    let mut opaque_end = 0;
+    for part in message.root().parts() {
+        if part.offset_header() < opaque_end {
+            continue;
+        }
+        let signature_slot = part.parent().is_some_and(|parent| {
+            parent.is_content_type("multipart", "signed")
+                && parent
+                    .children()
+                    .nth(1)
+                    .is_some_and(|child| child.id() == part.id())
+        });
+        if part.is_multipart() && !signature_slot {
             continue;
         }
         let is_html = part.is_content_type("text", "html");
         if is_html {
             html.push(part);
         }
-        let kind = separation(&part, false);
+        let kind = if signature_slot {
+            // Even a container in the signature slot is one attachment, not body content.
+            opaque_end = part.offset_end();
+            Separation::File
+        } else {
+            separation(&part, false)
+        };
         if matches!(kind, Separation::Embedded) {
             if part.in_text_body()
                 && (part.content_type().is_none() || part.is_content_type("text", "plain"))
@@ -539,14 +550,26 @@ pub(crate) fn reply_parts<'a>(
                 continue;
             }
         }
-        let bytes = decoded(&part, false).map_err(|_| ReplyPartError::Incomplete)?;
-        reply.attachments.push(ReplyAttachment {
-            name: part
-                .attachment_name()
-                .filter(|name| !name.trim().is_empty()),
-            bytes: MailBytes::of(&bytes),
-            inline: matches!(kind, Separation::InlineImage),
-        });
+        let name = part
+            .attachment_name()
+            .filter(|name| !name.trim().is_empty());
+        let bytes = decoded(&part, part.is_multipart()).map_err(|_| ReplyPartError::Incomplete)?;
+        if signature_slot
+            && ["pkcs7-signature", "x-pkcs7-signature", "pgp-signature"]
+                .iter()
+                .any(|ty| part.is_content_type("application", ty))
+        {
+            reply.signatures.push(ReplySignature {
+                name: name.map(str::to_owned),
+                size: bytes.len(),
+            });
+        } else {
+            reply.attachments.push(ReplyAttachment {
+                name,
+                bytes: MailBytes::of(&bytes),
+                inline: matches!(kind, Separation::InlineImage),
+            });
+        }
     }
     reply.separate_html = html
         .into_iter()

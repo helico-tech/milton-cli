@@ -132,7 +132,7 @@ fn exact_reply_moves_from_draft_through_approval_to_imported_evidence() {
     assert_eq!(sent["sent"]["subjects"], json!(["Re: Statements"]));
     assert_eq!(sent["sent"]["from"], json!(["owner@example.test"]));
     assert_eq!(sent["sent"]["bcc"], json!([]));
-    assert_eq!(sent["sent"]["has_signature"], false);
+    assert_eq!(sent["sent"]["signatures"], json!([]));
     assert_eq!(sent["sent"]["date"], "Fri, 1 Jan 2027 01:00:00 +0100");
     assert_eq!(sent["drafted_at"], proposed["drafted_at"]);
     assert_eq!(sent["approved_at"], approved["approved_at"]);
@@ -215,6 +215,17 @@ fn bcc_is_reported_but_does_not_count_as_an_approved_recipient() {
     );
     let sent = human(&f, "reply", "sent", &["2", "--message", &path]);
     assert!(sent.contains("Bcc, not approved: unreadable"), "{sent}");
+    for list in [
+        human(&f, "reply", "list", &[]),
+        human(&f, "work", "show", &["1"]),
+    ] {
+        assert!(
+            list.lines()
+                .any(|line| line.trim_start().starts_with("Reply #2")
+                    && line.ends_with("Bcc, not approved: unreadable")),
+            "{list}"
+        );
+    }
 }
 
 fn human(f: &Fixture, group: &str, action: &str, args: &[&str]) -> String {
@@ -456,19 +467,37 @@ fn approved_text_can_span_body_parts_on_either_side_of_a_document() {
 #[test]
 fn only_the_signature_part_of_signed_mail_is_exempt() {
     let f = fixture_with_work();
-    for (number, signature_type, filename) in [
-        ("1", "application/pkcs7-signature", "smime.p7s"),
-        ("2", "application/pgp-signature", "signature.asc"),
+    let mixed = message(TO, "plain", "Voici le relev=E9.\r\nMerci !", FILE);
+    let envelope = |protocol: &str| {
+        let header = format!(
+            "Content-Type: multipart/signed; boundary=sign{protocol}\r\n\r\n--sign\r\nContent-Type: multipart/mixed; boundary=parts\r\n\r\n"
+        );
+        mixed.replace(
+            "Content-Type: multipart/mixed; boundary=parts\r\n\r\n",
+            &header,
+        )
+    };
+    for (number, signature_type, protocol, filename) in [
+        (
+            "1",
+            "application/pkcs7-signature",
+            "; protocol=\"application/x-pkcs7-signature\"",
+            "smime.p7s",
+        ),
+        (
+            "2",
+            "application/x-pkcs7-signature",
+            "; protocol=\"application/pkcs7-signature\"",
+            "smime.p7s",
+        ),
+        ("3", "application/pgp-signature", "", "signature.asc"),
     ] {
         draft(&f, true);
         reply(&f, "approve", &[number]);
         let signature = format!(
-            "--sign\r\nContent-Type: {signature_type}\r\nContent-Disposition: attachment; filename={filename}\r\n\r\nsynthetic signature\r\n"
+            "--sign\r\nContent-Type: {signature_type}\r\nContent-Disposition: attachment; filename={filename}\r\nContent-Transfer-Encoding: base64\r\n\r\nc2lnbmF0dXJl\r\n"
         );
-        let raw = message(TO, "plain", "Voici le relev=E9.\r\nMerci !", FILE).replace(
-            "Content-Type: multipart/mixed; boundary=parts\r\n\r\n",
-            &format!("Content-Type: multipart/signed; boundary=sign; protocol=\"{signature_type}\"\r\n\r\n--sign\r\nContent-Type: multipart/mixed; boundary=parts\r\n\r\n"),
-        );
+        let raw = envelope(protocol);
         let unsigned =
             format!("{raw}{signature}--sign--\r\n").replace("multipart/signed", "multipart/mixed");
         let unsigned = import_path(&f, &unsigned);
@@ -479,17 +508,35 @@ fn only_the_signature_part_of_signed_mail_is_exempt() {
             "reply_mismatch",
             &format!("Extra attachments: \"{filename}\"."),
         );
-        let extra = signature
+        let pdf = signature
             .replace(signature_type, "application/pdf")
             .replace(filename, "extra.pdf");
-        let wrong_protocol = import_path(&f, &format!("{raw}{extra}--sign--\r\n"));
+        let misleading = envelope("; protocol=\"application/pdf\"");
+        let misleading = import_path(&f, &format!("{misleading}{pdf}--sign--\r\n"));
         refusal(
             &f,
             "sent",
-            &[number, "--message", &wrong_protocol],
+            &[number, "--message", &misleading],
             "reply_mismatch",
             "Extra attachments: \"extra.pdf\".",
         );
+        let text = "--sign\r\nContent-Type: text/plain\r\n\r\nextra\r\n";
+        let opaque = "--sign\r\nContent-Type: multipart/mixed; boundary=opaque\r\nContent-Disposition: attachment; filename=opaque.mime\r\n\r\n--opaque\r\nContent-Type: application/pdf\r\n\r\nbytes\r\n--opaque--\r\n";
+        let mislabelled = text.replace("text/plain", "text/pgp-signature");
+        for (part, diagnostic) in [
+            (text, "(5 bytes)"),
+            (&mislabelled, "(5 bytes)"),
+            (opaque, "\"opaque.mime\""),
+        ] {
+            let path = import_path(&f, &format!("{raw}{part}--sign--\r\n"));
+            refusal(
+                &f,
+                "sent",
+                &[number, "--message", &path],
+                "reply_mismatch",
+                &format!("Extra attachments: {diagnostic}."),
+            );
+        }
         let third = signature.replace(filename, "third.asc");
         let additional = import_path(&f, &format!("{raw}{signature}{third}--sign--\r\n"));
         refusal(
@@ -502,11 +549,16 @@ fn only_the_signature_part_of_signed_mail_is_exempt() {
         let path = import_path(&f, &format!("{raw}{signature}--sign--\r\n"));
         let sent = human(&f, "reply", "sent", &[number, "--message", &path]);
         assert!(
-            sent.contains("Message has a signature that Milton did not check."),
+            sent.contains(&format!(
+                "Signature: \"{filename}\" (9 bytes); Milton did not check it."
+            )),
             "{sent}"
         );
         assert_eq!(sent, human(&f, "reply", "show", &[number]));
-        assert_eq!(reply(&f, "show", &[number])["sent"]["has_signature"], true);
+        assert_eq!(
+            reply(&f, "sent", &[number, "--message", &path])["sent"]["signatures"],
+            json!([{"name": filename, "size": 9}])
+        );
     }
 }
 
@@ -668,6 +720,10 @@ fn only_html_in_a_different_arm_of_a_shared_alternative_preserves_exact_text() {
         text,
         "--parts\r\nContent-Type: multipart/alternative; boundary=alt\r\n\r\n--alt\r\nContent-Type: text/html\r\n\r\n<p>Additional HTML body.</p>\r\n--alt--\r\n",
     );
+    let empty_plain_alternative = standalone_alternative.replace(
+        "--alt\r\nContent-Type: text/html",
+        "--alt\r\nContent-Type: text/plain\r\n\r\n \t\r\n--alt\r\nContent-Type: text/html",
+    );
     let same_arm = mixed.replace(
         "Content-Type: multipart/mixed; boundary=parts\r\n\r\n",
         "Content-Type: multipart/alternative; boundary=alt\r\n\r\n--alt\r\nContent-Type: multipart/mixed; boundary=parts\r\n\r\n",
@@ -680,6 +736,7 @@ fn only_html_in_a_different_arm_of_a_shared_alternative_preserves_exact_text() {
             "exact",
         ),
         ("3", standalone_alternative, "with_other_text"),
+        ("4", empty_plain_alternative, "with_other_text"),
     ] {
         draft(&f, false);
         reply(&f, "approve", &[number]);
@@ -701,12 +758,12 @@ fn only_html_in_a_different_arm_of_a_shared_alternative_preserves_exact_text() {
     }
     // A non-body HTML leaf in the same arm is not an alternative to the plain body.
     draft(&f, false);
-    reply(&f, "approve", &["4"]);
+    reply(&f, "approve", &["5"]);
     let path = import_path(&f, &same_arm);
     refusal(
         &f,
         "sent",
-        &["4", "--message", &path],
+        &["5", "--message", &path],
         "reply_mismatch",
         "Extra attachments: (36 bytes).",
     );
