@@ -2,7 +2,7 @@
 
 *Paperwork. Sorted.*
 
-Milton is a local-first Rust CLI for personal and business administration. It creates and validates workspace configuration and reports originals and Markdown sidecars in a configured archive. In verified synthetic workspaces it can search paths, paired Markdown and text read from PDFs and scans. In ordinary builds `baseline`, `doctor` and the filing commands that plan, approve or move files read original contents. The older `index extract` command still requires a separate trusted qualification build. Milton can import a synthetic EML file, or fetch synthetic mail through an external tool without changing the mailbox.
+Milton is a local-first Rust CLI for personal and business administration. It creates and validates workspace configuration and reports originals and Markdown sidecars in a configured archive. In verified synthetic workspaces it can search paths, paired Markdown and text read from PDFs and scans. `baseline`, `doctor` and the filing commands that plan, approve or move files read original contents. Milton can import a synthetic EML file, or fetch synthetic mail through an external tool without changing the mailbox.
 
 **Development preview.** Use disposable, synthetic data only. See the [security model](docs/security.md), [roadmap](docs/roadmap.md) and [contribution guide](CONTRIBUTING.md). This repository distributes source under [Apache-2.0](LICENSE); see [third-party dependencies](THIRD_PARTY.md).
 
@@ -369,7 +369,7 @@ Fetch re-downloads the page each time but keeps only messages with new bytes, us
 
 ## Track synthetic administrative work
 
-A task is work to do. An expectation is something awaited from a party; an obligation is a duty owed by a party. Both require `--party`. Work lives only in the private index; run `index refresh` to enable it on an older store. An optional `--case` groups items by name. A new name starts a case; there is no separate record to create or close.
+A task is work to do. An expectation is something awaited from a party; an obligation is a duty owed by a party. Both require `--party`. Work lives only in the private index; run `index refresh` once before using it. An optional `--case` groups items by name. A new name starts a case; there is no separate record to create or close.
 
 An accountant asks for two statements in the body of an email. Record the obligation to answer, a task to review the statements and an expectation for the missing one. Link the request and the first statement, which is already on disk.
 

@@ -182,7 +182,7 @@ struct FilingPlanArgs {
 enum Rule {
     /// Evaluate one rule against an explicit synthetic observation.
     Preview {
-        /// Version 2 or 3 observation JSON.
+        /// Version 3 observation JSON.
         #[arg(long, value_name = "INPUT_JSON")]
         input: PathBuf,
         /// Owner-written Lua source.
@@ -191,7 +191,7 @@ enum Rule {
     },
     /// Compare two rules against the same explicit synthetic observation.
     Diff {
-        /// Version 2 or 3 observation JSON.
+        /// Version 3 observation JSON.
         #[arg(long, value_name = "INPUT_JSON")]
         input: PathBuf,
         /// Old owner-written Lua source.
@@ -380,7 +380,6 @@ fn mail_evidence<T: serde::Serialize>(
         Err(error) => error,
     };
     let message = match error {
-        NotRefreshed => "Run `milton index refresh` to enable mail intake in this store.".into(),
         Empty => "Check the state directory. For a new store, run `milton index init` and `milton index refresh`.".into(),
         Busy => "The workspace or index is busy. Wait for the other command to finish and retry.".into(),
         Verification(_) => "Check that the verified workspace, archive and trusted binding are available, then retry.".into(),

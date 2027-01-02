@@ -125,12 +125,7 @@ fn checked<T>(cli: &Cli, result: Result<T, IndexError>) -> T {
         Ok(result) => return result,
         Err(error) => error,
     };
-    let message = match error {
-        IndexError::NotRefreshed => {
-            "Run `milton index refresh` to enable replies in this store.".into()
-        }
-        _ => terminal_json(&error.to_string()),
-    };
+    let message = terminal_json(&error.to_string());
     if cli.json {
         json_error(error.code(), message, 1);
     }
