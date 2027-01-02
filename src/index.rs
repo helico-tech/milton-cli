@@ -3,6 +3,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -1025,6 +1026,34 @@ pub fn search_index_report(
     })
 }
 
+// Collect only matching IDs; the existing query still merges flags, checks stamps and sorts.
+fn joined_ids(db: &Connection, query: &str, documents: bool) -> Result<Option<String>> {
+    let Some(query) = joined_search::query(query) else {
+        return Ok(None);
+    };
+    let documents = if documents {
+        "UNION ALL SELECT 'documents', id, body FROM document_content c WHERE body!=''
+         AND EXISTS (SELECT 1 FROM document_paths p WHERE p.size=c.size AND p.sha256=c.sha256)"
+    } else {
+        ""
+    };
+    let mut stmt = db.prepare(&format!(
+        "SELECT 'paths', row_id, path FROM occurrences JOIN snapshot USING(row_id)
+         UNION ALL SELECT 'sidecars', row_id, body FROM snapshot WHERE body!='' {documents}"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut hits: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    while let Some(row) = rows.next()? {
+        let text = row.get_ref(2)?.as_str().map_err(|_| IndexError::Database)?;
+        if joined_search::contains(text, &query) {
+            hits.entry(row.get(0)?).or_default().push(row.get(1)?);
+        }
+    }
+    serde_json::to_string(&hits)
+        .map(Some)
+        .map_err(|_| IndexError::Database)
+}
+
 fn search<T>(
     workspace: &Path,
     binding: &Path,
@@ -1041,7 +1070,7 @@ fn search<T>(
             return Err(IndexError::NotRefreshed);
         }
         let phrase = format!("\"{}\"", query.replace('"', "\"\""));
-        let joined = joined_search::matches(db, version, enriched, query)?;
+        let joined = joined_ids(db, query, enriched && version >= 14)?;
         let term_rows = |table, field, source| {
             let mut ids = format!("SELECT rowid FROM {table} WHERE {field} MATCH ?1");
             if joined.is_some() {
