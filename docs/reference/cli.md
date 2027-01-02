@@ -860,7 +860,7 @@ Options:
       --state <PRIVATE_EXTERNAL_DIRECTORY>
 
       --message <MESSAGE>
-          Archive-relative message.eml path of the completed import
+          Completed import folder from mail list, or its archive-relative message.eml path
       --json
           Print machine-readable results to stdout
   -h, --help

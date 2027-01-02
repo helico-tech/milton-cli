@@ -131,6 +131,8 @@ fn exact_reply_moves_from_draft_through_approval_to_imported_evidence() {
     assert_eq!(sent["sent"]["unapproved_inline_images"], 1);
     assert_eq!(sent["sent"]["subjects"], json!(["Re: Statements"]));
     assert_eq!(sent["sent"]["from"], json!(["owner@example.test"]));
+    assert_eq!(sent["sent"]["bcc"], json!([]));
+    assert_eq!(sent["sent"]["has_signature"], false);
     assert_eq!(sent["sent"]["date"], "Fri, 1 Jan 2027 01:00:00 +0100");
     assert_eq!(sent["drafted_at"], proposed["drafted_at"]);
     assert_eq!(sent["approved_at"], approved["approved_at"]);
@@ -147,6 +149,78 @@ fn exact_reply_moves_from_draft_through_approval_to_imported_evidence() {
     f.success("rebuild", &[]);
     assert_eq!(reply(&f, "show", &["1"]), sent);
     assert_eq!(snapshot(&f.workspace.join("archive")), before);
+}
+
+#[test]
+fn bcc_is_reported_but_does_not_count_as_an_approved_recipient() {
+    let f = fixture_with_work();
+    draft(&f, false);
+    reply(&f, "approve", &["1"]);
+    for (to, diagnostic) in [
+        (
+            "To: accountant@example.test\r\nBcc: books@example.test",
+            "Missing recipients: \"books@example.test\".",
+        ),
+        (
+            &format!("{TO}\r\nCc: no-address"),
+            "Some To or Cc addresses could not be read.",
+        ),
+    ] {
+        let path = import_path(&f, &message(to, "plain", TEXT, ""));
+        refusal(
+            &f,
+            "sent",
+            &["1", "--message", &path],
+            "reply_mismatch",
+            diagnostic,
+        );
+    }
+    let raw = message(
+        &format!("{TO}\r\nCc: \t\r\nBcc: Owner <owner@example.test>\r\nBcc: no-address"),
+        "plain",
+        TEXT,
+        "",
+    );
+    let folder = import(&f, &raw).message.folder;
+    let sent = human(&f, "reply", "sent", &["1", "--message", &folder]);
+    assert!(
+        sent.contains("Documents and To/Cc recipients match"),
+        "{sent}"
+    );
+    assert!(
+        sent.contains("Bcc, not approved: \"owner@example.test\" (some addresses unreadable)"),
+        "{sent}"
+    );
+    assert_eq!(sent, human(&f, "reply", "show", &["1"]));
+    let shown = reply(&f, "show", &["1"]);
+    assert_eq!(shown["sent"]["path"], format!("{folder}/message.eml"));
+    assert_eq!(shown["sent"]["bcc"], json!(["owner@example.test"]));
+    assert_eq!(shown["sent"]["unreadable_bcc"], true);
+    assert_eq!(reply(&f, "sent", &["1", "--message", &folder]), shown);
+    assert_eq!(reply(&f, "list", &[])[0]["bcc_count"], 1);
+    for list in [
+        human(&f, "reply", "list", &[]),
+        human(&f, "work", "show", &["1"]),
+    ] {
+        assert!(
+            list.contains("Bcc, not approved: 1 (some addresses unreadable)"),
+            "{list}"
+        );
+    }
+    draft(&f, false);
+    reply(&f, "approve", &["2"]);
+    let path = import_path(
+        &f,
+        &message(&format!("{TO}\r\nBcc: no-address"), "plain", TEXT, ""),
+    );
+    let sent = human(&f, "reply", "sent", &["2", "--message", &path]);
+    assert!(sent.contains("Bcc, not approved: unreadable"), "{sent}");
+}
+
+fn human(f: &Fixture, group: &str, action: &str, args: &[&str]) -> String {
+    let out = run(f, group, action, args, false);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
 }
 
 #[test]
@@ -231,6 +305,10 @@ fn each_mismatch_is_reported_without_recording_the_message() {
             "{diagnostic}"
         );
         assert!(diagnostic.contains("`milton work link`"), "{diagnostic}");
+        assert!(
+            !diagnostic.contains("Same name, different bytes"),
+            "{diagnostic}"
+        );
         assert_eq!(reply(&f, "show", &["1"]), approval);
         assert_eq!(snapshot(&f.workspace.join("archive")), before);
     }
@@ -297,7 +375,7 @@ fn text_check_distinguishes_nfc_exact_from_other_text_and_requires_whole_words()
     fs::write(text_path(&f), "ok").unwrap();
     draft(&f, false);
     reply(&f, "approve", &["2"]);
-    for wrong in ["books", "oklahoma", "ok=E2=83=9D"] {
+    for wrong in ["book", "oklahoma", "ok=E2=83=9D"] {
         let raw = message(TO, "plain", wrong, "").replace("iso-8859-1", "utf-8");
         let path = import_path(&f, &raw);
         refusal(
@@ -342,6 +420,138 @@ fn text_check_distinguishes_nfc_exact_from_other_text_and_requires_whole_words()
 }
 
 #[test]
+fn approved_text_can_span_body_parts_on_either_side_of_a_document() {
+    let f = fixture_with_work();
+    draft(&f, true);
+    reply(&f, "approve", &["1"]);
+    let second = "--parts\r\nContent-Type: text/plain\r\n\r\nMerci !\r\n";
+    let parts = format!("{FILE}{second}");
+    let broken = import_path(
+        &f,
+        &message(TO, "plain", "Voici le relev=E9. (note)", &parts),
+    );
+    let reason = refusal(
+        &f,
+        "sent",
+        &["1", "--message", &broken],
+        "reply_mismatch",
+        "Approved text not found as whole words.",
+    );
+    assert!(
+        reason.contains("Mail programs can rewrite links") && reason.contains("`milton work link`"),
+        "{reason}"
+    );
+    let path = import_path(&f, &message(TO, "plain", "Voici le relev=E9.", &parts));
+    let sent = human(&f, "reply", "sent", &["1", "--message", &path]);
+    assert!(
+        sent.contains("plain text contains the approved text; read the message for other content"),
+        "{sent}"
+    );
+    assert_eq!(
+        reply(&f, "show", &["1"])["sent"]["text_check"],
+        "with_other_text"
+    );
+}
+
+#[test]
+fn only_the_signature_part_of_signed_mail_is_exempt() {
+    let f = fixture_with_work();
+    for (number, signature_type, filename) in [
+        ("1", "application/pkcs7-signature", "smime.p7s"),
+        ("2", "application/pgp-signature", "signature.asc"),
+    ] {
+        draft(&f, true);
+        reply(&f, "approve", &[number]);
+        let signature = format!(
+            "--sign\r\nContent-Type: {signature_type}\r\nContent-Disposition: attachment; filename={filename}\r\n\r\nsynthetic signature\r\n"
+        );
+        let raw = message(TO, "plain", "Voici le relev=E9.\r\nMerci !", FILE).replace(
+            "Content-Type: multipart/mixed; boundary=parts\r\n\r\n",
+            &format!("Content-Type: multipart/signed; boundary=sign; protocol=\"{signature_type}\"\r\n\r\n--sign\r\nContent-Type: multipart/mixed; boundary=parts\r\n\r\n"),
+        );
+        let unsigned =
+            format!("{raw}{signature}--sign--\r\n").replace("multipart/signed", "multipart/mixed");
+        let unsigned = import_path(&f, &unsigned);
+        refusal(
+            &f,
+            "sent",
+            &[number, "--message", &unsigned],
+            "reply_mismatch",
+            &format!("Extra attachments: \"{filename}\"."),
+        );
+        let extra = signature
+            .replace(signature_type, "application/pdf")
+            .replace(filename, "extra.pdf");
+        let wrong_protocol = import_path(&f, &format!("{raw}{extra}--sign--\r\n"));
+        refusal(
+            &f,
+            "sent",
+            &[number, "--message", &wrong_protocol],
+            "reply_mismatch",
+            "Extra attachments: \"extra.pdf\".",
+        );
+        let third = signature.replace(filename, "third.asc");
+        let additional = import_path(&f, &format!("{raw}{signature}{third}--sign--\r\n"));
+        refusal(
+            &f,
+            "sent",
+            &[number, "--message", &additional],
+            "reply_mismatch",
+            "Extra attachments: \"third.asc\".",
+        );
+        let path = import_path(&f, &format!("{raw}{signature}--sign--\r\n"));
+        let sent = human(&f, "reply", "sent", &[number, "--message", &path]);
+        assert!(
+            sent.contains("Message has a signature that Milton did not check."),
+            "{sent}"
+        );
+        assert_eq!(sent, human(&f, "reply", "show", &[number]));
+        assert_eq!(reply(&f, "show", &[number])["sent"]["has_signature"], true);
+    }
+}
+
+#[test]
+fn nonempty_plain_text_cannot_fall_back_to_html_and_other_alternatives_are_attachments() {
+    let f = fixture_with_work();
+    draft(&f, false);
+    reply(&f, "approve", &["1"]);
+    let html = "--parts\r\nContent-Type: text/html; charset=utf-8\r\n\r\n<p>Voici le relevé. Merci !</p>\r\n";
+    let alternative = |plain: &str, extra: &str| {
+        message(TO, "plain", plain, &format!("{html}{extra}"))
+            .replace("multipart/mixed", "multipart/alternative")
+    };
+    let disagree = import_path(&f, &alternative("Other text", ""));
+    refusal(
+        &f,
+        "sent",
+        &["1", "--message", &disagree],
+        "reply_mismatch",
+        "Approved text not found as whole words.",
+    );
+    for media in ["calendar", "enriched", "x-amp-html"] {
+        let path = import_path(
+            &f,
+            &alternative(
+                "Voici le relev=E9. Merci !",
+                &format!("--parts\r\nContent-Type: text/{media}\r\n\r\nother\r\n",),
+            ),
+        );
+        refusal(
+            &f,
+            "sent",
+            &["1", "--message", &path],
+            "reply_mismatch",
+            "Extra attachments: (5 bytes).",
+        );
+    }
+    let empty = import_path(&f, &alternative(" \t", ""));
+    assert_eq!(
+        reply(&f, "sent", &["1", "--message", &empty])["sent"]["text_check"],
+        "html_only"
+    );
+}
+
+#[test]
 fn inline_document_counts_once_and_other_inline_images_are_reported() {
     let f = fixture_with_work();
     draft(&f, true);
@@ -367,6 +577,16 @@ fn inline_document_counts_once_and_other_inline_images_are_reported() {
             .contains("Inline images not approved: 1")
     );
     assert_eq!(reply(&f, "list", &[])[0]["unapproved_inline_images"], 1);
+
+    // The identical inline image occurs first, but the ordinary attachment must fill the slot.
+    draft(&f, true);
+    reply(&f, "approve", &["2"]);
+    let path = import_path(
+        &f,
+        &message(TO, "plain", TEXT, &format!("{approved_inline}{FILE}")),
+    );
+    let sent = reply(&f, "sent", &["2", "--message", &path]);
+    assert_eq!(sent["sent"]["unapproved_inline_images"], 1);
 }
 
 #[test]
@@ -591,6 +811,38 @@ fn html_only_and_missing_or_unreadable_sender_metadata_stay_visible() {
 }
 
 #[test]
+fn from_and_bcc_evidence_is_bounded_and_reports_omissions() {
+    let f = fixture_with_work();
+    draft(&f, false);
+    reply(&f, "approve", &["1"]);
+    let addresses: Vec<_> = (1..=35)
+        .map(|i| format!("person{i}@example.test"))
+        .collect();
+    let folded = addresses.join(",\r\n ");
+    let raw = message(&format!("{TO}\r\nBcc: {folded}"), "plain", TEXT, "").replace(
+        "From: Example Owner <owner@example.test>\r\n",
+        &format!("From: {}@example.test,\r\n {folded}\r\n", "x".repeat(255)),
+    );
+    let path = import_path(&f, &raw);
+    let shown = reply(&f, "sent", &["1", "--message", &path]);
+    assert_eq!(shown["sent"]["from"], json!(&addresses[..32]));
+    assert_eq!(shown["sent"]["from_omitted"], 4);
+    assert_eq!(shown["sent"]["bcc"], json!(&addresses[..32]));
+    assert_eq!(shown["sent"]["bcc_omitted"], 3);
+    let shown = human(&f, "reply", "show", &["1"]);
+    assert!(
+        shown.contains("\"person32@example.test\"] (4 omitted)"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("\"person32@example.test\" (3 omitted)"),
+        "{shown}"
+    );
+    assert!(!shown.contains("person33@example.test"), "{shown}");
+    assert_eq!(reply(&f, "list", &[])[0]["bcc_count"], 35);
+}
+
+#[test]
 fn changed_moved_and_missing_documents_block_approval_but_do_not_revise_it() {
     for change in ["edit", "move", "remove"] {
         let f = fixture_with_work();
@@ -605,12 +857,31 @@ fn changed_moved_and_missing_documents_block_approval_but_do_not_revise_it() {
         let original_draft = draft(&f, true);
         apply();
         let before = snapshot(&archive);
+        let text = text_path(&f);
+        let refused = refusal(
+            &f,
+            "draft",
+            &[
+                "1",
+                "--to",
+                "accountant@example.test",
+                "--subject",
+                "Statements",
+                "--text",
+                text.to_str().unwrap(),
+                "--file",
+                "missing.pdf",
+            ],
+            "reply_document_unavailable",
+            "Reply document \"missing.pdf\" could not be read",
+        );
+        assert!(!refused.contains("--sha256"), "{refused}");
         refusal(
             &f,
             "approve",
             &["1"],
             "reply_document_changed",
-            "Draft the reply again",
+            "Reply document \"nota.pdf\" is missing, changed or unsafe. Draft the reply again",
         );
         assert_eq!(reply(&f, "show", &["1"]), original_draft);
         assert_eq!(snapshot(&archive), before);
@@ -637,6 +908,24 @@ fn changed_moved_and_missing_documents_block_approval_but_do_not_revise_it() {
             &["1", "--message", &changed_message],
             "reply_mismatch",
             "Missing documents: \"nota.pdf\". Extra attachments: \"renamed.pdf\".",
+        );
+        let same_name = import_path(
+            &f,
+            &message(
+                TO,
+                "plain",
+                TEXT,
+                &FILE
+                    .replace("renamed.pdf", "nota.pdf")
+                    .replace("b3JpZ2luYWw=", "bW9kaWZpZWQ="),
+            ),
+        );
+        refusal(
+            &f,
+            "sent",
+            &["1", "--message", &same_name],
+            "reply_mismatch",
+            "Same name, different bytes: \"nota.pdf\".",
         );
         let original_message = import_path(&f, &message(TO, "plain", TEXT, FILE));
         let before = snapshot(&archive);
@@ -754,21 +1043,24 @@ fn an_approved_reply_requires_the_live_file_of_a_completed_import() {
     let mut different = original.clone();
     different[0] = b'f';
     fs::write(&file, different).unwrap();
-    refusal(
-        &f,
-        "sent",
-        &["1", "--message", &path],
-        "reply_message_changed",
-        "recorded import bytes",
-    );
-    fs::remove_file(&file).unwrap();
-    refusal(
-        &f,
-        "sent",
-        &["1", "--message", &path],
-        "reply_message_changed",
-        "recorded import bytes",
-    );
+    for _ in 0..2 {
+        let diagnostic = refusal(
+            &f,
+            "sent",
+            &["1", "--message", &path],
+            "reply_message_changed",
+            "recorded import bytes",
+        );
+        assert!(
+            diagnostic.contains(
+                "Restore the original from a verified backup, or export and import a different copy"
+            ),
+            "{diagnostic}"
+        );
+        if file.exists() {
+            fs::remove_file(&file).unwrap();
+        }
+    }
     assert_eq!(reply(&f, "show", &["1"]), approved);
     fs::write(&file, original).unwrap();
     reply(&f, "sent", &["1", "--message", &path]);
@@ -778,9 +1070,9 @@ fn an_approved_reply_requires_the_live_file_of_a_completed_import() {
 fn reply_text_and_untrusted_subjects_are_terminal_safe_and_reversible() {
     let f = fixture_with_work();
     let text = text_path(&f);
-    let original = "Synthetic\n\u{1b}[1A\u{009b}2J\u{202e}line\u{2069}";
+    let original = "Synthetic\n\nDocuments:\r\n\u{1b}[1A\u{009b}2J\u{202e}line\u{2069}\n";
     let subject = "Synthetic \u{1b}[1A\u{202e} subject";
-    fs::write(&text, original).unwrap();
+    fs::write(&text, format!("\u{feff}{original}")).unwrap();
     let args = [
         "1",
         "--to",
@@ -803,6 +1095,8 @@ fn reply_text_and_untrusted_subjects_are_terminal_safe_and_reversible() {
             let shown: Value = serde_json::from_str(&output).unwrap();
             assert_eq!(shown["text"], original);
             assert_eq!(shown["subject"], subject);
+        } else {
+            assert!(output.contains("Text:\n  \"Synthetic\"\n  \"\"\n  \"Documents:\\r\"\n  \"\\u{1b}[1A\\u{9b}2J\\u{202e}line\\u{2069}\"\n  \"\"\nEnd text.\nDocuments:"), "{output}");
         }
     }
     fs::write(&text, vec![b'x'; 64 * 1024 + 1]).unwrap();

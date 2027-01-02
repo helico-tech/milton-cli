@@ -401,12 +401,10 @@ pub fn list_mail(workspace: &Path, binding: &Path, state: &Path) -> Result<MailL
 }
 
 pub(super) fn completed_at(db: &Connection, path: &Path) -> Result<Option<(i64, ImportedMessage)>> {
-    let Some(folder) = path
-        .to_str()
-        .and_then(|path| path.strip_suffix("/message.eml"))
-    else {
+    let Some(path) = path.to_str() else {
         return Ok(None);
     };
+    let folder = path.strip_suffix("/message.eml").unwrap_or(path);
     Ok(db
         .query_row(
             &format!("SELECT {ROW} FROM mail_imports WHERE folder=? AND outcome='completed'"),

@@ -94,8 +94,13 @@ pub struct ReplyMessage {
     pub subjects: Vec<String>,
     /// From and Date are claims in the message, not verified identities or times.
     pub from: Vec<String>,
+    pub from_omitted: usize,
+    pub bcc: Vec<String>,
+    pub bcc_omitted: usize,
+    pub unreadable_bcc: bool,
     pub date: Option<String>,
     pub text_check: ReplyTextCheck,
+    pub has_signature: bool,
     pub unapproved_inline_images: usize,
 }
 
@@ -127,6 +132,8 @@ pub struct ReplySummary {
     pub state: ReplyState,
     pub subject: String,
     pub text_check: Option<ReplyTextCheck>,
+    pub bcc_count: usize,
+    pub unreadable_bcc: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unapproved_inline_images: Option<usize>,
 }
@@ -149,7 +156,7 @@ pub struct ExtraAttachment {
     pub size: usize,
 }
 
-fn short_name(name: &str) -> String {
+pub(super) fn short_name(name: &str) -> String {
     let mut chars = name.chars();
     let prefix: String = chars.by_ref().take(120).collect();
     format!(
@@ -192,6 +199,20 @@ impl fmt::Display for ReplyMismatch {
                 .as_deref()
                 .map_or_else(|| format!("({} bytes)", part.size), short_name)
         })?;
+        let same_names: Vec<_> = self
+            .missing_documents
+            .iter()
+            .filter_map(|path| {
+                let name = Path::new(path).file_name()?.to_str()?;
+                self.extra_attachments
+                    .iter()
+                    .any(|part| part.name.as_deref() == Some(name))
+                    .then_some(name)
+            })
+            .collect();
+        names(f, &same_names, "Same name, different bytes", |name| {
+            short_name(name)
+        })?;
         names(f, &self.missing_recipients, "Missing recipients", |name| {
             short_name(name)
         })?;
@@ -202,7 +223,9 @@ impl fmt::Display for ReplyMismatch {
             f.write_str(" Some To or Cc addresses could not be read.")?;
         }
         match self.text_check {
-            None => f.write_str(" Approved text not found as whole words.")?,
+            None => f.write_str(
+                " Approved text not found as whole words. Mail programs can rewrite links.",
+            )?,
             Some(ReplyTextCheck::HtmlOnly) => f.write_str(" Text was not compared (HTML only).")?,
             _ => (),
         }
@@ -323,6 +346,9 @@ pub fn read_reply_text(path: &Path) -> Result<String> {
     if text.len() > REPLY_TEXT_LIMIT {
         return Err(IndexError::InvalidReplyTextFile);
     }
+    if text.starts_with('\u{feff}') {
+        text.drain(..'\u{feff}'.len_utf8());
+    }
     Ok(text)
 }
 
@@ -364,7 +390,13 @@ pub fn draft_reply(
                     .files
                     .iter()
                     .filter(|path| seen.insert(path.as_os_str()))
-                    .map(|path| observe(verified, path))
+                    .map(|path| {
+                        observe(verified, path).map_err(|_| {
+                            IndexError::ReplyDocumentUnavailable(
+                                path.to_string_lossy().into_owned(),
+                            )
+                        })
+                    })
                     .collect::<Result<_>>()?,
             };
             let content = serde_json::to_string(&content).map_err(|_| IndexError::Database)?;
@@ -396,9 +428,9 @@ pub fn approve_reply(
             }
             for document in &reply.content.documents {
                 let live = observe(verified, Path::new(&document.path))
-                    .map_err(|_| IndexError::ReplyDocumentChanged)?;
+                    .map_err(|_| IndexError::ReplyDocumentChanged(document.path.clone()))?;
                 if live != *document {
-                    return Err(IndexError::ReplyDocumentChanged);
+                    return Err(IndexError::ReplyDocumentChanged(document.path.clone()));
                 }
             }
             db.execute("INSERT INTO reply_approvals(number) VALUES (?)", [number])?;
@@ -462,7 +494,9 @@ fn compare(
     let message = mail::parse(raw).map_err(|_| IndexError::ReplyMessageIncomplete)?;
     let mut subjects = Vec::new();
     let mut to = Vec::new();
-    let mut from = Vec::new();
+    let (mut from, mut bcc) = (Vec::new(), Vec::new());
+    let (mut from_omitted, mut bcc_omitted) = (0, 0);
+    let mut unreadable_bcc = false;
     let mut date = None;
     let mut bad_recipients = false;
     for header in message.headers().iter() {
@@ -470,25 +504,45 @@ fn compare(
             HeaderName::Subject => {
                 subjects.push(header.value().as_text().unwrap_or_default().into())
             }
-            HeaderName::To | HeaderName::Cc | HeaderName::From => {
-                let sender = header.name() == HeaderName::From;
+            HeaderName::To | HeaderName::Cc | HeaderName::Bcc | HeaderName::From => {
+                if header.raw_value().iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                let (list, mut omitted, unreadable) = match header.name() {
+                    HeaderName::From => (&mut from, Some(&mut from_omitted), None),
+                    HeaderName::Bcc => {
+                        (&mut bcc, Some(&mut bcc_omitted), Some(&mut unreadable_bcc))
+                    }
+                    _ => (&mut to, None, Some(&mut bad_recipients)),
+                };
                 let parsed = header.parse_as(HeaderForm::Addresses);
+                let mut bad = false;
                 if let Some(addresses) = parsed.value().as_address() {
                     for mailbox in addresses.mailboxes() {
-                        if let Some(address) = mailbox.address().filter(|address| {
-                            if sender {
+                        let address = mailbox.address().filter(|address| {
+                            if unreadable.is_none() {
                                 !address.is_empty()
                             } else {
                                 valid_address(address)
                             }
-                        }) {
-                            (if sender { &mut from } else { &mut to }).push(address.to_owned());
-                        } else if !sender {
-                            bad_recipients = true;
+                        });
+                        if let Some(address) = address {
+                            if let Some(omitted) = omitted.as_deref_mut()
+                                && (list.len() >= COUNT_LIMIT || address.len() > 254)
+                            {
+                                *omitted += 1;
+                            } else {
+                                list.push(address.to_owned());
+                            }
+                        } else {
+                            bad = true;
                         }
                     }
-                } else if !sender {
-                    bad_recipients = true;
+                } else {
+                    bad = true;
+                }
+                if let Some(unreadable) = unreadable {
+                    *unreadable |= bad;
                 }
             }
             HeaderName::Date
@@ -505,31 +559,36 @@ fn compare(
         }
     }
     let approved = normalized_text(&reply.text);
-    let (mut plain_parts, mut nonempty_parts, mut exact, mut contained) = (0, 0, false, false);
+    let mut plain_parts = Vec::new();
     let mail::ReplyParts {
         mut attachments,
         has_html,
         separate_html,
+        has_signature,
     } = mail::reply_parts(&message, |body| {
         let body = normalized_text(body);
-        plain_parts += 1;
-        nonempty_parts += usize::from(!body.is_empty());
-        exact |= body == approved;
-        contained |= contains_words(&body, &approved);
+        if !body.is_empty() {
+            plain_parts.push(body);
+        }
     })
     .map_err(|error| match error {
         mail::ReplyPartError::Incomplete => IndexError::ReplyMessageIncomplete,
         mail::ReplyPartError::UnreadableText => IndexError::ReplyTextUnreadable,
     })?;
-    let text_check = if exact && nonempty_parts == 1 && !separate_html {
-        Some(ReplyTextCheck::Exact)
-    } else if exact || contained {
-        Some(ReplyTextCheck::WithOtherText)
-    } else if plain_parts == 0 && has_html {
-        Some(ReplyTextCheck::HtmlOnly)
-    } else {
-        None
-    };
+    let text_check =
+        if !separate_html && matches!(plain_parts.as_slice(), [body] if *body == approved) {
+            Some(ReplyTextCheck::Exact)
+        } else if plain_parts
+            .iter()
+            .any(|body| contains_words(body, &approved))
+            || (plain_parts.len() > 1 && contains_words(&plain_parts.join(" "), &approved))
+        {
+            Some(ReplyTextCheck::WithOtherText)
+        } else if plain_parts.is_empty() && has_html {
+            Some(ReplyTextCheck::HtmlOnly)
+        } else {
+            None
+        };
 
     let mut missing: Vec<_> = reply.documents.iter().collect();
     let mut extra_attachments = Vec::new();
@@ -586,8 +645,13 @@ fn compare(
         bytes,
         subjects,
         from,
+        from_omitted,
+        bcc,
+        bcc_omitted,
+        unreadable_bcc,
         date,
         text_check,
+        has_signature,
         unapproved_inline_images,
     })
 }
@@ -612,7 +676,8 @@ pub fn mark_reply_sent(
             }
             let (sequence, imported) =
                 mail_intake::completed_at(db, path)?.ok_or(IndexError::ReplyImportNotFound)?;
-            let (path, _, raw) = work::observe_file(verified, path, |file, stat| {
+            let message_path = Path::new(&imported.folder).join("message.eml");
+            let (path, _, raw) = work::observe_file(verified, &message_path, |file, stat| {
                 if stat.st_size != imported.size as i64 || imported.size > mail::FILE_LIMIT {
                     return None;
                 }
@@ -706,14 +771,17 @@ pub(super) fn summaries(
         {
             continue;
         }
+        let sent = reply.sent.as_ref().map(|sent| &sent.message);
         replies.push(ReplySummary {
             number: reply.number,
             work_number: reply.work_number,
             newest: reply.newest,
             state: reply.state,
             subject: c.subject,
-            text_check: reply.sent.as_ref().map(|sent| sent.message.text_check),
-            unapproved_inline_images: reply.sent.map(|sent| sent.message.unapproved_inline_images),
+            text_check: sent.map(|message| message.text_check),
+            bcc_count: sent.map_or(0, |message| message.bcc.len() + message.bcc_omitted),
+            unreadable_bcc: sent.is_some_and(|message| message.unreadable_bcc),
+            unapproved_inline_images: sent.map(|message| message.unapproved_inline_images),
         });
     }
     Ok(replies)

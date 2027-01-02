@@ -37,7 +37,7 @@ pub(super) enum Reply {
     Sent {
         #[command(flatten)]
         target: Number,
-        /// Archive-relative message.eml path of the completed import.
+        /// Completed import folder from mail list, or its archive-relative message.eml path.
         #[arg(long)]
         message: PathBuf,
     },
@@ -169,7 +169,23 @@ pub(super) fn summary_line(out: &mut impl Write, reply: &ReplySummary) -> io::Re
     if let Some(count) = reply.unapproved_inline_images.filter(|&count| count > 0) {
         write!(out, " — inline images not approved: {count}")?;
     }
+    if reply.bcc_count > 0 || reply.unreadable_bcc {
+        write!(
+            out,
+            " — Bcc, not approved: {}{}",
+            reply.bcc_count,
+            unreadable_bcc(reply.unreadable_bcc)
+        )?;
+    }
     writeln!(out)
+}
+
+fn unreadable_bcc(unreadable: bool) -> &'static str {
+    if unreadable {
+        " (some addresses unreadable)"
+    } else {
+        ""
+    }
 }
 
 fn detail(out: &mut impl Write, reply: ReplyReport) -> io::Result<()> {
@@ -190,7 +206,11 @@ fn detail(out: &mut impl Write, reply: ReplyReport) -> io::Result<()> {
         writeln!(out, "To: {}", path_text(recipient))?;
     }
     writeln!(out, "Subject: {}", path_text(&content.subject))?;
-    writeln!(out, "Text: {}", path_text(&content.text))?;
+    writeln!(out, "Text:")?;
+    for line in content.text.split('\n') {
+        writeln!(out, "  {}", path_text(line))?;
+    }
+    writeln!(out, "End text.")?;
     writeln!(out, "Documents:")?;
     if content.documents.is_empty() {
         writeln!(out, "  None")?;
@@ -216,7 +236,7 @@ fn detail(out: &mut impl Write, reply: ReplyReport) -> io::Result<()> {
         )?;
         writeln!(
             out,
-            "  Documents and recipients match; {}.",
+            "  Documents and To/Cc recipients match; {}.",
             text_result(msg.text_check)
         )?;
         writeln!(
@@ -224,6 +244,30 @@ fn detail(out: &mut impl Write, reply: ReplyReport) -> io::Result<()> {
             "  Inline images not approved: {}.",
             msg.unapproved_inline_images
         )?;
+        if !msg.bcc.is_empty() || msg.unreadable_bcc || msg.bcc_omitted > 0 {
+            write!(out, "  Bcc, not approved: ")?;
+            if msg.bcc.is_empty() {
+                write!(out, "unreadable")?;
+            } else {
+                write!(
+                    out,
+                    "{}{}",
+                    msg.bcc
+                        .iter()
+                        .map(|addr| path_text(addr))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    unreadable_bcc(msg.unreadable_bcc)
+                )?;
+            }
+            if msg.bcc_omitted > 0 {
+                write!(out, " ({} omitted)", msg.bcc_omitted)?;
+            }
+            writeln!(out)?;
+        }
+        if msg.has_signature {
+            writeln!(out, "  Message has a signature that Milton did not check.")?;
+        }
         if msg.subjects != [content.subject.as_str()] {
             writeln!(out, "  Approved subject: {}", path_text(&content.subject))?;
             writeln!(
@@ -236,7 +280,7 @@ fn detail(out: &mut impl Write, reply: ReplyReport) -> io::Result<()> {
                 }
             )?;
         }
-        writeln!(
+        write!(
             out,
             "  From (as stated): {}",
             if msg.from.is_empty() {
@@ -245,6 +289,10 @@ fn detail(out: &mut impl Write, reply: ReplyReport) -> io::Result<()> {
                 terminal_json(&format!("{:?}", msg.from))
             }
         )?;
+        if msg.from_omitted > 0 {
+            write!(out, " ({} omitted)", msg.from_omitted)?;
+        }
+        writeln!(out)?;
         writeln!(
             out,
             "  Date (as stated): {}",

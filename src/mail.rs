@@ -462,10 +462,12 @@ pub(crate) enum ReplyPartError {
     UnreadableText,
 }
 
+#[derive(Default)]
 pub(crate) struct ReplyParts<'a> {
     pub attachments: Vec<ReplyAttachment<'a>>,
     pub has_html: bool,
     pub separate_html: bool,
+    pub has_signature: bool,
 }
 
 // Alternatives have a shared multipart/alternative ancestor but different immediate arms.
@@ -494,65 +496,62 @@ pub(crate) fn reply_parts<'a>(
     message: &'a Message<'_>,
     mut plain: impl FnMut(&str),
 ) -> Result<ReplyParts<'a>, ReplyPartError> {
-    let mut candidates = Vec::new();
+    let mut reply = ReplyParts::default();
     let mut html = Vec::new();
-    let mut has_html = false;
-    let mut body_arms = BTreeSet::new();
     let mut plain_arms = BTreeSet::new();
     for part in message.root().parts().filter(|part| !part.is_multipart()) {
+        if let Some(parent) = part.parent()
+            && parent.is_content_type("multipart", "signed")
+            && parent
+                .children()
+                .nth(1)
+                .is_some_and(|child| child.id() == part.id())
+            && parent
+                .content_type()
+                .and_then(|ct| ct.attribute("protocol"))
+                .and_then(|protocol| protocol.split_once('/'))
+                .is_some_and(|(ty, subtype)| part.is_content_type(ty, subtype))
+        {
+            reply.has_signature = true;
+            continue;
+        }
         let is_html = part.is_content_type("text", "html");
         if is_html {
             html.push(part);
         }
-        let kind = if forwarded(&part) {
-            Separation::File
-        } else {
-            separation(&part, false)
-        };
-        if !matches!(kind, Separation::Embedded) {
-            candidates.push((part, kind));
-        } else if part.in_text_body()
-            && (part.content_type().is_none() || part.is_content_type("text", "plain"))
-        {
-            let (text, problems) = part.text_checked().ok_or(ReplyPartError::UnreadableText)?;
-            if !problems.is_empty() {
-                return Err(ReplyPartError::UnreadableText);
+        let kind = separation(&part, false);
+        if matches!(kind, Separation::Embedded) {
+            if part.in_text_body()
+                && (part.content_type().is_none() || part.is_content_type("text", "plain"))
+            {
+                let (text, problems) = part.text_checked().ok_or(ReplyPartError::UnreadableText)?;
+                if !problems.is_empty() {
+                    return Err(ReplyPartError::UnreadableText);
+                }
+                if !text.trim().is_empty() {
+                    plain_arms.extend(alternative_arms(part));
+                }
+                plain(&text);
+                continue;
             }
-            body_arms.extend(alternative_arms(part));
-            if !text.trim().is_empty() {
-                plain_arms.extend(alternative_arms(part));
+            if is_html && part.in_html_body() {
+                reply.has_html = true;
+                continue;
             }
-            plain(&text);
-        } else if part.in_html_body() && is_html {
-            body_arms.extend(alternative_arms(part));
-            has_html = true;
-        } else {
-            candidates.push((part, kind));
         }
+        let bytes = decoded(&part, false).map_err(|_| ReplyPartError::Incomplete)?;
+        reply.attachments.push(ReplyAttachment {
+            name: part
+                .attachment_name()
+                .filter(|name| !name.trim().is_empty()),
+            bytes: MailBytes::of(&bytes),
+            inline: matches!(kind, Separation::InlineImage),
+        });
     }
-    let mut attachments = Vec::new();
-    for (part, kind) in candidates {
-        if matches!(kind, Separation::Embedded) && part.is_text() && alternate_of(part, &body_arms)
-        {
-            has_html |= part.is_content_type("text", "html");
-        } else {
-            let bytes = decoded(&part, false).map_err(|_| ReplyPartError::Incomplete)?;
-            attachments.push(ReplyAttachment {
-                name: part
-                    .attachment_name()
-                    .filter(|name| !name.trim().is_empty()),
-                bytes: MailBytes::of(&bytes),
-                inline: matches!(kind, Separation::InlineImage),
-            });
-        }
-    }
-    Ok(ReplyParts {
-        attachments,
-        has_html,
-        separate_html: html
-            .into_iter()
-            .any(|part| !alternate_of(part, &plain_arms)),
-    })
+    reply.separate_html = html
+        .into_iter()
+        .any(|part| !alternate_of(part, &plain_arms));
+    Ok(reply)
 }
 
 fn intact_headers(part: &MessagePart<'_>) -> bool {
