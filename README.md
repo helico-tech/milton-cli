@@ -226,6 +226,8 @@ Return one allowed category name as a string, or return nothing (including `nil`
 
 `rule diff --json` reports `kind` (`unchanged`, `added`, `removed` or `changed`) and two complete previews, `from` and `to`. Equal suggestions or two abstentions are unchanged. If either rule fails, there is no comparison output.
 
+An observation supplies `input.name`, `input.text`, `input.categories`, `input.generation`, `input.occurrence_id`, `input.sha256` and `input.version`. Version 3 adds `input.notes` (an empty string when absent). With version 3 JSON, omit `text` to use `notes` as `input.text`, or pass `"text":""` for a document that yielded no text. Supplied `text` and `notes` share a 64 KiB UTF-8 limit. Version 2 observations, their revision identifiers, and rules using the existing fields still work. New filing plans on schema 14 use version 3.
+
 The rule can use these Lua functions:
 
 - Basic: `assert`, `error`, `ipairs`, `select`, `tonumber`, `tostring` (scalars only), `type`.
@@ -237,14 +239,15 @@ The rule can use these Lua functions:
 
 ## Plan, approve and try synthetic filing
 
-From the repository root, use Python 3 and Cargo to make a new disposable workspace. The demo script refuses existing paths and is not a way to enrol a real archive. It prints shell assignments for the verified workspace, binding, private state and owner-written rule it creates.
+From the repository root, use Python 3 and Cargo to make a new disposable workspace with a synthetic PDF. For `index read` use the [PDF tools above](#read-pdfs-scans-and-photos); the offline docs check runs this example with stand-ins. The demo script refuses existing paths and is not a way to enrol a real archive. It prints shell assignments for the verified workspace, binding, private state and owner-written rule it creates. The rule looks for `Factuur`, which appears inside the PDF, not in its name or note.
 
 ```sh
 demo=$(mktemp -d "${TMPDIR:-/tmp}/milton.XXXXXXXX")
-setup=$(scripts/demo.sh "$demo/filing")
+setup=$(scripts/demo.sh "$demo/filing" --filing)
 eval "$setup"
 cargo run --quiet --locked -- index init "$workspace" --binding "$binding" --state "$state"
 cargo run --quiet --locked -- index refresh "$workspace" --binding "$binding" --state "$state"
+cargo run --quiet --locked -- index read "$workspace" --binding "$binding" --state "$state"
 selection=$(cargo run --quiet --locked -- index inspect "$workspace" --binding "$binding" --state "$state" --json)
 printf '%s\n' "$selection"
 generation=$(printf '%s\n' "$selection" | python3 -c 'import json,sys; print(json.load(sys.stdin)["generation"])')
@@ -255,7 +258,7 @@ proposal=$(cargo run --quiet --locked -- filing plan "$workspace" --binding "$bi
 printf '%s\n' "$proposal"
 ```
 
-**Stop and read the plan.** Check the quoted paths and hashes. If you want to approve these exact moves, run the next block in the same shell. It selects the ID from the `Plan:` line.
+**Stop and read the plan.** Check the quoted paths, hashes and source of the text. If you want to approve these exact moves, run the next block in the same shell. It selects the ID from the `Plan:` line.
 
 ```sh
 plan=$(printf '%s\n' "$proposal" | awk '/^Plan: / { print $2 }')
@@ -269,20 +272,24 @@ Apply the approved plan, inspect the live archive, then undo and update the inde
 cargo run --quiet --locked -- filing apply "$workspace" --binding "$binding" --state "$state" --plan "$plan"
 cargo run --quiet --locked -- filing list "$workspace" --binding "$binding" --state "$state"
 cargo run --quiet --locked -- docs inventory "$workspace" --json
+cargo run --quiet --locked -- index text "$workspace" invoice/nota.pdf --binding "$binding" --state "$state"
 cargo run --quiet --locked -- filing undo "$workspace" --binding "$binding" --state "$state" --plan "$plan"
 cargo run --quiet --locked -- filing list "$workspace" --binding "$binding" --state "$state"
+cargo run --quiet --locked -- index text "$workspace" nota.pdf --binding "$binding" --state "$state"
 cargo run --quiet --locked -- index refresh "$workspace" --binding "$binding" --state "$state"
 ```
 
 The original and notes end up back at their original names. The empty `invoice` folder stays. Milton creates category folders for the owner only (mode 0700). Remove the temporary `$demo` directory when finished.
 
-A rule suggests only a category. Milton keeps the names and plans moves into that category under the archive root. The report shows the archive-relative paths, their SHA-256 values, and whether the category folder was missing when planned. An empty folder appearing or disappearing does not stale the plan. With `--json`, an abstention returns `null`; otherwise the report is one plan, including `sidecar: null` if there is none. Approval prints the approved plan ID (`{"plan_id":"…"}` with `--json`) and a repeat returns the same result while the plan still matches. Neither command changes the workspace or archive.
+For PDFs and supported images, run `index read` before planning. Milton uses the result for the exact bytes it is about to file, even if a different copy was read. An unread file stops planning (`document_text_not_read`); if you changed the bytes, refresh before reading again. A recorded failure, such as a password-protected PDF, or a read that found no text gives the rule empty `input.text`. A partial read supplies what was retained. For a file Milton does not read, such as a plain text or Word file or anything over 128 MiB, `input.text` is the paired note or empty. `input.notes` supplies the paired note separately. Milton sends at most the first 64 KiB of text, cut at a UTF-8 character boundary, using any remaining space for the note when it is separate.
+
+A rule suggests only a category. Milton keeps the names and plans moves into that category under the archive root. The report shows the archive-relative paths, their SHA-256 values, and whether the category folder was missing when planned. An empty folder appearing or disappearing does not stale the plan. With `--json`, an abstention returns `null`; otherwise the report is one plan, including `sidecar: null` if there is none. Planning and approval show `text_evidence`: the note or the recorded document read time, recognized or failed pages, and any failure, empty result or shortening. Approval prints the ID and a repeat returns the same result while the plan still matches. A read that changes the plan's text or its recorded evidence makes it stale at approval or first apply; make and review a new plan. Neither planning nor approval changes the workspace or archive.
 
 Apply rechecks the exact approval and current inputs, then renames files within the same filesystem without replacing anything. Undo requires the recorded files to be unchanged and the original locations free. Both report the moves made by that invocation (`{"plan_id":"…","moves":[…]}` with `--json`); an interrupted operation may finish with no new moves. Run the same command again to continue, or run `filing undo` to reverse an interrupted apply. If a database commit was interrupted (`interrupted_commit`), run `milton index recover` first (it never moves files), then rerun apply or undo. If a file was edited, replaced or moved while its operation was unfinished, both commands stop with `filing_conflict` and refresh stays blocked until the recorded files are back at one of their recorded locations. Milton has no command to abandon an operation.
 
 List prints one line per plan in recording order (`[{"state":"proposed","plan":{…}}]` with `--json`). It shows `proposed`, `approved`, `interrupted`, `applied`, `undone` or `stale` without checking live files. Refresh makes unexecuted plans stale, not completed history. An unfinished filing operation blocks mail import and cancel, refresh, planning, approval and applying or undoing a different plan. A completed plan cannot be applied or undone twice. After undo, refresh and make a new plan to file that occurrence again.
 
-Apply and undo do not refresh search. Apply other approved plans from the same generation before running `milton index refresh` to publish the new locations. The `<category>/<file name>` layout can still change in a later version. Keep access to the CLI and its store private and use only quiescent synthetic storage. Milton does not protect against hostile changes during an operation or promise recovery from power loss beyond its sync calls. Undo is not a backup. See [filing limits](docs/security.md#proposal-and-approval).
+After apply or undo, `index text` can show the retained text at the new location without reading the document with the tools again. Search still needs `index refresh` to publish the new locations. Apply other approved plans from the same generation before refreshing. The `<category>/<file name>` layout can still change in a later version. Keep access to the CLI and its store private and use only quiescent synthetic storage. Milton does not protect against hostile changes during an operation or promise recovery from power loss beyond its sync calls. Undo is not a backup. See [filing limits](docs/security.md#proposal-and-approval).
 
 ## Inspect and import a synthetic mail file
 

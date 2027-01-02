@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fs::File,
     io::Read,
+    os::unix::fs::FileExt,
     path::Path,
 };
 
@@ -176,7 +177,9 @@ pub fn read_document_text(
             .strip_prefix(&verified.root)
             .is_some_and(|rest| rest.starts_with('/'))
             && db
-                .prepare("SELECT 1 FROM occurrences JOIN snapshot USING(row_id) WHERE path=?")?
+                .prepare(
+                    "SELECT 1 FROM occurrences JOIN document_paths USING(row_id) WHERE path=?",
+                )?
                 .exists([archive_path])?
         {
             archive_path.to_owned()
@@ -229,6 +232,73 @@ pub fn read_document_text(
 struct Key {
     size: i64,
     sha: [u8; 32],
+}
+
+pub(super) struct FilingText {
+    pub body: Option<String>,
+    pub recorded_at: String,
+    pub recognized_pages: Vec<usize>,
+    pub failed_pages: Vec<usize>,
+    pub failure: Option<String>,
+}
+
+/// Consult the outcome for the bytes just hashed by filing, never a path cache.
+pub(super) fn for_filing(
+    db: &Connection,
+    name: &str,
+    file: &File,
+    size: i64,
+    sha: &[u8; 32],
+) -> Result<Option<FilingText>> {
+    // `index read` never reads these, so do not ask for it.
+    if size > INPUT_LIMIT {
+        return Ok(None);
+    }
+    if !Format::expected(&extension(name)) {
+        let mut header = [0; HEADER_LIMIT];
+        let header = &mut header[..size.min(HEADER_LIMIT as i64) as usize];
+        file.read_exact_at(header, 0)
+            .map_err(|_| IndexError::DocumentChanged)?;
+        if Format::detect(header).is_none() {
+            return Ok(None);
+        }
+    }
+    let mut statement = db.prepare(
+        "SELECT substr(body,1,?3), recorded_at, pages, failed_pages, failure
+         FROM document_content WHERE size=?1 AND sha256=?2",
+    )?;
+    // Fetch enough characters to determine whether the byte limit cuts the text.
+    let mut rows = statement.query((size, sha, crate::preview::TEXT_LIMIT as i64 + 1))?;
+    let row = rows.next()?.ok_or(IndexError::DocumentTextNotRead)?;
+    let pages = |i| {
+        serde_json::from_str(row.get_ref(i)?.as_str().map_err(|_| IndexError::Database)?)
+            .map_err(|_| IndexError::Database)
+    };
+    Ok(Some(FilingText {
+        body: row.get(0)?,
+        recorded_at: row.get(1)?,
+        recognized_pages: pages(2)?,
+        failed_pages: pages(3)?,
+        failure: row.get(4)?,
+    }))
+}
+
+pub(super) fn link_filed(db: &Connection, path: &str, stamp: Stamp, sha: [u8; 32]) -> Result<()> {
+    db.execute(
+        "INSERT INTO occurrences(path) SELECT ?1 WHERE EXISTS
+         (SELECT 1 FROM document_content WHERE size=?2 AND sha256=?3)
+         ON CONFLICT(path) DO NOTHING",
+        (path, stamp.size, sha),
+    )?;
+    db.execute(
+        "INSERT INTO document_paths(row_id,size,stamp,sha256)
+         SELECT row_id,size,?4,sha256 FROM occurrences, document_content
+         WHERE path=?1 AND size=?2 AND sha256=?3
+         ON CONFLICT(row_id) DO UPDATE SET size=excluded.size, stamp=excluded.stamp,
+             sha256=excluded.sha256, too_large=0",
+        (path, stamp.size, sha, stamp.time_inode),
+    )?;
+    Ok(())
 }
 
 struct Original {

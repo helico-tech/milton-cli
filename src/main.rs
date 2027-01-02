@@ -157,7 +157,9 @@ enum Storage {
 
 #[derive(Subcommand)]
 enum Filing {
-    /// Record a plan for one current occurrence if the rule suggests a category.
+    /// Suggest a category from document text or a paired note, and record a plan.
+    ///
+    /// Run `milton index read` first for PDFs and supported images.
     Plan {
         #[command(flatten)]
         paths: IndexPaths,
@@ -197,7 +199,7 @@ struct FilingPlanArgs {
 enum Rule {
     /// Evaluate one rule against an explicit synthetic observation.
     Preview {
-        /// Version 2 observation JSON.
+        /// Version 2 or 3 observation JSON.
         #[arg(long, value_name = "INPUT_JSON")]
         input: PathBuf,
         /// Owner-written Lua source.
@@ -206,7 +208,7 @@ enum Rule {
     },
     /// Compare two rules against the same explicit synthetic observation.
     Diff {
-        /// Version 2 observation JSON.
+        /// Version 2 or 3 observation JSON.
         #[arg(long, value_name = "INPUT_JSON")]
         input: PathBuf,
         /// Old owner-written Lua source.
@@ -687,6 +689,63 @@ fn print_document_read(cli: &Cli, p: &IndexPaths, retry: bool) -> Result<()> {
     Ok(())
 }
 
+fn print_filing_text(
+    out: &mut impl Write,
+    evidence: Option<&milton::FilingTextEvidence>,
+) -> io::Result<()> {
+    use milton::FilingTextEvidence::*;
+    let shortened = match evidence {
+        None => return Ok(()),
+        Some(Note { shortened }) => {
+            writeln!(out, "Rule text: Paired note (empty if absent).")?;
+            *shortened
+        }
+        Some(Document {
+            recorded_at,
+            recognized_pages,
+            failed_pages,
+            failure,
+            empty,
+            shortened,
+            notes_shortened,
+        }) => {
+            writeln!(
+                out,
+                "Rule text: Document text recorded at {}.",
+                recorded_at.escape_debug()
+            )?;
+            if !recognized_pages.is_empty() {
+                writeln!(out, "Recognized pages: {}.", page_ranges(recognized_pages))?;
+            }
+            if let Some(reason) = failure {
+                let what = if *empty {
+                    "could not be read"
+                } else {
+                    "only partly read"
+                };
+                writeln!(out, "Document {what} ({}).", reason.escape_debug())?;
+            } else if *empty {
+                writeln!(out, "No text found in the document.")?;
+            }
+            if !failed_pages.is_empty() {
+                writeln!(
+                    out,
+                    "Pages without recognition: {}.",
+                    page_ranges(failed_pages)
+                )?;
+            }
+            if *notes_shortened {
+                writeln!(out, "Paired note shortened to fit the rule input limit.")?;
+            }
+            *shortened
+        }
+    };
+    if shortened {
+        writeln!(out, "Rule text shortened to fit the 64 KiB limit.")?;
+    }
+    Ok(())
+}
+
 fn page_ranges(mut pages: &[usize]) -> String {
     let mut ranges = Vec::new();
     while let Some((&start, rest)) = pages.split_first() {
@@ -969,6 +1028,7 @@ fn run(cli: &Cli) -> Result<()> {
                 };
                 let e = &plan.evidence;
                 writeln!(out, "Plan: {}\nCategory: {}", plan.plan_id, e.category)?;
+                print_filing_text(out, e.text_evidence.as_ref())?;
                 if e.create_category {
                     writeln!(out, "The category folder would be created.")?;
                 }
@@ -996,7 +1056,8 @@ fn run(cli: &Cli) -> Result<()> {
                 return print_evidence(cli, report);
             }
             write_report(cli, |out| {
-                writeln!(out, "Approved plan: {}", report.plan_id)
+                writeln!(out, "Approved plan: {}", report.plan_id)?;
+                print_filing_text(out, report.text_evidence.as_ref())
             });
             return Ok(());
         }

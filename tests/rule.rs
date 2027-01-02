@@ -88,6 +88,30 @@ fn report(output: &Output) -> Value {
 }
 
 #[test]
+fn preview_version_three_exposes_notes_and_binds_their_revision() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let mut input = context("synthetic invoice");
+    input["version"] = json!(3);
+    input["notes"] = json!("verified note");
+    let rule = r#"if input.text == 'synthetic invoice' and input.notes == 'verified note' then return 'invoice' end"#;
+    fs::write(root.join("input.json"), input.to_string()).unwrap();
+    fs::write(root.join("rule.lua"), rule).unwrap();
+    let cli = report(&preview(&root));
+    let library = |input: &Value, rule: &str| {
+        milton::preview_rule(Path::new(MILTON), &input.to_string(), rule.as_bytes()).unwrap()
+    };
+    assert_eq!(cli, serde_json::to_value(library(&input, rule)).unwrap());
+    assert_eq!(cli["proposal"]["category"], "invoice");
+    input.as_object_mut().unwrap().remove("notes");
+    let without_note = library(&input, "assert(input.notes == ''); return 'invoice'");
+    assert_ne!(cli["input_revision"], without_note.preview.input_revision);
+    input.as_object_mut().unwrap().remove("text");
+    input["notes"] = json!("synthetic invoice");
+    assert_eq!(library(&input, RULE).category(), Some("invoice"));
+}
+
+#[test]
 fn preview_and_diff_have_exact_repeatable_json_and_preserve_storage() {
     let f = storage_fixture::fixture();
     milton::init_index(&f.workspace, &f.binding, &f.state).unwrap();

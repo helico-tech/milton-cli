@@ -1,3 +1,5 @@
+#[path = "document_text/filing.rs"]
+mod filing;
 #[path = "index/fixture.rs"]
 #[allow(dead_code)]
 mod fixture;

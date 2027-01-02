@@ -229,7 +229,12 @@ fn evaluate_rule(
     let preview = context.preview(&output).map_err(|_| InvalidResult)?;
     Ok(RulePreview {
         rule_revision: hex(&Sha256::digest(rule)),
-        runtime_revision: RUNTIME_REVISION.into(),
+        runtime_revision: if context.version == 2 {
+            RUNTIME_REVISION
+        } else {
+            "lua-5.5.1-rules-4"
+        }
+        .into(),
         preview,
     })
 }
@@ -390,7 +395,10 @@ fn environment(lua: &Lua, context: &Context) -> mlua::Result<Table> {
         lua.create_sequence_from(context.categories.iter().map(String::as_str))?,
     )?;
     input.raw_set("name", context.name.as_str())?;
-    input.raw_set("text", context.text.as_str())?;
+    input.raw_set("text", context.text())?;
+    if context.version == 3 {
+        input.raw_set("notes", context.notes())?;
+    }
     env.raw_set("input", input)?;
     Ok(env)
 }

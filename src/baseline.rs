@@ -79,6 +79,10 @@ pub(crate) fn unchanged(a: &Stat, b: &Stat) -> bool {
 }
 
 pub(crate) fn hash_file(file: &File, expected: &Stat) -> Option<String> {
+    hash_file_bytes(file, expected).map(|hash| hex(&hash))
+}
+
+pub(crate) fn hash_file_bytes(file: &File, expected: &Stat) -> Option<[u8; 32]> {
     let length = u64::try_from(expected.st_size).ok()?;
     let mut reader = file.take(length + 1);
     let mut digest = Sha256::new();
@@ -92,7 +96,7 @@ pub(crate) fn hash_file(file: &File, expected: &Stat) -> Option<String> {
         size += n as u64;
         digest.update(&buffer[..n]);
     }
-    (size == length && unchanged(expected, &fstat(file).ok()?)).then(|| hex(&digest.finalize()))
+    (size == length && unchanged(expected, &fstat(file).ok()?)).then(|| digest.finalize().into())
 }
 
 /// Observe a trusted, quiescent synthetic archive without opening an index.

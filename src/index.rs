@@ -103,6 +103,7 @@ pub enum IndexError {
     DocumentLanguagesChanged,
     DocumentToolsUnavailable,
     DocumentTextUnavailable,
+    DocumentTextNotRead,
     Source,
     Query,
     Busy,
@@ -122,6 +123,7 @@ impl IndexError {
             Self::DocumentLanguagesChanged => "document_languages_changed",
             Self::DocumentToolsUnavailable => "document_tools_unavailable",
             Self::DocumentTextUnavailable => "document_text_unavailable",
+            Self::DocumentTextNotRead => "document_text_not_read",
             Self::NotRefreshed => "index_not_refreshed",
             Self::InvalidAssertion => "invalid_assertion",
             Self::StaleGeneration => "stale_generation",
@@ -255,6 +257,7 @@ impl std::fmt::Display for IndexError {
             Self::DocumentLanguagesChanged => f.write_str("The [text] languages setting changed during this run. Start `milton index read` again."),
             Self::DocumentToolsUnavailable => f.write_str("A required document tool could not start or Tesseract is missing OSD or a configured language. On macOS: `brew install poppler tesseract tesseract-lang`. On Debian/Ubuntu: `sudo apt install poppler-utils tesseract-ocr tesseract-ocr-eng tesseract-ocr-osd` and install the configured language packs (for example `tesseract-ocr-nld`). Check PATH and run `milton index read` again."),
             Self::DocumentTextUnavailable => f.write_str("No current text for that path. Use the path printed by `milton index search`, or start at the archive root without the archive folder name. If the path is correct, run `milton index refresh` and `milton index read`; use `--retry` to retry failures."),
+            Self::DocumentTextNotRead => f.write_str("No document read is recorded for these bytes. Run `milton index read` before planning, and refresh first if the file changed."),
             _ => write!(f, "index operation failed: {}", self.code()),
         }
     }

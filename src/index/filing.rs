@@ -1,6 +1,6 @@
 use super::{
-    IndexError, Result, StoreMode, associations::generation, commit_checkpoint, with_checked_store,
-    with_store,
+    IndexError, Result, StoreMode, associations::generation, commit_checkpoint, document_text,
+    with_checked_store, with_store,
 };
 use crate::{Generation, OccurrenceId, RuleError, baseline, inventory, preview, rules, storage};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
@@ -57,6 +57,25 @@ pub struct FilingEvidence {
     pub rule_revision: String,
     pub runtime_revision: String,
     pub input_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_evidence: Option<FilingTextEvidence>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FilingTextEvidence {
+    Document {
+        recorded_at: String,
+        recognized_pages: Vec<usize>,
+        failed_pages: Vec<usize>,
+        failure: Option<String>,
+        empty: bool,
+        shortened: bool,
+        notes_shortened: bool,
+    },
+    Note {
+        shortened: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -70,6 +89,8 @@ pub struct FilingMove {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct FilingApproval {
     pub plan_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_evidence: Option<FilingTextEvidence>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -137,6 +158,7 @@ pub fn plan_filing(
                 request.generation,
                 request.occurrence_id,
                 categories,
+                version >= 14,
             )?;
             execution::require_fresh_after_undo(
                 db,
@@ -172,6 +194,7 @@ pub fn plan_filing(
                 rule_revision: preview.rule_revision,
                 runtime_revision: preview.runtime_revision,
                 input_revision: preview.preview.input_revision,
+                text_evidence: source.text_evidence.clone(),
             };
             let (plan_id, body) = encode(&evidence)?;
             tx.execute("INSERT INTO filing_plans(plan_id,evidence) VALUES (?,?) ON CONFLICT(plan_id) DO NOTHING", (&plan_id, &body))?;
@@ -215,6 +238,7 @@ pub fn approve_filing(
             commit_checkpoint(tx, "filing_approval")?;
             Ok(FilingApproval {
                 plan_id: plan.plan_id,
+                text_evidence: plan.evidence.text_evidence,
             })
         },
     )
@@ -243,6 +267,7 @@ fn approved_inputs(
         &e.generation,
         &e.occurrence_id,
         e.categories.clone(),
+        e.text_evidence.is_some(),
     )
     .map_err(stale)?;
     if !source.context.categories.contains(&e.category) {
@@ -253,7 +278,11 @@ fn approved_inputs(
         .context
         .revision()
         .map_err(|_| IndexError::Database)?;
-    if original != e.original || sidecar != e.sidecar || revision != e.input_revision {
+    if original != e.original
+        || sidecar != e.sidecar
+        || revision != e.input_revision
+        || source.text_evidence != e.text_evidence
+    {
         return Err(IndexError::StalePlan);
     }
     Ok(source)
@@ -284,6 +313,7 @@ fn stale(error: IndexError) -> IndexError {
         IndexError::StaleGeneration
         | IndexError::OccurrenceNotPresent
         | IndexError::DocumentChanged
+        | IndexError::DocumentTextNotRead
         | IndexError::Rule(RuleError::InvalidInput | RuleError::LimitExceeded)
         | IndexError::AlreadyFiled
         | IndexError::DestinationConflict => IndexError::StalePlan,
@@ -346,6 +376,13 @@ struct Source {
     original: Stat,
     sidecar: Option<(Stat, String)>,
     context: preview::Context,
+    text_evidence: Option<FilingTextEvidence>,
+}
+
+fn shorten(text: &mut String, limit: usize) -> bool {
+    let truncated = text.len() > limit;
+    text.truncate(text.floor_char_boundary(limit));
+    truncated
 }
 
 fn parent(verified: &storage::Verified, relative: &str) -> Option<File> {
@@ -440,6 +477,7 @@ impl Source {
         expected: &Generation,
         id: &OccurrenceId,
         categories: Vec<String>,
+        modern: bool,
     ) -> Result<Self> {
         use IndexError::DocumentChanged as InvalidSource;
         if generation(db)? != *expected {
@@ -457,7 +495,7 @@ impl Source {
         let parent = parent(verified, relative).ok_or(InvalidSource)?;
         let name = relative.rsplit('/').next().unwrap();
         let (file, original) = named_file(&parent, name).ok_or(InvalidSource)?;
-        let sha256 = baseline::hash_file(&file, &original).ok_or(InvalidSource)?;
+        let hash = baseline::hash_file_bytes(&file, &original).ok_or(InvalidSource)?;
         let notes = format!("{name}.md");
         let sidecar = if paired.is_some() {
             let (file, stat) = named_file(&parent, &notes).ok_or(InvalidSource)?;
@@ -474,26 +512,57 @@ impl Source {
         } else {
             return Err(InvalidSource);
         };
-        let extracted: Option<([u8; 32], String)> = db.query_one(
-            "SELECT input_sha256, retained_text FROM extraction_attempts WHERE generation=? AND occurrence_id=? AND status='succeeded'",
-            (&expected.0, &id.0), |r| Ok((r.get(0)?, r.get(1)?)),
-        ).optional()?;
-        let text = match extracted {
-            Some((hash, text)) if baseline::hex(&hash) == sha256 => text,
-            Some(_) => return Err(InvalidSource),
-            None => body,
+        let (text, notes, text_evidence) = if modern {
+            let mut notes = body;
+            if let Some(read) = document_text::for_filing(db, name, &file, original.st_size, &hash)?
+            {
+                let mut text = read.body.unwrap_or_default();
+                let empty = text.is_empty();
+                let shortened = shorten(&mut text, preview::TEXT_LIMIT);
+                let notes_shortened = shorten(&mut notes, preview::TEXT_LIMIT - text.len());
+                let evidence = FilingTextEvidence::Document {
+                    recorded_at: read.recorded_at,
+                    recognized_pages: read.recognized_pages,
+                    failed_pages: read.failed_pages,
+                    failure: read.failure,
+                    empty,
+                    shortened,
+                    notes_shortened,
+                };
+                (Some(text), Some(notes), Some(evidence))
+            } else {
+                let shortened = shorten(&mut notes, preview::TEXT_LIMIT);
+                (
+                    None,
+                    Some(notes),
+                    Some(FilingTextEvidence::Note { shortened }),
+                )
+            }
+        } else {
+            // Old plans retain their exact observation, including the old extraction check.
+            let extracted: Option<([u8; 32], String)> = db.query_one(
+                "SELECT input_sha256, retained_text FROM extraction_attempts WHERE generation=? AND occurrence_id=? AND status='succeeded'",
+                (&expected.0, &id.0), |r| Ok((r.get(0)?, r.get(1)?)),
+            ).optional()?;
+            let text = match extracted {
+                Some((stored_hash, text)) if stored_hash == hash => text,
+                Some(_) => return Err(InvalidSource),
+                None => body,
+            };
+            if text.len() > preview::TEXT_LIMIT {
+                return Err(IndexError::Rule(RuleError::LimitExceeded));
+            }
+            (Some(text), None, None)
         };
-        if text.len() > preview::TEXT_LIMIT {
-            return Err(IndexError::Rule(RuleError::LimitExceeded));
-        }
         let context = preview::Context {
-            version: 2,
+            version: if modern { 3 } else { 2 },
             generation: expected.0.clone(),
             occurrence_id: id.0.clone(),
-            sha256,
+            sha256: baseline::hex(&hash),
             categories,
             name: name.into(),
             text,
+            notes,
         };
         context
             .validate()
@@ -504,6 +573,7 @@ impl Source {
             original,
             sidecar,
             context,
+            text_evidence,
         })
     }
 

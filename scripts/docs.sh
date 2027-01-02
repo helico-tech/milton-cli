@@ -56,17 +56,25 @@ if ! grep -Fxq '{"documents":[{"path":"Privé/Archief/nota.txt","sidecar":null}]
     exit 1
 fi
 
-run_example 'Plan, approve and try synthetic filing' > "$tmp/filing-output"
+mkdir "$tmp/document-tools"
+for tool in tesseract pdftotext pdftoppm; do
+    printf '#!/bin/bash\nexec %q -IB %q %q %q "$@"\n' \
+        "$(command -v python3)" "$PWD/tests/fixtures/document-tools.py" "$tmp" "$tool" > "$tmp/document-tools/$tool"
+    chmod 700 "$tmp/document-tools/$tool"
+done
+PATH="$tmp/document-tools:$PATH" run_example 'Plan, approve and try synthetic filing' > "$tmp/filing-output"
 cat "$tmp/filing-output"
 plan=$(awk '/^Plan: / {print $2}' "$tmp/filing-output")
 grep -Eq '^Plan: [0-9a-f]{64}$' "$tmp/filing-output"
 grep -Fxq "Approved plan: $plan" "$tmp/filing-output"
-grep -Fxq "approved $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-output"
+grep -Fxq "approved $plan \"nota.pdf\" -> \"invoice/nota.pdf\"" "$tmp/filing-output"
 grep -Fxq "Applied plan: $plan" "$tmp/filing-output"
-grep -Fxq "applied $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-output"
-grep -Fq '"path":"archive/invoice/nota.txt","sidecar":"archive/invoice/nota.txt.md"' "$tmp/filing-output"
+grep -Fxq "applied $plan \"nota.pdf\" -> \"invoice/nota.pdf\"" "$tmp/filing-output"
+grep -Fq '"path":"archive/invoice/nota.pdf","sidecar":"archive/invoice/nota.pdf.md"' "$tmp/filing-output"
 grep -Fxq "Undone plan: $plan" "$tmp/filing-output"
-grep -Fxq "undone $plan \"nota.txt\" -> \"invoice/nota.txt\"" "$tmp/filing-output"
+grep -Fxq "undone $plan \"nota.pdf\" -> \"invoice/nota.pdf\"" "$tmp/filing-output"
+test "$(grep -Ec '^Rule text: Document text recorded at .+Z\.$' "$tmp/filing-output")" = 2
+test "$(grep -Fxc 'Factuur' "$tmp/filing-output")" = 2
 test "$(tail -n 1 "$tmp/filing-output")" = "Index ready (schema 14)."
 run_example 'Inspect and import a synthetic mail file' > "$tmp/mail-output"
 cat "$tmp/mail-output"
